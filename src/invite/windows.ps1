@@ -11,6 +11,10 @@
 # - Stores the token in tunnel.token whose ACL is reduced (inheritance removed)
 #   to the current user, SYSTEM and Administrators. run-owner.ps1 reads it into
 #   $env:CARELESS_TUNNEL_TOKEN, so it never appears in task arguments.
+# - The exposed mappings seed mappings.json, which the owner loads with
+#   --config and updates on every edit made in the local dashboard at
+#   http://127.0.0.1:24532. An existing mappings.json is kept, so re-running
+#   an installer (upgrade, new token) never discards dashboard edits.
 # - Registers (or replaces) and starts the CarelessTunnelOwner scheduled task:
 #   at logon for the current user, or at startup as SYSTEM for Administrators.
 #
@@ -29,6 +33,7 @@ $CtVersion = '@@VERSION@@'
 $CtToken = '@@TOKEN@@'
 
 $TaskName = 'CarelessTunnelOwner'
+$DashboardUrl = 'http://127.0.0.1:24532'
 $Target = 'x86_64-pc-windows-msvc'
 $MaxBinaryBytes = 256MB
 $MaxArchiveEntries = 16
@@ -123,6 +128,7 @@ if ($IsAdmin) {
 $ExePath = Join-Path $InstallDir 'careless-tunnel.exe'
 $TokenPath = Join-Path $InstallDir 'tunnel.token'
 $RunnerPath = Join-Path $InstallDir 'run-owner.ps1'
+$MappingsPath = Join-Path $InstallDir 'mappings.json'
 
 function Get-Download([string]$Url, [string]$Destination) {
     if ($Url -cnotmatch '\Ahttps://') { Stop-Install "refusing a non-HTTPS download: $Url" }
@@ -300,8 +306,24 @@ try {
     Move-Item -LiteralPath $tokenTemp -Destination $TokenPath -Force
     Write-Step "Stored the tunnel token in $TokenPath (current user, SYSTEM and Administrators only; never printed)"
 
+    # --- mappings.json: seeded once, then owned by the dashboard. -----------
+    # Same format the owner writes. Expose items were validated above and
+    # contain no JSON metacharacters. No BOM: the owner parses strict JSON.
+    $mappingsKept = Test-Path -LiteralPath $MappingsPath
+    if ($mappingsKept) {
+        Write-Step "Kept the existing dashboard mappings in $MappingsPath"
+    } else {
+        $entries = @($ExposeItems | ForEach-Object { "    {`n      `"spec`": `"$_`"`n    }" }) -join ",`n"
+        $mappingsJson = "{`n  `"version`": 1,`n  `"mappings`": [`n$entries`n  ]`n}`n"
+        $mappingsTemp = Join-Path $InstallDir ('.mappings.json.' + [guid]::NewGuid().ToString('N'))
+        [IO.File]::WriteAllText($mappingsTemp, $mappingsJson, (New-Object Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $mappingsTemp -Destination $MappingsPath
+        Write-Step "Saved the initial mappings to $MappingsPath"
+    }
+
     # --- run-owner.ps1 loads the token into the environment, never argv. ----
-    $ownerArgs = @($ExposeItems)
+    # The mappings live in mappings.json (--config), not on the command line.
+    $ownerArgs = @()
     if ($CtTargetIp -cne '') { $ownerArgs += "ip:$CtTargetIp" }
     $ownerArgs += @('--server', $CtServer)
     $quotedArgs = ($ownerArgs | ForEach-Object { "'" + $_ + "'" }) -join ', '
@@ -314,6 +336,8 @@ try {
         '$stdoutLog = Join-Path $PSScriptRoot ''owner.log''',
         '$stderrLog = Join-Path $PSScriptRoot ''owner.err.log''',
         "`$ownerArgs = @($quotedArgs)",
+        '# Start-Process does not quote arguments, and the path may contain spaces.',
+        '$ownerArgs += @(''--config'', (''"'' + (Join-Path $PSScriptRoot ''mappings.json'') + ''"''))',
         'while ($true) {',
         '    $env:CARELESS_TUNNEL_TOKEN = ([IO.File]::ReadAllText($tokenPath)).Trim()',
         '    $process = Start-Process -FilePath $exePath -ArgumentList $ownerArgs -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog',
@@ -343,12 +367,18 @@ try {
     Write-Step "Registered and started scheduled task $TaskName ($mode)"
 
     Write-Host ''
-    Write-Host '========================================================================'
-    Write-Host 'careless-tunnel owner is installed and running!'
-    Write-Host '========================================================================'
+    Write-Host '------------------------------------------------------------------------'
+    Write-Host 'careless-tunnel owner: installation details'
+    Write-Host '------------------------------------------------------------------------'
     Write-Host "  - Release:      $Tag ($Target)"
     Write-Host "  - Server:       $CtServer"
-    Write-Host "  - Exposed:      $CtExpose"
+    if ($mappingsKept) {
+        Write-Host "  - Mappings:     kept your saved mappings in $MappingsPath"
+        Write-Host "                  (not re-applied from this invite: $CtExpose; add any missing one in the dashboard)"
+    } else {
+        Write-Host "  - Mappings:     $CtExpose"
+        Write-Host "                  (saved in $MappingsPath; changes made in the dashboard are kept there)"
+    }
     if ($CtTargetIp -cne '') { Write-Host "  - Forwards to:  $CtTargetIp" }
     Write-Host "  - Token:        stored in $TokenPath (never printed)"
     Write-Host "  - Task:         $TaskName ($mode)"
@@ -356,6 +386,15 @@ try {
     Write-Host "  - Logs:         $(Join-Path $InstallDir 'owner.log')"
     $quotedDir = "'" + $InstallDir.Replace("'", "''") + "'"
     Write-Host "  - Uninstall:    Unregister-ScheduledTask -TaskName $TaskName -Confirm:`$false; Remove-Item -Recurse -Force $quotedDir"
+
+    # The last thing printed, so the dashboard address cannot be missed.
+    Write-Host ''
+    Write-Host '================================================================'
+    Write-Host '  careless-tunnel is installed and running!'
+    Write-Host ''
+    Write-Host '  Open this URL in your browser to view & manage domains/ports:'
+    Write-Host "    $DashboardUrl"
+    Write-Host '================================================================'
 } finally {
     Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Variable -Name CtToken -ErrorAction SilentlyContinue

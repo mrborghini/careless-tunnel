@@ -18,7 +18,7 @@ use tokio::{
 
 use super::{
     ApiError, CreateInviteRequest, CreateInviteResponse, DEFAULT_TOKEN_FILE, InviteList,
-    InviteSpec, ScriptOs, TOKEN_MIN_BYTES, render_script,
+    InviteSpec, ScriptOs, TOKEN_MIN_BYTES, dashboard_note, render_script,
 };
 use crate::{
     cli::TOKEN_ENV,
@@ -246,6 +246,7 @@ async fn create_online(access: &AdminAccess, request: &CreateInviteRequest) -> R
     }
     out.push_str("\n  Windows (PowerShell):\n");
     out.push_str(&format!("    {}\n\n", created.windows_command));
+    out.push_str(&format!("  {}\n\n", dashboard_note()));
     out.push_str(&format!("  Server:   {}\n", created.server));
     out.push_str(&format!("  Exposes:  {}\n\n", created.expose.join(" ")));
     out.push_str(
@@ -290,6 +291,7 @@ fn create_offline(
             println!("  Windows:  powershell -NoProfile -ExecutionPolicy Bypass -File {shown}");
         }
     }
+    println!("{}", dashboard_note());
     Ok(())
 }
 

@@ -10,7 +10,12 @@
 #   member and extracts only the single regular `careless-tunnel` binary.
 # - Writes the token with umask 077 into a 0600 file. The token is never
 #   passed on a command line and never written into a unit or plist.
-# - Linux (root): /usr/local/bin + /etc/careless-tunnel + a hardened
+# - The exposed mappings seed mappings.json, which the owner loads with
+#   --config and updates on every edit made in the local dashboard at
+#   http://127.0.0.1:24532. An existing mappings.json is kept, so re-running
+#   an installer (upgrade, new token) never discards dashboard edits.
+# - Linux (root): /usr/local/bin + /etc/careless-tunnel (read-only token) +
+#   /var/lib/careless-tunnel (StateDirectory= for mappings.json) + a hardened
 #   careless-tunnel-owner systemd unit, restarted on every run.
 # - macOS as root: /usr/local/bin + /Library/Application Support + a
 #   LaunchDaemon. macOS without root: ~/.local/bin + ~/.config + a per-user
@@ -32,6 +37,7 @@ CT_VERSION='@@VERSION@@'
 CT_TOKEN='@@TOKEN@@'
 
 CT_LABEL="com.careless-tunnel.owner"
+CT_DASHBOARD_URL="http://127.0.0.1:24532"
 CT_SERVICE="careless-tunnel-owner"
 CT_SERVICE_USER="careless-tunnel"
 CT_TOKEN_MIN_BYTES=32
@@ -57,6 +63,7 @@ CT_TARGET=""
 CT_UID=""
 CT_MODE=""
 CT_TAG=""
+CT_MAPPINGS_KEPT=0
 TMP_DIR=""
 CT_EXPOSE_ITEMS=()
 MANIFEST_SHAS=()
@@ -454,16 +461,48 @@ shell_quote() {
   printf "'%s'" "${value//${quote}/${escaped}}"
 }
 
-# Owner arguments: specs, optional ip:<target>, then --server.
+# Owner arguments for the systemd unit: optional ip:<target>, --server and
+# the dashboard's --config file, which holds the mappings themselves.
 owner_args() {
-  local item
-  for item in "${CT_EXPOSE_ITEMS[@]}"; do
-    printf ' %s' "${item}"
-  done
+  local config_path="$1"
   if [[ -n "${CT_TARGET_IP}" ]]; then
     printf ' ip:%s' "${CT_TARGET_IP}"
   fi
-  printf ' --server %s' "${CT_SERVER}"
+  printf ' --server %s --config %s' "${CT_SERVER}" "${config_path}"
+}
+
+# The exposed mappings seed mappings.json (the format the owner itself writes)
+# on the first install only. After that the file belongs to the owner, which
+# saves every dashboard edit to it, so an existing file is never replaced.
+# Expose items were validated above and contain no JSON metacharacters.
+#
+# With a second argument, that directory is (re)claimed as root:root 0700
+# before anything is written into it: a systemd StateDirectory= is owned by
+# the service user once the unit has run, and root must never write or chown
+# inside a directory another user can rearrange. systemd hands the directory
+# and its contents back to the service user, recursively, on the next start.
+seed_mappings_file() {
+  local path="$1"
+  local private_dir="${2:-}"
+  local json item separator=""
+  if [[ -e "${path}" || -L "${path}" ]]; then
+    CT_MAPPINGS_KEPT=1
+    log "Kept the existing dashboard mappings in ${path}"
+    return 0
+  fi
+  if [[ -n "${private_dir}" ]]; then
+    mkdir -p "${private_dir}"
+    maybe_chown 0:0 "${private_dir}"
+    chmod 0700 "${private_dir}"
+  fi
+  json=$'{\n  "version": 1,\n  "mappings": ['
+  for item in "${CT_EXPOSE_ITEMS[@]}"; do
+    json+="${separator}"$'\n    {\n      "spec": "'"${item}"$'"\n    }'
+    separator=","
+  done
+  json+=$'\n  ]\n}'
+  write_file_atomic "${path}" 0600 "${json}"
+  log "Saved the initial mappings to ${path}"
 }
 
 install_linux() {
@@ -476,6 +515,11 @@ install_linux() {
   local bin_path="${INSTALL_ROOT}/usr/local/bin/careless-tunnel"
   local config_dir="${INSTALL_ROOT}/etc/careless-tunnel"
   local env_file="${config_dir}/tunnel.env"
+  # StateDirectory= keeps this one directory writable under ProtectSystem=strict,
+  # so /etc/careless-tunnel (and the token) stay read-only for the service.
+  local state_dir="${INSTALL_ROOT}/var/lib/careless-tunnel"
+  local mappings_file="${state_dir}/mappings.json"
+  local unit_mappings_file="/var/lib/careless-tunnel/mappings.json"
   local unit_path="${INSTALL_ROOT}/etc/systemd/system/${CT_SERVICE}.service"
   local server_unit="${INSTALL_ROOT}/etc/systemd/system/careless-tunnel-server.service"
 
@@ -512,8 +556,10 @@ install_linux() {
   write_token_file "${env_file}"
   maybe_chown 0:0 "${env_file}"
 
+  seed_mappings_file "${mappings_file}" "${state_dir}"
+
   local exec_cmd
-  exec_cmd="/usr/local/bin/careless-tunnel$(owner_args)"
+  exec_cmd="/usr/local/bin/careless-tunnel$(owner_args "${unit_mappings_file}")"
   make_shared_dir "$(dirname "${unit_path}")"
   write_file_atomic "${unit_path}" 0644 "[Unit]
 Description=careless-tunnel owner
@@ -533,6 +579,8 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
+StateDirectory=careless-tunnel
+StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target"
@@ -557,7 +605,11 @@ WantedBy=multi-user.target"
   print_summary "Linux (${CT_ARCH}), systemd service ${CT_SERVICE}" "${env_file}" \
     "sudo systemctl status ${CT_SERVICE}" \
     "sudo journalctl -u ${CT_SERVICE} -f" \
-    "sudo systemctl disable --now ${CT_SERVICE} && sudo rm -f /etc/systemd/system/${CT_SERVICE}.service /usr/local/bin/careless-tunnel && sudo rm -rf /etc/careless-tunnel"
+    "sudo systemctl disable --now ${CT_SERVICE} && sudo rm -f /etc/systemd/system/${CT_SERVICE}.service /usr/local/bin/careless-tunnel && sudo rm -rf /etc/careless-tunnel /var/lib/careless-tunnel" \
+    "${mappings_file}"
+  printf '  - Headless:     from your own computer, run ssh -L 24532:127.0.0.1:24532 <user>@<this-machine>\n'
+  printf '                  and open the URL below there\n'
+  print_dashboard_banner
 }
 
 # The launcher reads the token line without evaluating it (no `.`/source), so
@@ -659,6 +711,7 @@ install_darwin() {
     kind="per-user LaunchAgent (runs while you are logged in)"
   fi
   local env_file="${config_dir}/tunnel.env"
+  local mappings_file="${config_dir}/mappings.json"
   local launcher="${config_dir}/run-owner.sh"
   local path
   for path in "${bin_path}" "${config_dir}" "${plist_path}" "${log_path}"; do
@@ -677,16 +730,15 @@ install_darwin() {
   mkdir -p "${config_dir}"
   chmod 0700 "${config_dir}"
   write_token_file "${env_file}"
+  seed_mappings_file "${mappings_file}"
 
-  local exec_line item
+  local exec_line
   exec_line="$(shell_quote "${bin_path}")"
-  for item in "${CT_EXPOSE_ITEMS[@]}"; do
-    exec_line+=" $(shell_quote "${item}")"
-  done
   if [[ -n "${CT_TARGET_IP}" ]]; then
     exec_line+=" $(shell_quote "ip:${CT_TARGET_IP}")"
   fi
   exec_line+=" --server $(shell_quote "${CT_SERVER}")"
+  exec_line+=" --config $(shell_quote "${mappings_file}")"
 
   write_launcher "${launcher}" "${env_file}" "${exec_line}"
 
@@ -718,6 +770,7 @@ install_darwin() {
     maybe_chown 0:0 "${plist_path}"
     maybe_chown 0:0 "${launcher}"
     maybe_chown 0:0 "${env_file}"
+    maybe_chown 0:0 "${mappings_file}"
   fi
   log "Wrote ${plist_path}"
 
@@ -734,17 +787,25 @@ install_darwin() {
   print_summary "macOS (${CT_ARCH}), ${kind}" "${env_file}" \
     "${sudo_prefix}launchctl print ${CT_DOMAIN}/${CT_LABEL}" \
     "tail -f $(shell_quote "${log_path}")" \
-    "${sudo_prefix}launchctl bootout ${CT_DOMAIN}/${CT_LABEL}; ${sudo_prefix}rm -rf $(shell_quote "${config_dir}") $(shell_quote "${plist_path}") $(shell_quote "${bin_path}")"
+    "${sudo_prefix}launchctl bootout ${CT_DOMAIN}/${CT_LABEL}; ${sudo_prefix}rm -rf $(shell_quote "${config_dir}") $(shell_quote "${plist_path}") $(shell_quote "${bin_path}")" \
+    "${mappings_file}"
+  print_dashboard_banner
 }
 
 print_summary() {
-  printf '\n========================================================================\n'
-  printf 'careless-tunnel owner is installed and running!\n'
-  printf '========================================================================\n'
+  printf '\n------------------------------------------------------------------------\n'
+  printf 'careless-tunnel owner: installation details\n'
+  printf '%s\n' '------------------------------------------------------------------------'
   printf '  - Platform:     %s\n' "$1"
   printf '  - Release:      %s (%s)\n' "${CT_TAG}" "${CT_TARGET}"
   printf '  - Server:       %s\n' "${CT_SERVER}"
-  printf '  - Exposed:      %s\n' "${CT_EXPOSE}"
+  if (( CT_MAPPINGS_KEPT )); then
+    printf '  - Mappings:     kept your saved mappings in %s\n' "$6"
+    printf '                  (not re-applied from this invite: %s; add any missing one in the dashboard)\n' "${CT_EXPOSE}"
+  else
+    printf '  - Mappings:     %s\n' "${CT_EXPOSE}"
+    printf '                  (saved in %s; changes made in the dashboard are kept there)\n' "$6"
+  fi
   if [[ -n "${CT_TARGET_IP}" ]]; then
     printf '  - Forwards to:  %s\n' "${CT_TARGET_IP}"
   fi
@@ -752,6 +813,16 @@ print_summary() {
   printf '  - Status:       %s\n' "$3"
   printf '  - Logs:         %s\n' "$4"
   printf '  - Uninstall:    %s\n' "$5"
+}
+
+# The last thing printed, so the dashboard address cannot be missed.
+print_dashboard_banner() {
+  printf '\n================================================================\n'
+  printf '  careless-tunnel is installed and running!\n'
+  printf '\n'
+  printf '  Open this URL in your browser to view & manage domains/ports:\n'
+  printf '    %s\n' "${CT_DASHBOARD_URL}"
+  printf '================================================================\n'
 }
 
 main() {

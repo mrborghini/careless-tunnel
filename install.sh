@@ -13,6 +13,10 @@ export LC_ALL
 #   hardened systemd units through EnvironmentFile=.
 # - Restarts the service after every install, upgrade, flag change or
 #   --rotate-token so the running process always uses the new binary and token.
+# - Owner role: --expose seeds /var/lib/careless-tunnel/mappings.json (a systemd
+#   StateDirectory=, the only path the hardened unit may write), which the owner
+#   loads with --config and updates on every edit made in its local dashboard
+#   (http://127.0.0.1:24532). An existing file is kept across re-runs.
 
 DEFAULT_REPO="mrborghini/careless-tunnel"
 DEFAULT_VERSION="latest"
@@ -31,6 +35,9 @@ MAX_BINARY_BYTES=$((256 * 1024 * 1024))
 MAX_ARCHIVE_MEMBERS=16
 TOKEN_FILE_HINT="/path/to/tunnel.token"
 TOKEN_ENV_PATH="/etc/careless-tunnel/tunnel.env"
+OWNER_STATE_DIR="/var/lib/careless-tunnel"
+OWNER_MAPPINGS_PATH="${OWNER_STATE_DIR}/mappings.json"
+DASHBOARD_URL="http://127.0.0.1:24532"
 CADDY_IMPORT_LINE="import /etc/caddy/conf.d/*.caddy"
 CADDY_IMPORT_MARKER="# Added by careless-tunnel install.sh (removed by --uninstall --role server)"
 PROXY_MANAGED_HEADER="# Managed by careless-tunnel install.sh; removed by --uninstall --role server."
@@ -70,6 +77,7 @@ SKIP_CHOWN="${CARELESS_SKIP_CHOWN:-0}"
 
 RESOLVED_TAG=""
 TOKEN_VALUE=""
+MAPPINGS_KEPT=0
 PROXY_BACKEND=""
 GITHUB_CURL_CFG=""
 UNINSTALL_ERRORS=0
@@ -127,7 +135,9 @@ Server options (--role server):
 
 Owner options (--role owner):
   --server <host[:port]>        Public tunnel server address (required)
-  --expose "<specs>"            Space-separated specs, e.g. "domain:dnd.example.com:30000 tcp:25565" (required)
+  --expose "<specs>"            Space-separated specs, e.g. "domain:dnd.example.com:30000 tcp:25565" (required).
+                                Seeds /var/lib/careless-tunnel/mappings.json on the first install; afterwards
+                                the file keeps the mappings edited in the dashboard at http://127.0.0.1:24532
   --target-ip <ip>              Optional local forwarding IP (defaults to 127.0.0.1)
 
 Environment variables:
@@ -1173,6 +1183,62 @@ write_token_env_file() {
   mv -f "${tmp_env}" "${env_file}"
 }
 
+# Seeds the owner's dashboard mappings file from --expose, in the format the
+# owner itself writes. Only a first install writes it: afterwards the file
+# belongs to the owner, which saves every dashboard edit there, so upgrades,
+# --rotate-token re-installs and other re-runs keep those edits. Specs were
+# validated by validate_expose_specs and contain no JSON metacharacters.
+#
+# The state directory is owned by the service user once the unit has run, and
+# root must never write or chown inside a directory another user can
+# rearrange. So it is reclaimed as root:root 0700 first; StateDirectory= hands
+# it and its contents back to the service user, recursively, on the next start.
+seed_owner_mappings() {
+  local state_dir="$1"
+  local mappings_file="$2"
+  local -a items=()
+  read -r -a items <<< "${EXPOSE_SPECS}"
+  if [[ -e "${mappings_file}" || -L "${mappings_file}" ]]; then
+    MAPPINGS_KEPT=1
+    log "Keeping the existing dashboard mappings in ${mappings_file} (--expose only seeds a new install)"
+    return 0
+  fi
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "[dry-run] Would save the initial mappings to ${mappings_file} (mode 0600; systemd hands it to ${SERVICE_USER})"
+    return 0
+  fi
+  mkdir -p "${state_dir}"
+  maybe_chown "root:root" "${state_dir}"
+  chmod 0700 "${state_dir}"
+
+  local json item separator=""
+  json=$'{\n  "version": 1,\n  "mappings": ['
+  for item in "${items[@]}"; do
+    json+="${separator}"$'\n    {\n      "spec": "'"${item}"$'"\n    }'
+    separator=","
+  done
+  json+=$'\n  ]\n}'
+  local tmp_file="${state_dir}/.mappings.json.tmp.$$"
+  rm -f "${tmp_file}"
+  (
+    umask 077
+    printf '%s\n' "${json}" > "${tmp_file}"
+  )
+  chmod 0600 "${tmp_file}"
+  mv -f "${tmp_file}" "${mappings_file}"
+  log "Saved the initial mappings to ${mappings_file}"
+}
+
+# The last thing an owner install prints, so the dashboard cannot be missed.
+print_dashboard_banner() {
+  printf '\n================================================================\n'
+  printf '  careless-tunnel is installed and running!\n'
+  printf '\n'
+  printf '  Open this URL in your browser to view & manage domains/ports:\n'
+  printf '    %s\n' "${DASHBOARD_URL}"
+  printf '================================================================\n'
+}
+
 # Writes a unit through a temp file + rename so a half-written unit is never
 # visible to systemd.
 write_unit_file() {
@@ -1557,6 +1623,8 @@ run_uninstall() {
   local unit_path="${unit_dir}/${service_name}.service"
   local bin_path="${INSTALL_ROOT}/usr/local/bin/careless-tunnel"
   local config_dir="${INSTALL_ROOT}/etc/careless-tunnel"
+  # Only the owner role keeps state here (its dashboard mappings).
+  local state_dir="${INSTALL_ROOT}${OWNER_STATE_DIR}"
 
   local -a remaining=()
   local role
@@ -1570,6 +1638,9 @@ run_uninstall() {
     log "[dry-run] Would stop/disable ${service_name} and remove ${unit_path}"
     if [[ "${ROLE}" == "server" ]]; then
       log "[dry-run] Would remove installer-owned Caddy/Nginx proxy config and reload the proxy"
+    fi
+    if [[ "${ROLE}" == "owner" && "${PURGE}" -eq 1 ]]; then
+      log "[dry-run] Would purge ${state_dir} (the owner's dashboard mappings)"
     fi
     if [[ ${#remaining[@]} -gt 0 ]]; then
       log "[dry-run] Would preserve ${bin_path}, ${config_dir} and user '${SERVICE_USER}' (still used by: ${remaining[*]})"
@@ -1606,6 +1677,15 @@ run_uninstall() {
 
   if [[ "${ROLE}" == "server" ]]; then
     remove_proxy_config
+  fi
+
+  if [[ "${ROLE}" == "owner" && -d "${state_dir}" ]]; then
+    if [[ "${PURGE}" -eq 1 ]]; then
+      rm -rf "${state_dir}" || record_error "Failed to remove ${state_dir}"
+      log "Purged ${state_dir}"
+    else
+      log "Preserved ${state_dir} (the dashboard mappings; pass --purge to remove them)"
+    fi
   fi
 
   if [[ ${#remaining[@]} -gt 0 ]]; then
@@ -1947,6 +2027,8 @@ install_owner() {
   local bin_path="${INSTALL_ROOT}/usr/local/bin/careless-tunnel"
   local config_dir="${INSTALL_ROOT}/etc/careless-tunnel"
   local env_file="${config_dir}/tunnel.env"
+  local state_dir="${INSTALL_ROOT}${OWNER_STATE_DIR}"
+  local mappings_file="${INSTALL_ROOT}${OWNER_MAPPINGS_PATH}"
   local unit_path="${INSTALL_ROOT}/etc/systemd/system/careless-tunnel-owner.service"
 
   # Validate the token before anything is downloaded or written.
@@ -1978,17 +2060,15 @@ install_owner() {
     TOKEN_VALUE=""
   fi
 
-  local -a spec_items=()
-  read -r -a spec_items <<< "${EXPOSE_SPECS}"
+  seed_owner_mappings "${state_dir}" "${mappings_file}"
+
+  # The mappings live in the --config file, not on the command line, so edits
+  # made in the dashboard (including removals) survive restarts and reboots.
   local exec_cmd="/usr/local/bin/careless-tunnel"
-  local spec
-  for spec in "${spec_items[@]}"; do
-    exec_cmd+=" ${spec}"
-  done
   if [[ -n "${TARGET_IP}" ]]; then
     exec_cmd+=" ip:${TARGET_IP}"
   fi
-  exec_cmd+=" --server ${SERVER_ADDR}"
+  exec_cmd+=" --server ${SERVER_ADDR} --config ${OWNER_MAPPINGS_PATH}"
 
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     log "[dry-run] ExecStart=${exec_cmd}"
@@ -2011,27 +2091,42 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
+StateDirectory=careless-tunnel
+StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target"
 
   enable_and_verify_service "careless-tunnel-owner"
 
-  local heading="careless-tunnel owner is installed and running!"
+  local heading="careless-tunnel owner: installation details"
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     heading="careless-tunnel owner dry run complete (nothing was changed)"
   fi
-  printf '\n========================================================================\n'
+  printf '\n------------------------------------------------------------------------\n'
   printf '%s\n' "${heading}"
-  printf '========================================================================\n'
+  printf '%s\n' '------------------------------------------------------------------------'
   printf '  - Server:       %s\n' "${SERVER_ADDR}"
-  printf '  - Exposed:      %s\n' "${EXPOSE_SPECS}"
+  if [[ "${MAPPINGS_KEPT}" -eq 1 ]]; then
+    printf '  - Mappings:     kept your saved mappings in %s\n' "${OWNER_MAPPINGS_PATH}"
+    printf '                  (not re-applied from --expose: %s; add any missing one in the dashboard)\n' "${EXPOSE_SPECS}"
+  else
+    printf '  - Mappings:     %s\n' "${EXPOSE_SPECS}"
+    printf '                  (saved in %s; changes made in the dashboard are kept there)\n' "${OWNER_MAPPINGS_PATH}"
+  fi
   printf '  - Token:        stored in %s (never printed)\n' "${TOKEN_ENV_PATH}"
   if [[ -n "${TOKEN_FILE}" ]]; then
     printf '  - You may now securely delete %s\n' "${TOKEN_FILE}"
   fi
   printf '  - Check status: sudo systemctl status careless-tunnel-owner\n'
   printf '  - Follow logs:  sudo journalctl -u careless-tunnel-owner -f\n'
+  printf '  - Headless:     from your own computer, run ssh -L 24532:127.0.0.1:24532 <user>@<this-machine>\n'
+  printf '                  and open the URL below there\n'
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    printf '  - Dashboard:    %s (after a real install)\n' "${DASHBOARD_URL}"
+  else
+    print_dashboard_banner
+  fi
 }
 
 main() {

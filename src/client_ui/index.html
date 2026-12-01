@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <title>careless-tunnel dashboard</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <div class="brand"><span class="logo" aria-hidden="true"></span>careless-tunnel</div>
+      <span id="status-badge" class="badge tone-muted">Loading…</span>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="card hero" aria-live="polite">
+      <h1 id="status-title">Loading your tunnel…</h1>
+      <p id="status-detail" class="muted"></p>
+      <p id="status-error" class="alert" hidden></p>
+      <div class="hero-actions">
+        <button type="button" id="reconnect-button" class="btn" hidden>Reconnect now</button>
+      </div>
+      <p id="persist-note" class="note"></p>
+    </section>
+
+    <section aria-labelledby="services-heading">
+      <div class="section-head">
+        <h2 id="services-heading">Shared services</h2>
+        <button type="button" id="add-button" class="btn primary">+ Add service</button>
+      </div>
+      <div id="services" class="grid"></div>
+      <div id="empty" class="card empty" hidden>
+        <h3>Nothing is shared yet</h3>
+        <p class="muted">Click “+ Add service” and pick a game or app to let your friends connect.</p>
+      </div>
+    </section>
+
+    <section id="editor" class="card editor" hidden aria-labelledby="editor-title">
+      <h2 id="editor-title">Add a service</h2>
+      <p class="muted">Quick start:</p>
+      <div id="presets" class="chips" role="group" aria-label="Quick presets"></div>
+      <form id="editor-form" novalidate autocomplete="off">
+        <div class="field">
+          <label for="f-kind">What are you sharing?</label>
+          <select id="f-kind">
+            <option value="domain">Website or web app (domain name)</option>
+            <option value="tcp">Game or app (TCP port)</option>
+            <option value="udp">Game or app (UDP port)</option>
+            <option value="http">Website, plain HTTP only (domain name)</option>
+            <option value="tls">Website, HTTPS passthrough only (domain name)</option>
+          </select>
+        </div>
+        <div class="field" id="row-domain">
+          <label for="f-domain">Domain name</label>
+          <input id="f-domain" type="text" inputmode="url" placeholder="play.example.com" spellcheck="false" autocapitalize="off">
+          <p class="hint">This name must already point at your tunnel server (ask the server admin).</p>
+          <p class="field-error" id="err-domain" hidden></p>
+        </div>
+        <div class="field" id="row-port">
+          <label for="f-port">Port</label>
+          <input id="f-port" type="text" inputmode="numeric" placeholder="25565">
+          <p class="hint">The same port number is used on the server and on this computer.</p>
+          <p class="field-error" id="err-port" hidden></p>
+        </div>
+        <div class="field" id="row-local">
+          <label for="f-local">Local port (where the app runs on this computer)</label>
+          <input id="f-local" type="text" inputmode="numeric" placeholder="30000">
+          <p class="field-error" id="err-local" hidden></p>
+        </div>
+        <div class="field">
+          <label for="f-label">Name <span class="muted">(optional)</span></label>
+          <input id="f-label" type="text" maxlength="64" placeholder="Friday night game">
+          <p class="field-error" id="err-label" hidden></p>
+        </div>
+        <div class="preview" aria-live="polite">
+          <span class="muted">Friends will connect to</span>
+          <code id="preview-address" class="preview-address">…</code>
+          <span class="muted small">Tunnel setting: <code id="preview-spec">…</code></span>
+        </div>
+        <p id="form-error" class="alert" role="alert" hidden></p>
+        <div class="form-actions">
+          <button type="submit" id="save-button" class="btn primary">Add service</button>
+          <button type="button" id="cancel-button" class="btn ghost">Cancel</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <footer class="wrap footer">
+    <span id="footer-version">careless-tunnel</span>
+    <span>This dashboard only works on this computer.</span>
+  </footer>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

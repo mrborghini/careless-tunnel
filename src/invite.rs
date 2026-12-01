@@ -29,6 +29,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     cli::{DEFAULT_SERVER_PORT, parse_specs},
+    client_ui::DEFAULT_UI_URL,
     crypto::sha256,
     domain::normalize_host,
     error::{Error, Result},
@@ -502,6 +503,12 @@ pub fn unix_command(url: &str) -> String {
 
 pub fn windows_command(url: &str) -> String {
     format!("irm {url} | iex")
+}
+
+/// Printed under the invite commands: where the installed device's dashboard
+/// lives (every generated installer starts the owner with it enabled).
+pub fn dashboard_note() -> String {
+    format!("Once installed, the client dashboard runs locally on the device at {DEFAULT_UI_URL}")
 }
 
 /// Shape check for a presented invite token: exactly 43 base64url characters.
@@ -1111,6 +1118,21 @@ mod tests {
         );
         assert!(script.contains("$CtServer = 'dnd.example.com:9000'"));
         assert!(script.contains("$CtExpose = 'domain:dnd.example.com:30000 tcp:25565'"));
+    }
+
+    #[test]
+    fn scripts_persist_dashboard_edits_and_print_the_dashboard_url() {
+        for os in [ScriptOs::Unix, ScriptOs::Windows] {
+            let script = render_script(os, &spec(), &secret(TOKEN)).unwrap();
+            assert!(script.contains(DEFAULT_UI_URL), "{os:?} lacks the URL");
+            assert!(script.contains("--config"), "{os:?} lacks --config");
+            assert!(
+                script.contains("mappings.json"),
+                "{os:?} lacks mappings.json"
+            );
+        }
+        assert!(dashboard_note().contains(DEFAULT_UI_URL));
+        assert!(!dashboard_note().contains('\n'));
     }
 
     #[test]

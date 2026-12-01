@@ -15,6 +15,7 @@ Read them in this order the first time. Each page assumes the ones above it.
 | [security.md](security.md) | What the token protects, how the handshake binds to the TLS session, the key schedule |
 | [invites.md](invites.md) | One-command client onboarding: the admin API, one-time install links, the generated scripts, the threat model |
 | [wake-and-power.md](wake-and-power.md) | Standby, Wake-on-LAN, idle poweroff and the inhibitor API |
+| [client-ui.md](client-ui.md) | The owner's local web dashboard, hot reload, the config file and its hardening |
 
 If you only want the shape of the thing, the topology and module map diagrams in
 [architecture.md](architecture.md) cover it in about a minute.

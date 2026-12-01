@@ -25,6 +25,19 @@ use tokio::{
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef-tunnel";
 const PUBLIC_URL: &str = "https://invite.example.com";
+const DASHBOARD_URL: &str = "http://127.0.0.1:24532";
+/// The banner every installer prints last, byte for byte.
+const DASHBOARD_BANNER: &str = "\
+================================================================
+  careless-tunnel is installed and running!
+
+  Open this URL in your browser to view & manage domains/ports:
+    http://127.0.0.1:24532
+================================================================
+";
+/// The dashboard note `invite` prints under its commands.
+const DASHBOARD_NOTE: &str =
+    "Once installed, the client dashboard runs locally on the device at http://127.0.0.1:24532";
 
 fn command() -> Command {
     let mut command = Command::new(assert_cmd::cargo::cargo_bin!("careless-tunnel"));
@@ -703,6 +716,16 @@ async fn cli_mints_lists_and_revokes_invites_online() {
         "{stdout}"
     );
     assert!(stdout.contains("expires in 10m"), "{stdout}");
+    // The dashboard note sits under the commands, on a line of its own.
+    let windows_line = stdout
+        .lines()
+        .position(|line| line.contains("| iex"))
+        .unwrap();
+    let note_line = stdout
+        .lines()
+        .position(|line| line.trim() == DASHBOARD_NOTE)
+        .unwrap_or_else(|| panic!("no dashboard note:\n{stdout}"));
+    assert!(note_line > windows_line, "{stdout}");
     assert!(
         !stdout.contains(TOKEN),
         "the tunnel token must never be printed"
@@ -1029,6 +1052,7 @@ fn offline_out_writes_a_private_file_and_never_overwrites() {
     run()
         .success()
         .stdout(predicate::str::contains("-ExecutionPolicy Bypass -File"))
+        .stdout(predicate::str::contains(DASHBOARD_NOTE))
         .stdout(predicate::str::contains(TOKEN).not());
     let script = std::fs::read_to_string(&out).unwrap();
     assert!(script.contains("$CtServer = '203.0.113.7:9443'"));
@@ -1092,9 +1116,45 @@ fn windows_script_is_strict_and_keeps_the_token_out_of_task_arguments() {
         "$env:LOCALAPPDATA",
         "$env:ProgramFiles",
         "-cnotmatch",
+        // Dashboard edits persist: mappings.json next to the binary, seeded
+        // once (never replaced) and passed to the owner with --config.
+        "$MappingsPath = Join-Path $InstallDir 'mappings.json'",
+        "$mappingsKept = Test-Path -LiteralPath $MappingsPath",
+        "if ($mappingsKept) {",
+        "\"{`n  `\"version`\": 1,`n  `\"mappings`\": [`n$entries`n  ]`n}`n\"",
+        "\"    {`n      `\"spec`\": `\"$_`\"`n    }\"",
+        "(New-Object Text.UTF8Encoding($false))",
+        "$ownerArgs = @()",
+        // Start-Process joins arguments unquoted, so the path is quoted.
+        "'$ownerArgs += @(''--config'', (''\"'' + (Join-Path $PSScriptRoot ''mappings.json'') + ''\"''))',",
+        "$DashboardUrl = 'http://127.0.0.1:24532'",
     ] {
         assert!(script.contains(needle), "missing {needle}");
     }
+    // Specs are no longer passed on the command line (they would come back
+    // after a removal in the dashboard), only through mappings.json.
+    assert!(!script.contains("$ownerArgs = @($ExposeItems)"));
+    // The banner is printed last, line for line, with the clickable URL.
+    let banner: Vec<String> = DASHBOARD_BANNER
+        .lines()
+        .map(|line| match line {
+            "" => "Write-Host ''".to_owned(),
+            "    http://127.0.0.1:24532" => "Write-Host \"    $DashboardUrl\"".to_owned(),
+            line => format!("Write-Host '{line}'"),
+        })
+        .collect();
+    let lines: Vec<&str> = script.lines().map(str::trim).collect();
+    let start = lines
+        .windows(banner.len())
+        .position(|window| window == banner.as_slice())
+        .unwrap_or_else(|| panic!("banner missing:\n{script}"));
+    assert!(
+        lines[start + banner.len()..]
+            .iter()
+            .all(|line| !line.starts_with("Write-Host")),
+        "the banner must be printed last"
+    );
+    assert!(script.contains(DASHBOARD_URL));
     let token_lines: Vec<_> = script.lines().filter(|line| line.contains(TOKEN)).collect();
     assert_eq!(token_lines, vec![format!("$CtToken = '{TOKEN}'")]);
     let task_line = script
@@ -1161,6 +1221,21 @@ mod unix_script {
     use super::*;
 
     const TAG: &str = "v0.3.0";
+
+    /// What the installers seed: the format the owner itself writes.
+    const SEEDED_MAPPINGS: &str = "\
+{
+  \"version\": 1,
+  \"mappings\": [
+    {
+      \"spec\": \"domain:dnd.example.com:30000\"
+    },
+    {
+      \"spec\": \"tcp:25565\"
+    }
+  ]
+}
+";
 
     fn write_executable(path: &Path, contents: &str) {
         fs::write(path, contents).unwrap();
@@ -1370,16 +1445,27 @@ mod unix_script {
         let unit = fs::read_to_string(&unit_path).unwrap();
         assert_eq!(mode(&unit_path), 0o644);
         for needle in [
-            "ExecStart=/usr/local/bin/careless-tunnel domain:dnd.example.com:30000 tcp:25565 ip:192.168.1.20 --server dnd.example.com:9000",
+            "ExecStart=/usr/local/bin/careless-tunnel ip:192.168.1.20 --server dnd.example.com:9000 --config /var/lib/careless-tunnel/mappings.json\n",
             "EnvironmentFile=/etc/careless-tunnel/tunnel.env",
             "User=careless-tunnel",
             "NoNewPrivileges=true",
             "ProtectSystem=strict",
+            // The only writable path: the dashboard's mappings, not /etc.
+            "StateDirectory=careless-tunnel\n",
+            "StateDirectoryMode=0700\n",
             "Restart=on-failure",
         ] {
             assert!(unit.contains(needle), "unit lacks {needle}:\n{unit}");
         }
+        assert!(!unit.contains("ReadWritePaths"), "{unit}");
         assert!(!unit.contains(TOKEN));
+        // The mappings live in the --config file only, never on ExecStart.
+        assert!(!unit.contains("tcp:25565"), "{unit}");
+        let state_dir = fixture.root("var/lib/careless-tunnel");
+        assert_eq!(mode(&state_dir), 0o700);
+        let mappings = state_dir.join("mappings.json");
+        assert_eq!(fs::read_to_string(&mappings).unwrap(), SEEDED_MAPPINGS);
+        assert_eq!(mode(&mappings), 0o600);
         let calls = fixture.calls();
         for needle in [
             "useradd --system",
@@ -1390,9 +1476,168 @@ mod unix_script {
         ] {
             assert!(calls.contains(needle), "missing call {needle}:\n{calls}");
         }
+        // Root reclaims the state directory before writing into it and never
+        // chowns anything inside it (systemd hands it to the service user).
+        assert!(
+            calls.contains(&format!("chown 0:0 {}", state_dir.display())),
+            "{calls}"
+        );
+        assert!(!calls.contains("mappings.json"), "{calls}");
         assert!(!calls.contains(TOKEN));
         assert!(stdout.contains("SHA-256 verified"));
-        assert!(stdout.contains("installed and running"));
+        assert!(stdout.contains("Saved the initial mappings to"), "{stdout}");
+        assert!(
+            stdout.contains("domain:dnd.example.com:30000 tcp:25565\n"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("ssh -L 24532:127.0.0.1:24532"), "{stdout}");
+        assert!(
+            stdout.ends_with(&format!("\n{DASHBOARD_BANNER}")),
+            "{stdout}"
+        );
+
+        // Re-running (upgrade, new token) keeps the mappings edited in the
+        // dashboard instead of resetting them to the invite's list.
+        let edited = "{\n  \"version\": 1,\n  \"mappings\": [\n    {\n      \"spec\": \"udp:19132\",\n      \"label\": \"Bedrock\"\n    }\n  ]\n}\n";
+        fs::write(&mappings, edited).unwrap();
+        let stdout = assert_success(&fixture.run(&script(), "Linux", "x86_64", "0", true));
+        assert_eq!(fs::read_to_string(&mappings).unwrap(), edited);
+        assert!(
+            stdout.contains("Kept the existing dashboard mappings"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("kept your saved mappings in"), "{stdout}");
+        assert!(
+            stdout.ends_with(&format!("\n{DASHBOARD_BANNER}")),
+            "{stdout}"
+        );
+        assert!(
+            !fixture
+                .calls()
+                .contains(&format!("chown 0:0 {}", state_dir.display())),
+            "a kept state directory must not be touched"
+        );
+    }
+
+    /// Kills the owner when a test fails half-way.
+    struct Owner(std::process::Child);
+
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Starts the real binary with the Linux unit's ExecStart arguments, kept
+    /// local: the server and forwarding target become loopback addresses, the
+    /// config path the fixture's file, and the dashboard a free port.
+    async fn start_owner(fixture: &Fixture, exec_args: &[String], ui: SocketAddr) -> Owner {
+        let config = fixture.root("var/lib/careless-tunnel/mappings.json");
+        let args: Vec<String> = exec_args
+            .iter()
+            .map(|arg| match arg.as_str() {
+                "ip:192.168.1.20" => "ip:127.0.0.1".to_owned(),
+                "dnd.example.com:9000" => "127.0.0.1:9".to_owned(),
+                "/var/lib/careless-tunnel/mappings.json" => config.display().to_string(),
+                other => other.to_owned(),
+            })
+            .collect();
+        let log = fs::File::create(fixture.sandbox.path("owner.log")).unwrap();
+        let child = Command::new(assert_cmd::cargo::cargo_bin!("careless-tunnel"))
+            .args(&args)
+            .arg("--ui-bind")
+            .arg(ui.to_string())
+            .env("CARELESS_TUNNEL_TOKEN", TOKEN)
+            .stdout(std::process::Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let owner = Owner(child);
+        let started = std::time::Instant::now();
+        while TcpStream::connect(ui).await.is_err() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "dashboard never started:\n{}",
+                fs::read_to_string(fixture.sandbox.path("owner.log")).unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        owner
+    }
+
+    async fn dashboard_specs(ui: SocketAddr) -> (Value, Vec<String>) {
+        let response = http(ui, "GET", "/api/status", &[], None).await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        let status = response.json();
+        let specs = status["mappings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|mapping| mapping["spec"].as_str().unwrap().to_owned())
+            .collect();
+        (status, specs)
+    }
+
+    /// The installer's exact arguments and seeded file, run with the real
+    /// binary: the dashboard serves the invite's mappings from --config, and a
+    /// removal made there survives a restart (as after a reboot) because no
+    /// mapping is re-added from the command line.
+    #[tokio::test]
+    async fn installed_owner_loads_the_seed_and_keeps_dashboard_edits_across_restarts() {
+        let fixture = Fixture::new("linux-e2e");
+        assert_success(&fixture.run(&script(), "Linux", "x86_64", "0", true));
+        let unit =
+            fs::read_to_string(fixture.root("etc/systemd/system/careless-tunnel-owner.service"))
+                .unwrap();
+        let exec_args: Vec<String> = unit
+            .lines()
+            .find_map(|line| line.strip_prefix("ExecStart=/usr/local/bin/careless-tunnel "))
+            .unwrap()
+            .split(' ')
+            .map(str::to_owned)
+            .collect();
+        let config = fixture.root("var/lib/careless-tunnel/mappings.json");
+        let ui = SocketAddr::from((
+            [127, 0, 0, 1],
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port(),
+        ));
+
+        let owner = start_owner(&fixture, &exec_args, ui).await;
+        let (status, specs) = dashboard_specs(ui).await;
+        assert_eq!(specs, ["domain:dnd.example.com:30000", "tcp:25565"]);
+        assert_eq!(status["persisted"], true, "{status}");
+        assert_eq!(status["config_path"], config.display().to_string());
+        assert!(
+            status["mappings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|mapping| mapping["from_command_line"] == false),
+            "{status}"
+        );
+
+        let csrf = status["csrf_token"].as_str().unwrap().to_owned();
+        let origin = format!("http://{ui}");
+        let removed = http(
+            ui,
+            "DELETE",
+            "/api/mappings/tcp:25565",
+            &[("X-CT-CSRF", csrf.as_str()), ("Origin", origin.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(removed.status, 200, "{}", removed.body);
+        drop(owner);
+        assert!(!fs::read_to_string(&config).unwrap().contains("tcp:25565"));
+
+        let _owner = start_owner(&fixture, &exec_args, ui).await;
+        let (_, specs) = dashboard_specs(ui).await;
+        assert_eq!(specs, ["domain:dnd.example.com:30000"]);
     }
 
     #[test]
@@ -1409,10 +1654,17 @@ mod unix_script {
         assert_eq!(mode(&launcher), 0o700);
         let launcher_text = fs::read_to_string(&launcher).unwrap();
         assert!(!launcher_text.contains(TOKEN));
-        assert!(launcher_text.contains(&format!(
-            "exec '{}' 'domain:dnd.example.com:30000' 'tcp:25565' 'ip:192.168.1.20' --server 'dnd.example.com:9000'",
-            binary.display()
-        )));
+        let mappings = config.join("mappings.json");
+        assert!(
+            launcher_text.contains(&format!(
+                "exec '{}' 'ip:192.168.1.20' --server 'dnd.example.com:9000' --config '{}'\n",
+                binary.display(),
+                mappings.display()
+            )),
+            "{launcher_text}"
+        );
+        assert_eq!(fs::read_to_string(&mappings).unwrap(), SEEDED_MAPPINGS);
+        assert_eq!(mode(&mappings), 0o600);
         let plist_path = home.join("Library/LaunchAgents/com.careless-tunnel.owner.plist");
         let plist = fs::read_to_string(&plist_path).unwrap();
         assert!(!plist.contains(TOKEN));
@@ -1445,6 +1697,10 @@ mod unix_script {
         assert!(calls.contains("launchctl kickstart -k gui/501/com.careless-tunnel.owner"));
         assert!(!calls.contains("systemctl"));
         assert!(stdout.contains("per-user LaunchAgent"));
+        assert!(
+            stdout.ends_with(&format!("\n{DASHBOARD_BANNER}")),
+            "{stdout}"
+        );
 
         // The launcher hands the token to the owner through the environment only.
         let args_out = fixture.sandbox.path("args.out");
@@ -1459,7 +1715,10 @@ mod unix_script {
         assert!(status.success());
         assert_eq!(
             fs::read_to_string(&args_out).unwrap(),
-            "domain:dnd.example.com:30000\ntcp:25565\nip:192.168.1.20\n--server\ndnd.example.com:9000\n"
+            format!(
+                "ip:192.168.1.20\n--server\ndnd.example.com:9000\n--config\n{}\n",
+                mappings.display()
+            )
         );
         assert_eq!(fs::read_to_string(&env_out).unwrap(), TOKEN);
     }
@@ -1471,6 +1730,15 @@ mod unix_script {
         let config = fixture.root("Library/Application Support/careless-tunnel");
         assert_eq!(mode(&config.join("tunnel.env")), 0o600);
         assert_eq!(mode(&config.join("run-owner.sh")), 0o700);
+        let mappings = config.join("mappings.json");
+        assert_eq!(fs::read_to_string(&mappings).unwrap(), SEEDED_MAPPINGS);
+        assert_eq!(mode(&mappings), 0o600);
+        // The path contains a space, so it must reach the owner quoted.
+        let launcher_text = fs::read_to_string(config.join("run-owner.sh")).unwrap();
+        assert!(
+            launcher_text.contains(&format!(" --config '{}'\n", mappings.display())),
+            "{launcher_text}"
+        );
         assert_eq!(mode(&fixture.root("usr/local/bin/careless-tunnel")), 0o755);
         let plist_path = fixture.root("Library/LaunchDaemons/com.careless-tunnel.owner.plist");
         assert!(!fs::read_to_string(&plist_path).unwrap().contains(TOKEN));
@@ -1483,7 +1751,15 @@ mod unix_script {
             "{calls}"
         );
         assert!(calls.contains("chown 0:0"));
+        assert!(
+            calls.contains(&format!("chown 0:0 {}", mappings.display())),
+            "{calls}"
+        );
         assert!(stdout.contains("LaunchDaemon"));
+        assert!(
+            stdout.ends_with(&format!("\n{DASHBOARD_BANNER}")),
+            "{stdout}"
+        );
     }
 
     #[test]

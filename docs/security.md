@@ -225,6 +225,16 @@ handshake rather than being told why. `install.sh --rotate-token` restarts the
 server unit so the old token stops working immediately; reinstall each owner and
 monitor with the new token afterwards.
 
+## The owner's local dashboard
+
+The owner's dashboard (`client_ui.rs`) can change which local ports are
+exposed, so it is treated as sensitive even though it is never given the token.
+It refuses non-loopback binds, rejects any `Host` that is not a loopback name
+with its own port (DNS rebinding), and requires a per-process CSRF token plus a
+same-origin `Origin` (when sent) for every state change. Loopback still means
+any local user or program can drive it. Run shared machines with `--no-ui`. See
+[client-ui.md](client-ui.md#security).
+
 ## Current limits
 
 - Protocol version 2 has no backward compatible negotiation. Mixed versions do
