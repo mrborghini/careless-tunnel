@@ -1,0 +1,376 @@
+//! One dashboard mapping per owner declaration (`tcp:25565`,
+//! `domain:dnd.example.com:30000`, ...), validated by the command-line parser.
+
+use std::{fmt, str::FromStr};
+
+use crate::{
+    cli::parse_mapping_specs,
+    domain::{DomainRouteKind, DomainSpec},
+    error::{Error, Result},
+    protocol::{PortProtocol, PortSpec},
+};
+
+/// Longest declaration accepted from the dashboard or a config file.
+const MAX_SPEC_LEN: usize = 300;
+/// Longest user-set friendly name, in characters.
+pub const MAX_LABEL_CHARS: usize = 64;
+
+/// A single owner mapping in canonical form.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum OwnerSpec {
+    Tcp(u16),
+    Udp(u16),
+    /// HTTP `Host` and TLS SNI routing for one hostname.
+    Domain {
+        host: String,
+        local_port: u16,
+    },
+    Http {
+        host: String,
+        local_port: u16,
+    },
+    Tls {
+        host: String,
+        local_port: u16,
+    },
+}
+
+impl OwnerSpec {
+    /// Parses one declaration with the strict command-line rules. Errors never
+    /// echo input that is not a recognized mapping kind, so a pasted
+    /// `token:<value>` cannot leak into a response or log.
+    pub fn parse(value: &str) -> Result<Self> {
+        let value = value.trim();
+        if value.len() > MAX_SPEC_LEN {
+            return Err(Error::Cli("mapping is too long".into()));
+        }
+        let kind = value
+            .split_once(':')
+            .map(|(kind, _)| kind.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(kind.as_str(), "tcp" | "udp" | "domain" | "http" | "tls") {
+            return Err(Error::Cli(
+                "unsupported mapping type; use tcp:<port>, udp:<port>, domain:<host>:<port>, http:<host>:<port>, or tls:<host>:<port>".into(),
+            ));
+        }
+        let (ports, domains) = parse_mapping_specs(&[value.to_owned()])?;
+        let spec = match (kind.as_str(), ports.as_slice(), domains.as_slice()) {
+            ("tcp", [port], []) => Self::Tcp(port.port),
+            ("udp", [port], []) => Self::Udp(port.port),
+            ("domain", [], [http, ..]) => Self::Domain {
+                host: http.host.clone(),
+                local_port: http.local_port,
+            },
+            ("http", [], [route]) => Self::Http {
+                host: route.host.clone(),
+                local_port: route.local_port,
+            },
+            ("tls", [], [route]) => Self::Tls {
+                host: route.host.clone(),
+                local_port: route.local_port,
+            },
+            _ => return Err(Error::Cli("invalid mapping".into())),
+        };
+        Ok(spec)
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Tcp(_) => "tcp",
+            Self::Udp(_) => "udp",
+            Self::Domain { .. } => "domain",
+            Self::Http { .. } => "http",
+            Self::Tls { .. } => "tls",
+        }
+    }
+
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            Self::Tcp(_) | Self::Udp(_) => None,
+            Self::Domain { host, .. } | Self::Http { host, .. } | Self::Tls { host, .. } => {
+                Some(host)
+            }
+        }
+    }
+
+    /// The public port for raw `tcp:` / `udp:` mappings.
+    pub fn public_port(&self) -> Option<u16> {
+        match self {
+            Self::Tcp(port) | Self::Udp(port) => Some(*port),
+            _ => None,
+        }
+    }
+
+    /// The port on the owner's target that receives the traffic.
+    pub fn local_port(&self) -> u16 {
+        match self {
+            Self::Tcp(port) | Self::Udp(port) => *port,
+            Self::Domain { local_port, .. }
+            | Self::Http { local_port, .. }
+            | Self::Tls { local_port, .. } => *local_port,
+        }
+    }
+
+    pub fn is_udp(&self) -> bool {
+        matches!(self, Self::Udp(_))
+    }
+
+    /// What people type to reach this mapping, given the public server host.
+    pub fn public_address(&self, public_host: &str) -> String {
+        match self {
+            Self::Tcp(port) | Self::Udp(port) => format!("{public_host}:{port}"),
+            Self::Domain { host, .. } | Self::Tls { host, .. } => format!("https://{host}"),
+            Self::Http { host, .. } => format!("http://{host}"),
+        }
+    }
+
+    /// A friendly name derived from well-known ports.
+    pub fn auto_label(&self) -> &'static str {
+        let known = match (self, self.local_port()) {
+            (_, 30000) => Some("Foundry VTT"),
+            (Self::Tcp(_), 25565) => Some("Minecraft Java"),
+            (Self::Udp(_), 19132) => Some("Minecraft Bedrock"),
+            (Self::Tcp(_), 7777) => Some("Terraria"),
+            (Self::Udp(_), 2456) => Some("Valheim"),
+            (Self::Udp(_), 34197) => Some("Factorio"),
+            (Self::Udp(_), 8211) => Some("Palworld"),
+            (_, 27015) => Some("Steam game server"),
+            (Self::Udp(_), 9987) => Some("TeamSpeak"),
+            (_, 64738) => Some("Mumble"),
+            _ => None,
+        };
+        known.unwrap_or(match self {
+            Self::Tcp(_) => "TCP service",
+            Self::Udp(_) => "UDP service",
+            _ => "Web App",
+        })
+    }
+}
+
+impl fmt::Display for OwnerSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp(port) => write!(f, "tcp:{port}"),
+            Self::Udp(port) => write!(f, "udp:{port}"),
+            Self::Domain { host, local_port } => write!(f, "domain:{host}:{local_port}"),
+            Self::Http { host, local_port } => write!(f, "http:{host}:{local_port}"),
+            Self::Tls { host, local_port } => write!(f, "tls:{host}:{local_port}"),
+        }
+    }
+}
+
+impl FromStr for OwnerSpec {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::parse(value)
+    }
+}
+
+/// Validates a whole mapping list together (duplicates, overlapping domain
+/// routes, limits) and expands it into the wire-level port and domain lists.
+pub fn validate(specs: &[OwnerSpec]) -> Result<(Vec<PortSpec>, Vec<DomainSpec>)> {
+    let values: Vec<String> = specs.iter().map(ToString::to_string).collect();
+    parse_mapping_specs(&values)
+}
+
+/// Expands already-validated mappings into wire-level port and domain lists.
+pub fn expand(specs: &[OwnerSpec]) -> (Vec<PortSpec>, Vec<DomainSpec>) {
+    let mut ports = Vec::new();
+    let mut domains = Vec::new();
+    let mut route = |kind, host: &str, local_port| {
+        domains.push(DomainSpec {
+            kind,
+            host: host.to_owned(),
+            local_port,
+        });
+    };
+    for spec in specs {
+        match spec {
+            OwnerSpec::Tcp(port) => ports.push(PortSpec {
+                protocol: PortProtocol::Tcp,
+                port: *port,
+            }),
+            OwnerSpec::Udp(port) => ports.push(PortSpec {
+                protocol: PortProtocol::Udp,
+                port: *port,
+            }),
+            OwnerSpec::Domain { host, local_port } => {
+                route(DomainRouteKind::Http, host, *local_port);
+                route(DomainRouteKind::Tls, host, *local_port);
+            }
+            OwnerSpec::Http { host, local_port } => {
+                route(DomainRouteKind::Http, host, *local_port);
+            }
+            OwnerSpec::Tls { host, local_port } => route(DomainRouteKind::Tls, host, *local_port),
+        }
+    }
+    (ports, domains)
+}
+
+/// Rebuilds mappings from parsed command-line routes. A matching HTTP and TLS
+/// route pair collapses into one `domain:` mapping, which is equivalent.
+pub fn from_routes(ports: &[PortSpec], domains: &[DomainSpec]) -> Vec<OwnerSpec> {
+    let has = |kind, spec: &DomainSpec| {
+        domains.iter().any(|other| {
+            other.kind == kind && other.host == spec.host && other.local_port == spec.local_port
+        })
+    };
+    let mut specs = Vec::new();
+    for spec in domains {
+        let host = spec.host.clone();
+        let local_port = spec.local_port;
+        match spec.kind {
+            DomainRouteKind::Http if has(DomainRouteKind::Tls, spec) => {
+                specs.push(OwnerSpec::Domain { host, local_port });
+            }
+            DomainRouteKind::Http => specs.push(OwnerSpec::Http { host, local_port }),
+            DomainRouteKind::Tls if has(DomainRouteKind::Http, spec) => {}
+            DomainRouteKind::Tls => specs.push(OwnerSpec::Tls { host, local_port }),
+        }
+    }
+    specs.extend(ports.iter().map(|port| match port.protocol {
+        PortProtocol::Tcp => OwnerSpec::Tcp(port.port),
+        PortProtocol::Udp => OwnerSpec::Udp(port.port),
+    }));
+    specs
+}
+
+/// Trims a user-set friendly name; empty means "use the automatic name".
+pub fn normalize_label(label: Option<&str>) -> Result<Option<String>> {
+    let Some(label) = label.map(str::trim).filter(|label| !label.is_empty()) else {
+        return Ok(None);
+    };
+    if label.chars().count() > MAX_LABEL_CHARS {
+        return Err(Error::Cli(format!(
+            "name must be at most {MAX_LABEL_CHARS} characters"
+        )));
+    }
+    if label.chars().any(char::is_control) {
+        return Err(Error::Cli("name cannot contain control characters".into()));
+    }
+    Ok(Some(label.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_canonicalizes_every_kind() {
+        for (input, canonical, kind) in [
+            ("tcp:25565", "tcp:25565", "tcp"),
+            ("UDP:19132", "udp:19132", "udp"),
+            (
+                " domain:DnD.Example.COM.:30000 ",
+                "domain:dnd.example.com:30000",
+                "domain",
+            ),
+            (
+                "http:app.example.com:8080",
+                "http:app.example.com:8080",
+                "http",
+            ),
+            (
+                "tls:app.example.com:8443",
+                "tls:app.example.com:8443",
+                "tls",
+            ),
+        ] {
+            let spec = OwnerSpec::parse(input).unwrap();
+            assert_eq!(spec.to_string(), canonical);
+            assert_eq!(spec.kind(), kind);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_and_non_mapping_specs_without_echoing_them() {
+        for bad in [
+            "tcp:0",
+            "udp:70000",
+            "domain:127.0.0.1:30000",
+            "domain:nodot:30000",
+            "http:bad_host.example.com:80",
+            "domain:dnd.example.com:0",
+            "ip:127.0.0.1",
+            "ftp:21",
+            "",
+        ] {
+            assert!(OwnerSpec::parse(bad).is_err(), "{bad} should be rejected");
+        }
+        let error = OwnerSpec::parse("token:super-secret-value-0123456789abcdef")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("super-secret"), "{error}");
+        assert!(OwnerSpec::parse(&format!("tcp:{}", "9".repeat(400))).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_duplicates_and_overlapping_domains() {
+        let tcp = OwnerSpec::parse("tcp:25565").unwrap();
+        assert!(validate(&[tcp.clone(), tcp.clone()]).is_err());
+        let udp = OwnerSpec::parse("udp:25565").unwrap();
+        assert!(validate(&[tcp, udp]).is_ok());
+        let domain = OwnerSpec::parse("domain:dnd.example.com:30000").unwrap();
+        let http = OwnerSpec::parse("http:dnd.example.com:30001").unwrap();
+        assert!(validate(&[domain, http]).is_err());
+        assert_eq!(validate(&[]).unwrap(), (vec![], vec![]));
+    }
+
+    #[test]
+    fn expand_and_from_routes_round_trip() {
+        let specs: Vec<OwnerSpec> = [
+            "domain:dnd.example.com:30000",
+            "http:app.example.com:8080",
+            "tls:secure.example.com:8443",
+            "tcp:25565",
+            "udp:19132",
+        ]
+        .iter()
+        .map(|value| OwnerSpec::parse(value).unwrap())
+        .collect();
+        let (ports, domains) = expand(&specs);
+        assert_eq!((ports.clone(), domains.clone()), validate(&specs).unwrap());
+        assert_eq!(from_routes(&ports, &domains), specs);
+    }
+
+    #[test]
+    fn labels_and_addresses_are_friendly() {
+        let label = |value: &str| OwnerSpec::parse(value).unwrap().auto_label();
+        assert_eq!(label("domain:dnd.example.com:30000"), "Foundry VTT");
+        assert_eq!(label("tcp:25565"), "Minecraft Java");
+        assert_eq!(label("udp:19132"), "Minecraft Bedrock");
+        assert_eq!(label("tcp:7777"), "Terraria");
+        assert_eq!(label("udp:2456"), "Valheim");
+        assert_eq!(label("tcp:4000"), "TCP service");
+        assert_eq!(label("udp:4000"), "UDP service");
+        assert_eq!(label("http:app.example.com:8080"), "Web App");
+
+        let address = |value: &str| {
+            OwnerSpec::parse(value)
+                .unwrap()
+                .public_address("tunnel.example.com")
+        };
+        assert_eq!(address("tcp:25565"), "tunnel.example.com:25565");
+        assert_eq!(
+            address("domain:dnd.example.com:30000"),
+            "https://dnd.example.com"
+        );
+        assert_eq!(
+            address("http:app.example.com:8080"),
+            "http://app.example.com"
+        );
+    }
+
+    #[test]
+    fn labels_are_trimmed_and_bounded() {
+        assert_eq!(normalize_label(None).unwrap(), None);
+        assert_eq!(normalize_label(Some("   ")).unwrap(), None);
+        assert_eq!(
+            normalize_label(Some("  Friday D&D  ")).unwrap().as_deref(),
+            Some("Friday D&D")
+        );
+        assert!(normalize_label(Some(&"x".repeat(MAX_LABEL_CHARS + 1))).is_err());
+        assert!(normalize_label(Some("bad\nname")).is_err());
+    }
+}

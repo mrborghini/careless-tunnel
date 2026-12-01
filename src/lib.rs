@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod client_ui;
 pub mod crypto;
 pub mod domain;
 pub mod error;

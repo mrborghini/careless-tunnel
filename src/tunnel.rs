@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 use crate::{
     Result,
     cli::{OwnerConfig, ServerConfig},
+    client_ui::OwnerLink,
     crypto::SessionCrypto,
     domain::{
         DomainRouteKind, DomainSpec, MAX_PEEK_BYTES, PeekResult, extract_http_host, extract_tls_sni,
@@ -1536,9 +1537,29 @@ async fn shutdown_signal() {
 }
 
 pub async fn run_owner(config: OwnerConfig) -> Result<()> {
+    run_owner_linked(config, None).await
+}
+
+/// Runs the owner reconnect loop. With a dashboard `link`, mappings are read
+/// from the link before every attempt, a mapping change or reconnect request
+/// renegotiates the session at once, an empty mapping list pauses the owner,
+/// and connection errors are reported and retried instead of being returned.
+pub async fn run_owner_linked(mut config: OwnerConfig, mut link: Option<OwnerLink>) -> Result<()> {
     let mut established = false;
     let mut delay = Duration::from_secs(1);
     loop {
+        if let Some(link) = link.as_mut() {
+            (config.ports, config.domains) = link.mappings();
+            if config.ports.is_empty() && config.domains.is_empty() {
+                link.report_paused();
+                info!("no mappings configured; owner paused until one is added");
+                tokio::select! {
+                    _ = link.changed() => continue,
+                    _ = shutdown_signal() => return Ok(()),
+                }
+            }
+            link.report_connecting();
+        }
         match connect_client(
             &config.server,
             SessionRole::Owner,
@@ -1552,6 +1573,9 @@ pub async fn run_owner(config: OwnerConfig) -> Result<()> {
             Ok(session) => {
                 established = true;
                 delay = Duration::from_secs(1);
+                if let Some(link) = &link {
+                    link.report_connected();
+                }
                 info!(
                     server = %config.server,
                     target = %config.target_ip,
@@ -1559,19 +1583,42 @@ pub async fn run_owner(config: OwnerConfig) -> Result<()> {
                     domains = ?config.domains,
                     "owner tunnel established"
                 );
-                match run_owner_session(&config, session).await {
+                match run_owner_session(&config, session, link.as_mut()).await {
                     Ok(OwnerExit::Shutdown) => return Ok(()),
-                    Ok(OwnerExit::Disconnected) => warn!("tunnel disconnected; reconnecting"),
-                    Err(error) => warn!(%error, "tunnel failed; reconnecting"),
+                    Ok(OwnerExit::Reload) => {
+                        info!("owner mappings changed; renegotiating with the server");
+                        continue;
+                    }
+                    Ok(OwnerExit::Disconnected) => {
+                        warn!("tunnel disconnected; reconnecting");
+                        if let Some(link) = &link {
+                            link.report_error("the tunnel connection was lost");
+                        }
+                    }
+                    Err(error) => {
+                        warn!(%error, "tunnel failed; reconnecting");
+                        if let Some(link) = &link {
+                            link.report_error(&error.to_string());
+                        }
+                    }
                 }
             }
-            Err(error) if !established => return Err(error),
-            Err(error) => warn!(%error, "reconnect attempt failed"),
+            Err(error) if !established && link.is_none() => return Err(error),
+            Err(error) => {
+                warn!(%error, "connection attempt failed; retrying");
+                if let Some(link) = &link {
+                    link.report_error(&error.to_string());
+                }
+            }
         }
         let jitter = 0.8 + rand::random::<f64>() * 0.4;
         let wait = delay.mul_f64(jitter);
         tokio::select! {
             _ = sleep(wait) => {},
+            _ = owner_link_changed(link.as_mut()) => {
+                delay = Duration::from_secs(1);
+                continue;
+            }
             _ = shutdown_signal() => return Ok(()),
         }
         delay = (delay * 2).min(Duration::from_secs(30));
@@ -1581,9 +1628,23 @@ pub async fn run_owner(config: OwnerConfig) -> Result<()> {
 enum OwnerExit {
     Shutdown,
     Disconnected,
+    /// The dashboard changed the mappings or asked for a reconnect.
+    Reload,
 }
 
-async fn run_owner_session(config: &OwnerConfig, mut session: ClientSession) -> Result<OwnerExit> {
+/// Resolves when the dashboard link reports a change; never without a link.
+async fn owner_link_changed(link: Option<&mut OwnerLink>) {
+    match link {
+        Some(link) => link.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn run_owner_session(
+    config: &OwnerConfig,
+    mut session: ClientSession,
+    mut link: Option<&mut OwnerLink>,
+) -> Result<OwnerExit> {
     let cancel = CancellationToken::new();
     let activity = Activity::new();
     let tcp_cancel = cancel.clone();
@@ -1647,6 +1708,7 @@ async fn run_owner_session(config: &OwnerConfig, mut session: ClientSession) -> 
     let result = loop {
         tokio::select! {
             _ = shutdown_signal() => break OwnerExit::Shutdown,
+            _ = owner_link_changed(link.as_deref_mut()) => break OwnerExit::Reload,
             error = session.connection.closed() => {
                 debug!(%error, "QUIC owner connection closed");
                 break OwnerExit::Disconnected;
@@ -1671,8 +1733,15 @@ async fn run_owner_session(config: &OwnerConfig, mut session: ClientSession) -> 
     if let Some(power) = power {
         power.stop();
     }
-    if matches!(result, OwnerExit::Shutdown) {
-        session.connection.close(0_u32.into(), b"client shutdown");
+    let close_reason: Option<&[u8]> = match result {
+        OwnerExit::Shutdown => Some(b"client shutdown"),
+        // Closing (and draining) first lets the server release the old claims
+        // before the new session asks for the updated mappings.
+        OwnerExit::Reload => Some(b"owner mappings changed"),
+        OwnerExit::Disconnected => None,
+    };
+    if let Some(reason) = close_reason {
+        session.connection.close(0_u32.into(), reason);
         timeout(Duration::from_secs(1), session.endpoint.wait_idle())
             .await
             .ok();

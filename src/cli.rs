@@ -1,5 +1,6 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
     str::FromStr,
     time::Duration,
 };
@@ -8,6 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::{
+    client_ui::{self, ClientUiOptions},
     domain::{DomainRouteKind, DomainSpec, MAX_DOMAINS, normalize_host},
     error::{Error, Result},
     protocol::{PortProtocol, PortSpec, TriggerMode},
@@ -42,6 +44,18 @@ pub struct Cli {
     /// Loopback address for the local shutdown-inhibitor API.
     #[arg(long, default_value = "127.0.0.1:9909")]
     pub inhibit_api: SocketAddr,
+
+    /// Loopback address for the local client dashboard (owner mode).
+    #[arg(long, value_name = "IP:PORT", default_value = client_ui::DEFAULT_UI_BIND)]
+    pub ui_bind: SocketAddr,
+
+    /// Do not start the local client dashboard (owner mode).
+    #[arg(long)]
+    pub no_ui: bool,
+
+    /// JSON file that loads and saves the mappings edited in the dashboard (owner mode).
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -168,7 +182,7 @@ pub struct ServerConfig {
 }
 
 pub enum ParsedCommand {
-    Owner(OwnerConfig),
+    Owner(OwnerConfig, ClientUiOptions),
     Monitor(MonitorConfig),
     Server(ServerConfig),
     GenerateToken,
@@ -231,16 +245,27 @@ impl Cli {
                         "--inhibit-api must bind to a loopback address".into(),
                     ));
                 }
-                let parsed = parse_specs(&self.specs, true)?;
-                Ok(ParsedCommand::Owner(OwnerConfig {
-                    ports: parsed.ports,
-                    domains: parsed.domains,
-                    target_ip: parsed.target_ip.unwrap_or(DEFAULT_TARGET_IP),
-                    token: resolve_token(parsed.token.as_deref())?,
-                    server: normalize_server(server)?,
-                    poweroff_after: self.poweroff_after,
-                    inhibit_api: self.inhibit_api,
-                }))
+                let ui_bind = (!self.no_ui).then_some(self.ui_bind);
+                if let Some(bind) = ui_bind {
+                    client_ui::ensure_loopback(bind)?;
+                }
+                // Saved mappings may come from --config, so the command line may omit them.
+                let parsed = parse_spec_list(&self.specs, true, self.config.is_none())?;
+                Ok(ParsedCommand::Owner(
+                    OwnerConfig {
+                        ports: parsed.ports,
+                        domains: parsed.domains,
+                        target_ip: parsed.target_ip.unwrap_or(DEFAULT_TARGET_IP),
+                        token: resolve_token(parsed.token.as_deref())?,
+                        server: normalize_server(server)?,
+                        poweroff_after: self.poweroff_after,
+                        inhibit_api: self.inhibit_api,
+                    },
+                    ClientUiOptions {
+                        bind: ui_bind,
+                        config_path: self.config,
+                    },
+                ))
             }
         }
     }
@@ -290,6 +315,27 @@ fn push_domain_spec(
 }
 
 fn parse_specs(values: &[String], allow_ip: bool) -> Result<ParsedSpecs> {
+    parse_spec_list(values, allow_ip, true)
+}
+
+/// Strictly validates mapping declarations (`tcp:`, `udp:`, `domain:`, `http:`,
+/// `tls:`) with exactly the command-line rules, including duplicate detection
+/// and limits. `ip:` and `token:` are refused; an empty list is accepted.
+pub fn parse_mapping_specs(values: &[String]) -> Result<(Vec<PortSpec>, Vec<DomainSpec>)> {
+    let parsed = parse_spec_list(values, true, false)?;
+    if parsed.target_ip.is_some() || parsed.token.is_some() {
+        return Err(Error::Cli(
+            "only tcp:, udp:, domain:, http:, and tls: mappings are accepted here".into(),
+        ));
+    }
+    Ok((parsed.ports, parsed.domains))
+}
+
+fn parse_spec_list(
+    values: &[String],
+    allow_ip: bool,
+    require_mapping: bool,
+) -> Result<ParsedSpecs> {
     let mut ports = Vec::new();
     let mut domains = Vec::new();
     let mut ip = None;
@@ -384,7 +430,7 @@ fn parse_specs(values: &[String], allow_ip: bool) -> Result<ParsedSpecs> {
         }
     }
 
-    if ports.is_empty() && domains.is_empty() {
+    if require_mapping && ports.is_empty() && domains.is_empty() {
         return Err(Error::Cli(
             "at least one port or domain specification is required".into(),
         ));

@@ -127,8 +127,9 @@ modifying disk. `install.sh` targets Linux with systemd; `--bind`,
 
 This README covers installing and running it. For how the code works, see
 [docs/](docs/README.md): [architecture](docs/architecture.md),
-[protocol](docs/protocol.md), [security model](docs/security.md) and
-[Wake-on-LAN and idle poweroff](docs/wake-and-power.md), with diagrams in
+[protocol](docs/protocol.md), [security model](docs/security.md),
+[Wake-on-LAN and idle poweroff](docs/wake-and-power.md) and the
+[client dashboard](docs/client-ui.md), with diagrams in
 [docs/diagrams](docs/diagrams).
 
 ## How it fits together
@@ -273,8 +274,20 @@ defaults to `127.0.0.1`, so omit it when the application runs on the owner itsel
 The owner logs the address it resolved when the tunnel comes up.
 
 The owner reconnects with jittered exponential backoff after an established
-session drops. Initial authentication, configuration, or allocation errors are
-returned immediately with exit code 1.
+session drops. With `--no-ui`, initial authentication, configuration, or
+allocation errors are returned immediately with exit code 1. With the dashboard
+enabled (the default), they are shown in the dashboard and retried instead, so
+they can be fixed there without restarting.
+
+### Client dashboard
+
+The owner also serves a local dashboard, by default at
+`http://127.0.0.1:24532`, where non-technical users can see the connection
+state, check that each game or app is running, and add, edit, or remove
+mappings without a terminal. Changes are renegotiated with the server right
+away. Pass `--config <file>` to keep them across restarts, `--ui-bind` to use
+another loopback address, or `--no-ui` to turn it off. The dashboard only binds
+to loopback and never sees the token. See [docs/client-ui.md](docs/client-ui.md).
 
 Allocation is atomic across a request (covering both ports and domains). If any
 requested bind or domain claim fails, the server releases everything from that

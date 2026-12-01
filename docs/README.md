@@ -14,6 +14,7 @@ Read them in this order the first time. Each page assumes the ones above it.
 | [protocol.md](protocol.md) | Frame layouts on the wire, message catalogue, every hard limit in one table |
 | [security.md](security.md) | What the token protects, how the handshake binds to the TLS session, the key schedule |
 | [wake-and-power.md](wake-and-power.md) | Standby, Wake-on-LAN, idle poweroff and the inhibitor API |
+| [client-ui.md](client-ui.md) | The owner's local web dashboard, hot reload, the config file and its hardening |
 
 If you only want the shape of the thing, the topology and module map diagrams in
 [architecture.md](architecture.md) cover it in about a minute.
