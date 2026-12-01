@@ -1,0 +1,475 @@
+name: Release
+
+# Publishing is resumable: the version commit and tag are pushed first, then a
+# DRAFT release is assembled, every asset is uploaded and re-verified against
+# SHA256SUMS, and only then is the release published. If a later step fails,
+# use "Re-run failed jobs" on the same run (the commit/tag step recognises its
+# own earlier push), or dispatch this workflow manually from main: it detects
+# the existing tag whose release is missing or still a draft and finishes that
+# release instead of consuming a new version.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Semantic version component to increment
+        required: true
+        default: patch
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: read
+
+concurrency:
+  group: careless-tunnel-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      should_release: ${{ steps.version.outputs.should_release }}
+      resume: ${{ steps.version.outputs.resume }}
+      base_sha: ${{ steps.version.outputs.base_sha }}
+      build_sha: ${{ steps.version.outputs.build_sha }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    env:
+      BASE_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+      REQUESTED_BUMP: ${{ github.event_name == 'workflow_dispatch' && inputs.bump || 'auto' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          ref: ${{ env.BASE_SHA }}
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Select release mode and version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Succeeds only if the CI workflow passed for the given commit. Manual
+          # dispatches get the same gate as automatic releases.
+          require_ci_success() {
+            local sha="$1"
+            local count
+            count="$(gh api -X GET "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs" \
+              -f head_sha="$sha" -f status=success -f per_page=1 --jq '.total_count')"
+            if [[ ! "$count" =~ ^[0-9]+$ || "$count" -lt 1 ]]; then
+              echo "No successful CI run found for $sha; refusing to release" >&2
+              exit 1
+            fi
+            echo "CI succeeded for $sha"
+          }
+
+          git fetch --quiet --force origin main --tags
+          remote_main="$(git rev-parse origin/main)"
+          if [[ "$remote_main" != "$BASE_SHA" ]]; then
+            if [[ "$REQUESTED_BUMP" != "auto" ]]; then
+              echo "Manual releases must be dispatched from the current main branch" >&2
+              exit 1
+            fi
+            echo "Skipping stale CI result for $BASE_SHA; main is now $remote_main"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          current="$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "careless-tunnel") | .version')"
+          if [[ ! "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "Cargo package version is not a plain semantic version: $current" >&2
+            exit 1
+          fi
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[2]}"
+          patch="${BASH_REMATCH[3]}"
+
+          # Resume mode: the tag for the current Cargo version exists but its
+          # GitHub Release is missing or still a draft.
+          current_tag="v$current"
+          if tag_sha="$(git rev-parse --quiet --verify "refs/tags/$current_tag^{commit}")"; then
+            release_state=""
+            if view_output="$(gh release view "$current_tag" --json isDraft --jq '.isDraft' 2>&1)"; then
+              release_state="$view_output"
+            elif grep -qi "release not found" <<< "$view_output"; then
+              release_state="missing"
+            else
+              echo "$view_output" >&2
+              exit 1
+            fi
+            if [[ "$release_state" == "missing" || "$release_state" == "true" ]]; then
+              if ! git merge-base --is-ancestor "$tag_sha" "$BASE_SHA"; then
+                echo "Tag $current_tag ($tag_sha) is not on main; refusing to resume" >&2
+                exit 1
+              fi
+              tag_subject="$(git show -s --format=%s "$tag_sha")"
+              if [[ "$tag_subject" != "chore(release): $current_tag"* ]]; then
+                echo "Tag $current_tag does not point at its release commit; refusing to resume" >&2
+                exit 1
+              fi
+              unexpected="$(git diff --name-only "$tag_sha^" "$tag_sha" \
+                | grep -Ev '^(Cargo\.toml|Cargo\.lock)$' || true)"
+              if [[ -n "$unexpected" ]]; then
+                echo "Release commit $tag_sha changes more than the version files" >&2
+                exit 1
+              fi
+              # The release commit itself is [skip ci]; its parent carries the CI result.
+              require_ci_success "$(git rev-parse "$tag_sha^")"
+              echo "::warning::Resuming incomplete release $current_tag ($release_state); dispatch again to release newer commits"
+              {
+                echo "should_release=true"
+                echo "resume=true"
+                echo "base_sha=$BASE_SHA"
+                echo "build_sha=$tag_sha"
+                echo "version=$current"
+                echo "tag=$current_tag"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          require_ci_success "$BASE_SHA"
+
+          bump="$REQUESTED_BUMP"
+          if [[ "$bump" == "auto" ]]; then
+            commit_message="$(git show -s --format=%B "$BASE_SHA")"
+            if grep -Fq '[skip release]' <<< "$commit_message"; then
+              echo "Release skipped by commit marker"
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            elif grep -Fq '[release major]' <<< "$commit_message"; then
+              bump="major"
+            elif grep -Fq '[release minor]' <<< "$commit_message"; then
+              bump="minor"
+            else
+              bump="patch"
+            fi
+          fi
+
+          case "$bump" in
+            major) next="$((major + 1)).0.0" ;;
+            minor) next="$major.$((minor + 1)).0" ;;
+            patch) next="$major.$minor.$((patch + 1))" ;;
+            *) echo "Unsupported version bump: $bump" >&2; exit 1 ;;
+          esac
+
+          python3 - "$current" "$next" <<'PY'
+          import pathlib
+          import sys
+
+          path = pathlib.Path("Cargo.toml")
+          old, new = sys.argv[1:]
+          contents = path.read_text()
+          needle = f'version = "{old}"'
+          if contents.count(needle) != 1:
+              raise SystemExit(f"expected exactly one {needle!r} in Cargo.toml")
+          path.write_text(contents.replace(needle, f'version = "{new}"', 1))
+          PY
+
+          cargo check
+          cargo check --locked
+
+          unexpected="$(git diff --name-only \
+            | grep -Ev '^(Cargo\.toml|Cargo\.lock)$' || true)"
+          if [[ -n "$unexpected" ]]; then
+            echo "Version bump changed unexpected files:" >&2
+            echo "$unexpected" >&2
+            exit 1
+          fi
+
+          tag="v$next"
+          if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
+            echo "Tag already exists: $tag" >&2
+            exit 1
+          fi
+
+          echo "Bumping $current to $next ($bump)"
+          {
+            echo "should_release=true"
+            echo "resume=false"
+            echo "base_sha=$BASE_SHA"
+            echo "build_sha=$BASE_SHA"
+            echo "version=$next"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload bumped manifests
+        if: steps.version.outputs.should_release == 'true' && steps.version.outputs.resume != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: version-files
+          path: |
+            Cargo.toml
+            Cargo.lock
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.build_sha }}
+
+      - name: Install ARM64 linker
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Apply bumped manifests
+        if: needs.prepare.outputs.resume != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: version-files
+          path: .
+
+      - name: Check package version
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          actual="$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "careless-tunnel") | .version')"
+          if [[ "$actual" != "$VERSION" ]]; then
+            echo "Building version $actual but releasing $VERSION" >&2
+            exit 1
+          fi
+
+      - name: Build release binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Package release archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          package="careless-tunnel-v${VERSION}-${TARGET}"
+          mkdir -p "dist/$package"
+          install -m 0755 "target/$TARGET/release/careless-tunnel" \
+            "dist/$package/careless-tunnel"
+          install -m 0644 LICENSE "dist/$package/LICENSE"
+          install -m 0644 README.md "dist/$package/README.md"
+          tar -C dist --owner=0 --group=0 --numeric-owner -czf "dist/$package.tar.gz" "$package"
+          tar -tzf "dist/$package.tar.gz"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      attestations: write
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+      BUILD_SHA: ${{ needs.prepare.outputs.build_sha }}
+      RESUME: ${{ needs.prepare.outputs.resume }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Apply bumped manifests
+        if: needs.prepare.outputs.resume != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: version-files
+          path: .
+
+      - name: Download release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Commit version and create tag
+        if: needs.prepare.outputs.resume != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --quiet --force origin main --tags
+          if tag_sha="$(git rev-parse --quiet --verify "refs/tags/$TAG^{commit}")"; then
+            # A failed earlier attempt of this same run may already have pushed
+            # the release commit and tag; accept exactly that and continue.
+            if [[ "$(git rev-parse "$tag_sha^")" == "$BASE_SHA" \
+                  && "$(git rev-parse origin/main)" == "$tag_sha" \
+                  && "$(git show -s --format=%s "$tag_sha")" == "chore(release): $TAG"* ]]; then
+              echo "Release commit and tag $TAG were pushed by an earlier attempt; continuing"
+              exit 0
+            fi
+            echo "Tag already exists: $TAG (dispatch the workflow from main to resume it)" >&2
+            exit 1
+          fi
+          if [[ "$(git rev-parse origin/main)" != "$BASE_SHA" ]]; then
+            echo "main changed while release binaries were building; refusing to publish" >&2
+            exit 1
+          fi
+
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add Cargo.toml Cargo.lock
+          git diff --cached --quiet && {
+            echo "Version files did not change" >&2
+            exit 1
+          }
+          git commit -m "chore(release): $TAG [skip ci] [skip release]"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push --atomic origin HEAD:main "refs/tags/$TAG"
+
+      - name: Verify tag and assemble assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --quiet --force origin --tags
+          tag_sha="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          if [[ "$RESUME" == "true" && "$tag_sha" != "$BUILD_SHA" ]]; then
+            echo "Tag $TAG moved from $BUILD_SHA to $tag_sha; refusing to publish" >&2
+            exit 1
+          fi
+          if [[ "$RESUME" != "true" ]]; then
+            # The release commit must only bump the version on top of the built commit.
+            if [[ "$(git rev-parse "$tag_sha^")" != "$BASE_SHA" ]]; then
+              echo "Tag $TAG is not the release commit on top of $BASE_SHA" >&2
+              exit 1
+            fi
+          fi
+
+          # Ship the installer exactly as committed at the tag.
+          git show "$tag_sha:install.sh" > release-assets/install.sh
+          chmod 0755 release-assets/install.sh
+
+          expected="$(printf '%s\n' \
+            "careless-tunnel-$TAG-aarch64-unknown-linux-gnu.tar.gz" \
+            "careless-tunnel-$TAG-x86_64-unknown-linux-gnu.tar.gz" \
+            install.sh | LC_ALL=C sort)"
+          actual="$(find release-assets -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)"
+          if [[ "$actual" != "$expected" ]]; then
+            printf 'Unexpected release asset set:\n%s\nexpected:\n%s\n' "$actual" "$expected" >&2
+            exit 1
+          fi
+          for archive in release-assets/*.tar.gz; do
+            members="$(tar -tzf "$archive" | LC_ALL=C sort)"
+            package="$(basename "$archive" .tar.gz)"
+            want="$(printf '%s\n' "$package/" "$package/LICENSE" "$package/README.md" \
+              "$package/careless-tunnel" | LC_ALL=C sort)"
+            if [[ "$members" != "$want" ]]; then
+              printf 'Unexpected members in %s:\n%s\n' "$archive" "$members" >&2
+              exit 1
+            fi
+          done
+
+          (cd release-assets && sha256sum ./*.tar.gz ./install.sh > SHA256SUMS)
+          cat release-assets/SHA256SUMS
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: |
+            release-assets/*.tar.gz
+            release-assets/install.sh
+            release-assets/SHA256SUMS
+
+      - name: Create or reuse draft release and upload assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if view_output="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>&1)"; then
+            if [[ "$view_output" != "true" ]]; then
+              echo "Release $TAG is already published; refusing to modify it" >&2
+              exit 1
+            fi
+            echo "Reusing draft release $TAG"
+          elif grep -qi "release not found" <<< "$view_output"; then
+            gh release create "$TAG" --draft --verify-tag --generate-notes --title "$TAG"
+          else
+            echo "$view_output" >&2
+            exit 1
+          fi
+
+          # Remove stale assets left in the draft by an earlier partial run.
+          expected_names=" $(find release-assets -maxdepth 1 -type f -printf '%f ')"
+          while IFS= read -r name; do
+            if [[ -n "$name" && "$expected_names" != *" $name "* ]]; then
+              gh release delete-asset "$TAG" "$name" --yes
+            fi
+          done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
+
+          gh release upload "$TAG" release-assets/* --clobber
+
+      - name: Verify uploaded assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf verify-assets
+          mkdir verify-assets
+          gh release download "$TAG" --dir verify-assets
+          actual="$(find verify-assets -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)"
+          expected="$(find release-assets -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)"
+          if [[ "$actual" != "$expected" ]]; then
+            printf 'Uploaded assets differ:\n%s\nexpected:\n%s\n' "$actual" "$expected" >&2
+            exit 1
+          fi
+          cmp release-assets/SHA256SUMS verify-assets/SHA256SUMS
+          (cd verify-assets && sha256sum --check --strict SHA256SUMS)
+
+      - name: Publish release
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release edit "$TAG" --draft=false
+          gh release view "$TAG" --json isDraft,url --jq '"published=\(.isDraft | not) \(.url)"'

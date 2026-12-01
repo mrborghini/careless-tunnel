@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="688" viewBox="0 0 980 688" role="img">
+  <title>Handshake and authentication sequence between a client and the public server</title>
+  <defs>
+    <marker id="aSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+    <marker id="aBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/></marker>
+    <marker id="aGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#059669"/></marker>
+    <marker id="aRed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#dc2626"/></marker>
+  </defs>
+  <style>
+    .bg { fill: #fbfcfd; }
+    .h1 { font: 600 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .sub { font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+    .name { font: 600 13px ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; fill: #0f172a; }
+    .edge { font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .edgeSub { font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+    .note { font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #334155; }
+    .noteMono { font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; fill: #334155; }
+    .red { font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #b91c1c; }
+    .life { stroke: #cbd5e1; stroke-width: 1.4; stroke-dasharray: 5 5; }
+    .lBlue { stroke: #2563eb; stroke-width: 1.7; fill: none; }
+    .lGreen { stroke: #059669; stroke-width: 1.7; fill: none; }
+    .lRed { stroke: #dc2626; stroke-width: 1.7; fill: none; stroke-dasharray: 6 4; }
+    .rule { stroke: #e2e8f0; stroke-width: 1.4; }
+  </style>
+  <rect class="bg" width="980" height="688"/>
+  <text class="h1" x="28" y="40">Handshake and authentication</text>
+  <text class="sub" x="28" y="62">Nothing is bound and nothing is answered until the token proof verifies.</text>
+
+  <rect x="130" y="88" width="240" height="42" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text class="name" x="250" y="114" text-anchor="middle">client (owner or monitor)</text>
+  <rect x="610" y="88" width="240" height="42" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text class="name" x="730" y="114" text-anchor="middle">public server</text>
+  <path class="life" d="M250,132 V560"/>
+  <path class="life" d="M730,132 V560"/>
+
+  <path class="lBlue" d="M256,168 H724" marker-start="url(#aBlue)" marker-end="url(#aBlue)"/>
+  <text class="edge" x="490" y="158" text-anchor="middle">QUIC and TLS 1.3, in-memory self-signed certificate</text>
+  <text class="edgeSub" x="490" y="188" text-anchor="middle">the certificate is never validated, the token proof takes its place</text>
+
+  <rect x="270" y="204" width="440" height="34" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text class="note" x="490" y="226" text-anchor="middle">both sides export the same 32 byte TLS keying material</text>
+
+  <path class="lGreen" d="M254,278 H724" marker-end="url(#aGreen)"/>
+  <text class="edge" x="490" y="268" text-anchor="middle">Init: role, ports, domains, 12 byte nonce, 32 byte proof</text>
+  <text class="edgeSub" x="490" y="298" text-anchor="middle">proof covers the exporter and the canonical Init bytes</text>
+
+  <rect x="600" y="322" width="350" height="52" rx="6" fill="#eff6ff" stroke="#93b4fd" stroke-width="1.2"/>
+  <text class="noteMono" x="614" y="342">verify_client_proof</text>
+  <text class="note" x="614" y="362">then claim ports and domains, bind public sockets</text>
+
+  <path class="lBlue" d="M726,412 H256" marker-end="url(#aBlue)"/>
+  <text class="edge" x="490" y="402" text-anchor="middle">Ack: mapping ids and server nonce, signed the same way</text>
+
+  <rect x="30" y="436" width="330" height="34" rx="6" fill="#ecfdf5" stroke="#8fd8bd" stroke-width="1.2"/>
+  <text class="noteMono" x="44" y="458">verify_ack_proof</text>
+
+  <rect x="222" y="490" width="536" height="34" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text class="note" x="490" y="512" text-anchor="middle">both derive directional keys: HKDF over exporter, token, both nonces, transcript</text>
+
+  <path class="lGreen" d="M254,558 H724" marker-end="url(#aGreen)"/>
+  <text class="edge" x="490" y="548" text-anchor="middle">Ready, the first encrypted control frame</text>
+
+  <path class="rule" d="M28,592 H952"/>
+  <text class="h1" x="28" y="620" style="font-size:13px">If the proof does not verify</text>
+  <path class="lRed" d="M726,650 H256" marker-end="url(#aRed)"/>
+  <text class="red" x="490" y="640" text-anchor="middle">the connection closes with no reply at all</text>
+  <text class="sub" x="490" y="670" text-anchor="middle">no port is bound, no signed error is sent, so an unauthenticated peer learns nothing</text>
+</svg>

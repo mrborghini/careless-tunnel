@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="648" viewBox="0 0 980 648" role="img">
+  <title>Lifecycle of a public port mapping on the server</title>
+  <defs>
+    <marker id="aSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+    <marker id="aRed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#dc2626"/></marker>
+  </defs>
+  <style>
+    .bg { fill: #fbfcfd; }
+    .h1 { font: 600 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .sub { font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+    .st { font: 600 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .stSub { font: 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+    .edge { font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
+    .edgeRed { font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #b91c1c; }
+    .lSlate { stroke: #475569; stroke-width: 1.7; fill: none; }
+    .lRed { stroke: #dc2626; stroke-width: 1.6; fill: none; stroke-dasharray: 6 4; }
+  </style>
+  <rect class="bg" width="980" height="648"/>
+  <text class="h1" x="28" y="40">Mapping lifecycle</text>
+  <text class="sub" x="28" y="62">One slot per route. A request gets all of its ports and domains or none of them.</text>
+
+  <rect x="390" y="90" width="200" height="48" rx="24" fill="#f1f5f9" stroke="#475569" stroke-width="1.5"/>
+  <text class="st" x="490" y="120" text-anchor="middle">not in the registry</text>
+
+  <rect x="390" y="200" width="200" height="52" rx="8" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text class="st" x="490" y="224" text-anchor="middle">bound, claim pending</text>
+  <text class="stSub" x="490" y="242" text-anchor="middle">socket open, no session yet</text>
+
+  <rect x="140" y="320" width="200" height="52" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text class="st" x="240" y="344" text-anchor="middle">owner attached</text>
+  <text class="stSub" x="240" y="362" text-anchor="middle">traffic is forwarded</text>
+
+  <rect x="640" y="320" width="200" height="52" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text class="st" x="740" y="344" text-anchor="middle">monitor attached</text>
+  <text class="stSub" x="740" y="362" text-anchor="middle">port held, wake on demand</text>
+
+  <rect x="390" y="430" width="200" height="52" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text class="st" x="490" y="454" text-anchor="middle">owner and monitor</text>
+  <text class="stSub" x="490" y="472" text-anchor="middle">ready for idle poweroff</text>
+
+  <rect x="390" y="540" width="200" height="48" rx="24" fill="#f1f5f9" stroke="#475569" stroke-width="1.5"/>
+  <text class="st" x="490" y="570" text-anchor="middle">released</text>
+
+  <path class="lSlate" d="M490,138 V196" marker-end="url(#aSlate)"/>
+  <text class="edge" x="500" y="172">first request binds the socket</text>
+
+  <path class="lSlate" d="M430,254 L280,316" marker-end="url(#aSlate)"/>
+  <text class="edge" x="240" y="306" text-anchor="middle">attach_owner</text>
+  <path class="lSlate" d="M550,254 L700,316" marker-end="url(#aSlate)"/>
+  <text class="edge" x="740" y="306" text-anchor="middle">attach_monitor</text>
+
+  <path class="lRed" d="M386,224 H300 V114 H384" marker-end="url(#aRed)"/>
+  <text class="edgeRed" x="292" y="166" text-anchor="end">rollback:</text>
+  <text class="edgeRed" x="292" y="182" text-anchor="end">handshake failed</text>
+  <text class="edgeRed" x="292" y="198" text-anchor="end">or timed out</text>
+
+  <path class="lSlate" d="M348,364 L452,428" marker-start="url(#aSlate)" marker-end="url(#aSlate)"/>
+  <text class="edge" x="340" y="420" text-anchor="end">monitor joins or leaves</text>
+  <path class="lSlate" d="M632,364 L528,428" marker-start="url(#aSlate)" marker-end="url(#aSlate)"/>
+  <text class="edge" x="650" y="420">owner joins or leaves</text>
+
+  <path class="lSlate" d="M180,376 V560 H384" marker-end="url(#aSlate)"/>
+  <text class="edge" x="192" y="466">owner leaves,</text>
+  <text class="edge" x="192" y="482">nothing else holds it</text>
+
+  <path class="lSlate" d="M800,376 V560 H596" marker-end="url(#aSlate)"/>
+  <text class="edge" x="788" y="466" text-anchor="end">monitor leaves,</text>
+  <text class="edge" x="788" y="482" text-anchor="end">nothing else holds it</text>
+
+  <path class="lSlate" d="M490,592 V612 H920 V114 H594" marker-end="url(#aSlate)"/>
+  <text class="edge" x="700" y="630" text-anchor="middle">socket closed, registry entry removed</text>
+</svg>

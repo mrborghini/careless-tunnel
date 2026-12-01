@@ -1,0 +1,1884 @@
+#!/usr/bin/env bash
+set -euo pipefail
+LC_ALL=C
+export LC_ALL
+
+# careless-tunnel installer for Linux (server and owner roles).
+#
+# - Resolves one exact release tag, requires exactly one SHA256SUMS entry for the
+#   expected archive, verifies its SHA-256, inspects every archive member and
+#   extracts only the single regular `careless-tunnel` binary.
+# - Never prints the shared tunnel token. It is stored in
+#   /etc/careless-tunnel/tunnel.env (0640 root:careless-tunnel) and referenced by
+#   hardened systemd units through EnvironmentFile=.
+# - Restarts the service after every install, upgrade, flag change or
+#   --rotate-token so the running process always uses the new binary and token.
+
+DEFAULT_REPO="mrborghini/careless-tunnel"
+DEFAULT_VERSION="latest"
+DEFAULT_BIND="0.0.0.0:9000"
+DEFAULT_HTTP_BIND="0.0.0.0:80"
+DEFAULT_TLS_BIND="0.0.0.0:443"
+SERVICE_USER="careless-tunnel"
+ALL_ROLES=(server owner monitor)
+TOKEN_MIN_BYTES=32
+TOKEN_MAX_BYTES=4096
+TOKEN_FILE_MAX_BYTES=16384
+MAX_BINARY_BYTES=$((256 * 1024 * 1024))
+MAX_ARCHIVE_MEMBERS=16
+TOKEN_FILE_HINT="/path/to/tunnel.token"
+TOKEN_ENV_PATH="/etc/careless-tunnel/tunnel.env"
+CADDY_IMPORT_LINE="import /etc/caddy/conf.d/*.caddy"
+CADDY_IMPORT_MARKER="# Added by careless-tunnel install.sh (removed by --uninstall --role server)"
+PROXY_MANAGED_HEADER="# Managed by careless-tunnel install.sh; removed by --uninstall --role server."
+
+ROLE="server"
+VERSION="${DEFAULT_VERSION}"
+REPO="${DEFAULT_REPO}"
+BIND="${DEFAULT_BIND}"
+ENABLE_DOMAINS=0
+HTTP_BIND=""
+TLS_BIND=""
+ALLOW_LOW_PORTS=0
+ENABLE_UFW=0
+ROTATE_TOKEN=0
+TOKEN_FILE=""
+SERVER_ADDR=""
+EXPOSE_SPECS=""
+TARGET_IP=""
+DRY_RUN=0
+UNINSTALL=0
+PURGE=0
+
+DOMAINS=()
+HTTPS_PROXIES=()
+UFW_RULES=()
+MANIFEST_SHAS=()
+MANIFEST_NAMES=()
+
+INSTALL_ROOT="${CARELESS_INSTALL_ROOT:-}"
+RELEASE_BASE_URL="${CARELESS_RELEASE_BASE_URL:-}"
+SKIP_CHOWN="${CARELESS_SKIP_CHOWN:-0}"
+
+RESOLVED_TAG=""
+TOKEN_VALUE=""
+PROXY_BACKEND=""
+GITHUB_CURL_CFG=""
+UNINSTALL_ERRORS=0
+
+if [[ -n "${CARELESS_MOCK_BIN:-}" ]]; then
+  export PATH="${CARELESS_MOCK_BIN}:${PATH}"
+fi
+
+TMP_DIR=""
+cleanup() {
+  if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
+    rm -rf "${TMP_DIR}"
+  fi
+}
+trap cleanup EXIT
+
+usage() {
+  cat <<'EOF'
+careless-tunnel installer
+
+Usage:
+  install.sh [OPTIONS]
+
+Common options:
+  --role <server|owner|monitor> Role to install or uninstall (default: server).
+                                The monitor role is supported for --uninstall/--purge only.
+  --version <latest|vX.Y.Z>     Release version to install (default: latest, resolved to one exact tag)
+  --repo <owner/name>           GitHub repository (default: mrborghini/careless-tunnel)
+  --token-file <path>           Read the tunnel token from a file (raw token or CARELESS_TUNNEL_TOKEN=<token>)
+  --dry-run                     Print planned actions without writing anything
+  --uninstall                   Stop/disable the role's service and remove its unit; shared files are
+                                kept while another careless-tunnel role remains installed
+  --purge                       Same as --uninstall, plus remove /etc/careless-tunnel and the system
+                                user once no other role remains
+  -h, --help                    Show this help message
+
+Server options (--role server):
+  --bind <ip:port>              QUIC server bind address (default: 0.0.0.0:9000)
+  --domain <host>               Example/setup hostname (repeatable; implies --enable-domains). This is
+                                NOT a server-side allowlist: any token holder may claim any hostname.
+  --enable-domains              Enable native HTTP (:80) and TLS SNI (:443) domain routing
+  --http-bind <ip:port>         HTTP Host routing bind address (default: 0.0.0.0:80 when enabled)
+  --tls-bind <ip:port>          TLS SNI routing bind address (default: 0.0.0.0:443 when enabled)
+  --https-proxy <host:port>     Configure Caddy, or Nginx + Certbot, as HTTPS proxy -> 127.0.0.1:<port>
+  --allow-low-ports             Grant CAP_NET_BIND_SERVICE so owners may claim ports below 1024
+  --ufw                         Allow the configured non-loopback listener ports via UFW
+  --rotate-token                Generate a new tunnel token and restart the server
+
+Owner options (--role owner):
+  --server <host[:port]>        Public tunnel server address (required)
+  --expose "<specs>"            Space-separated specs, e.g. "domain:dnd.example.com:30000 tcp:25565" (required)
+  --target-ip <ip>              Optional local forwarding IP (defaults to 127.0.0.1)
+
+Environment variables:
+  CARELESS_TUNNEL_TOKEN         Shared tunnel token (prefer --token-file; never printed)
+  GITHUB_TOKEN                  Optional token, sent only to https://github.com/ and
+                                https://api.github.com/ through a 0600 curl config file
+EOF
+}
+
+log() {
+  printf '[careless-tunnel] %s\n' "$*"
+}
+
+warn() {
+  printf '[careless-tunnel] WARNING: %s\n' "$*" >&2
+}
+
+die() {
+  printf '[careless-tunnel] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+record_error() {
+  warn "$*"
+  UNINSTALL_ERRORS=$((UNINSTALL_ERRORS + 1))
+}
+
+# Returns success when a system tool may be used. With CARELESS_INSTALL_ROOT
+# (test mode) only tools resolved from CARELESS_MOCK_BIN qualify, so tests can
+# never reach the host's systemctl, useradd, userdel, ufw, caddy, nginx or certbot.
+sys_cmd_available() {
+  local name="$1"
+  local resolved
+  resolved="$(command -v "${name}" 2>/dev/null)" || return 1
+  if [[ -n "${INSTALL_ROOT}" ]]; then
+    if [[ -z "${CARELESS_MOCK_BIN:-}" || "${resolved}" != "${CARELESS_MOCK_BIN}/"* ]]; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
+ensure_tmp_dir() {
+  if [[ -z "${TMP_DIR}" ]]; then
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/careless-tunnel.XXXXXXXX")"
+    chmod 0700 "${TMP_DIR}"
+  fi
+}
+
+reject_unsafe_chars() {
+  local label="$1"
+  local value="$2"
+  local unsafe_re='[;|&$`'\''"\\<>(){}]'
+  if [[ -z "${value}" ]]; then
+    die "${label} cannot be empty"
+  fi
+  if [[ "${value}" == *$'\n'* || "${value}" == *$'\r'* || "${value}" == *$'\t'* ]]; then
+    die "${label} must not contain newlines or tabs"
+  fi
+  if [[ "${value}" =~ ${unsafe_re} ]]; then
+    die "${label} contains forbidden shell characters: ${value}"
+  fi
+}
+
+# Ports: 1-5 ASCII digits (length is bounded before any arithmetic), 1..=65535.
+validate_port() {
+  local label="$1"
+  local port="$2"
+  if [[ ! "${port}" =~ ^[0-9]{1,5}$ ]]; then
+    die "${label} has invalid port: ${port}"
+  fi
+  if (( 10#${port} < 1 || 10#${port} > 65535 )); then
+    die "${label} port out of range (1-65535): ${port}"
+  fi
+}
+
+# Dotted-quad IPv4 exactly as Rust's Ipv4Addr parser accepts it: four decimal
+# octets 0..=255 without leading zeros.
+is_ipv4_literal() {
+  local value="$1"
+  local re='^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$'
+  [[ "${value}" =~ ${re} ]] || return 1
+  local -a octets=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}")
+  local octet
+  for octet in "${octets[@]}"; do
+    if [[ "${octet}" != "0" && "${octet}" == 0* ]]; then
+      return 1
+    fi
+    if (( 10#${octet} > 255 )); then
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Counts colon-separated groups of 1-4 hex digits; an empty string has 0 groups.
+HEX_GROUP_COUNT=0
+count_hex_groups() {
+  local rest="$1"
+  local part
+  HEX_GROUP_COUNT=0
+  if [[ -z "${rest}" ]]; then
+    return 0
+  fi
+  while :; do
+    part="${rest%%:*}"
+    [[ "${part}" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+    HEX_GROUP_COUNT=$((HEX_GROUP_COUNT + 1))
+    if [[ "${rest}" != *:* ]]; then
+      break
+    fi
+    rest="${rest#*:}"
+  done
+  return 0
+}
+
+# IPv6 literal grammar matching Rust's Ipv6Addr parser: up to eight 1-4 digit
+# hex groups, at most one `::` (which replaces at least one group), and an
+# optional trailing dotted IPv4 that counts as two groups. No zone ids.
+is_ipv6_literal() {
+  local value="$1"
+  [[ -n "${value}" && "${value}" =~ ^[0-9A-Fa-f:.]+$ && "${value}" == *:* ]] || return 1
+  local address="${value}"
+  if [[ "${value}" == *.* ]]; then
+    local ipv4_tail="${value##*:}"
+    is_ipv4_literal "${ipv4_tail}" || return 1
+    address="${value%:*}:0:0"
+  fi
+  if [[ "${address}" == *::*::* ]]; then
+    return 1
+  fi
+  if [[ "${address}" == *::* ]]; then
+    local left="${address%%::*}"
+    local right="${address#*::}"
+    local left_count right_count
+    count_hex_groups "${left}" || return 1
+    left_count="${HEX_GROUP_COUNT}"
+    count_hex_groups "${right}" || return 1
+    right_count="${HEX_GROUP_COUNT}"
+    (( left_count + right_count <= 7 )) || return 1
+  else
+    count_hex_groups "${address}" || return 1
+    (( HEX_GROUP_COUNT == 8 )) || return 1
+  fi
+  return 0
+}
+
+is_ip_literal() {
+  is_ipv4_literal "$1" || is_ipv6_literal "$1"
+}
+
+extract_port_from_addr() {
+  local addr="$1"
+  printf '%s' "${addr##*:}"
+}
+
+bind_host_of() {
+  local addr="$1"
+  local host="${addr%:*}"
+  host="${host#[}"
+  host="${host%]}"
+  printf '%s' "${host}"
+}
+
+is_loopback_host() {
+  case "$1" in
+    127.*|::1|0:0:0:0:0:0:0:1) return 0 ;;
+  esac
+  return 1
+}
+
+# Bind addresses must parse as Rust `SocketAddr`: `<ipv4>:<port>` or
+# `[<ipv6>]:<port>`. Hostnames are rejected.
+validate_socket_addr() {
+  local label="$1"
+  local value="$2"
+  reject_unsafe_chars "${label}" "${value}"
+  if [[ "${value}" =~ [[:space:]] ]]; then
+    die "${label} must not contain whitespace: ${value}"
+  fi
+  local re_v6='^\[([^]]+)\]:([^:]+)$'
+  local re_v4='^([0-9.]+):([^:]+)$'
+  local host port
+  if [[ "${value}" =~ ${re_v6} ]]; then
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[2]}"
+    is_ipv6_literal "${host}" || die "${label} is not a valid IPv6 socket address: ${value}"
+  elif [[ "${value}" =~ ${re_v4} ]]; then
+    host="${BASH_REMATCH[1]}"
+    port="${BASH_REMATCH[2]}"
+    is_ipv4_literal "${host}" || die "${label} is not a valid IPv4 socket address: ${value}"
+  else
+    die "${label} must be <ipv4>:<port> or [<ipv6>]:<port> (hostnames are not accepted): ${value}"
+  fi
+  validate_port "${label}" "${port}"
+}
+
+# Validates one RFC 1123 label sequence. Splitting uses parameter expansion so
+# empty labels (`a..b`, `.a.b`, `a.b..`) are always detected.
+validate_label_sequence() {
+  local label="$1"
+  local raw="$2"
+  local host="$3"
+  local rest="${host}"
+  local part
+  LAST_HOST_LABEL=""
+  while :; do
+    part="${rest%%.*}"
+    if [[ -z "${part}" || ${#part} -gt 63 ]]; then
+      die "${label} has an empty or over-long label in: ${raw}"
+    fi
+    if [[ ! "${part}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]]; then
+      die "${label} has invalid RFC 1123 label '${part}' in: ${raw}"
+    fi
+    LAST_HOST_LABEL="${part}"
+    if [[ "${rest}" != *.* ]]; then
+      break
+    fi
+    rest="${rest#*.}"
+  done
+}
+
+LAST_HOST_LABEL=""
+validate_hostname() {
+  local label="$1"
+  local raw="$2"
+  reject_unsafe_chars "${label}" "${raw}"
+  if [[ "${raw}" =~ [[:space:]] ]]; then
+    die "${label} must not contain whitespace: ${raw}"
+  fi
+  local host="${raw%.}"
+  if [[ -z "${host}" || ${#host} -gt 253 ]]; then
+    die "${label} has invalid length: ${raw}"
+  fi
+  if [[ "${host}" != *.* ]]; then
+    die "${label} must be a fully qualified domain name: ${raw}"
+  fi
+  if is_ip_literal "${host}"; then
+    die "${label} cannot be an IP address: ${raw}"
+  fi
+  validate_label_sequence "${label}" "${raw}" "${host}"
+  if [[ "${LAST_HOST_LABEL}" =~ ^[0-9]+$ ]]; then
+    die "${label} cannot have an all-numeric top-level label: ${raw}"
+  fi
+}
+
+validate_server_arg() {
+  local value="$1"
+  reject_unsafe_chars "--server" "${value}"
+  if [[ "${value}" =~ [[:space:]] ]]; then
+    die "--server must not contain whitespace: ${value}"
+  fi
+  local host port=""
+  local re_v6='^\[([^]]+)\](:([^:]*))?$'
+  if [[ "${value}" =~ ${re_v6} ]]; then
+    host="${BASH_REMATCH[1]}"
+    if [[ -n "${BASH_REMATCH[2]}" ]]; then
+      port="${BASH_REMATCH[3]}"
+      validate_port "--server" "${port}"
+    fi
+    is_ipv6_literal "${host}" || die "--server has invalid IPv6 address: ${value}"
+    return 0
+  fi
+  if [[ "${value}" == *:*:* ]]; then
+    die "--server IPv6 addresses must use brackets, e.g. [2001:db8::1]:9000: ${value}"
+  fi
+  host="${value%%:*}"
+  if [[ "${value}" == *:* ]]; then
+    port="${value#*:}"
+    validate_port "--server" "${port}"
+  fi
+  if is_ipv4_literal "${host}"; then
+    return 0
+  fi
+  local trimmed="${host%.}"
+  if [[ -z "${trimmed}" || ${#trimmed} -gt 253 ]]; then
+    die "--server has invalid host: ${value}"
+  fi
+  validate_label_sequence "--server" "${value}" "${trimmed}"
+}
+
+validate_ip_arg() {
+  local value="$1"
+  reject_unsafe_chars "--target-ip" "${value}"
+  is_ip_literal "${value}" || die "--target-ip is not a valid IPv4 or IPv6 address: ${value}"
+}
+
+validate_expose_specs() {
+  local raw="$1"
+  reject_unsafe_chars "--expose" "${raw}"
+  local -a items=()
+  read -r -a items <<< "${raw}"
+  if [[ ${#items[@]} -eq 0 ]]; then
+    die "--expose must contain at least one specification"
+  fi
+  local item kind rest host port
+  for item in "${items[@]}"; do
+    if [[ "${item}" != *:* ]]; then
+      die "--expose contains invalid specification: ${item}"
+    fi
+    kind="${item%%:*}"
+    rest="${item#*:}"
+    case "${kind}" in
+      tcp|udp)
+        validate_port "--expose (${item})" "${rest}"
+        ;;
+      domain|http|tls)
+        if [[ "${rest}" != *:* ]]; then
+          die "--expose domain spec must be ${kind}:<host>:<local_port>: ${item}"
+        fi
+        host="${rest%:*}"
+        port="${rest##*:}"
+        validate_hostname "--expose (${item})" "${host}"
+        validate_port "--expose (${item})" "${port}"
+        ;;
+      *)
+        die "--expose has unsupported spec kind '${kind}' in: ${item}"
+        ;;
+    esac
+  done
+}
+
+validate_https_proxy() {
+  local value="$1"
+  reject_unsafe_chars "--https-proxy" "${value}"
+  if [[ "${value}" != *:* ]]; then
+    die "--https-proxy must be in <domain>:<tunnel_port> format: ${value}"
+  fi
+  local host="${value%:*}"
+  local port="${value##*:}"
+  validate_hostname "--https-proxy" "${host}"
+  validate_port "--https-proxy" "${port}"
+}
+
+VERSION_RE='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z-]+)*$'
+
+validate_version() {
+  local value="$1"
+  reject_unsafe_chars "--version" "${value}"
+  if [[ "${value}" == "latest" ]]; then
+    return 0
+  fi
+  local tag
+  tag="$(normalize_tag "${value}")"
+  if [[ ! "${tag}" =~ ${VERSION_RE} ]]; then
+    die "Invalid --version format: ${value}"
+  fi
+}
+
+normalize_tag() {
+  local value="$1"
+  if [[ "${value}" != v* ]]; then
+    value="v${value}"
+  fi
+  printf '%s' "${value}"
+}
+
+validate_repo() {
+  local value="$1"
+  reject_unsafe_chars "--repo" "${value}"
+  if [[ ! "${value}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+    die "Invalid --repo format (expected owner/name): ${value}"
+  fi
+}
+
+validate_release_base_url() {
+  if [[ -z "${RELEASE_BASE_URL}" ]]; then
+    return 0
+  fi
+  reject_unsafe_chars "CARELESS_RELEASE_BASE_URL" "${RELEASE_BASE_URL}"
+  case "${RELEASE_BASE_URL}" in
+    https://*|file://*) ;;
+    *) die "CARELESS_RELEASE_BASE_URL must start with https:// (or file:// for local mirrors)" ;;
+  esac
+  # The URL is logged, so it must never carry credentials (user:password@host).
+  if [[ "${RELEASE_BASE_URL}" == *@* ]]; then
+    die "CARELESS_RELEASE_BASE_URL must not contain credentials; use a ~/.netrc file for authenticated mirrors"
+  fi
+}
+
+# One validation rule for every token source (environment, --token-file,
+# generated, interactive). The value itself is never echoed.
+validate_token() {
+  local label="$1"
+  local value="$2"
+  local alphabet_re='^[A-Za-z0-9._~+/=:@,-]+$'
+  if [[ ! "${value}" =~ ${alphabet_re} ]]; then
+    die "${label} must be a single line of printable ASCII without whitespace, quotes or shell metacharacters (allowed: A-Z a-z 0-9 . _ ~ + / = : @ , -)"
+  fi
+  if (( ${#value} < TOKEN_MIN_BYTES )); then
+    die "${label} must be at least ${TOKEN_MIN_BYTES} bytes"
+  fi
+  if (( ${#value} > TOKEN_MAX_BYTES )); then
+    die "${label} must be at most ${TOKEN_MAX_BYTES} bytes"
+  fi
+}
+
+# Reads exactly one token line (raw value or CARELESS_TUNNEL_TOKEN=<value>);
+# blank lines and `#` comments are ignored. Sets TOKEN_VALUE.
+read_token_file() {
+  local path="$1"
+  [[ -f "${path}" && -r "${path}" ]] || die "Cannot read token file: ${path}"
+  local size
+  size="$(wc -c < "${path}" | tr -d '[:space:]')"
+  if [[ ! "${size}" =~ ^[0-9]+$ ]] || (( size > TOKEN_FILE_MAX_BYTES )); then
+    die "Token file ${path} is too large"
+  fi
+  local entry found="" count=0
+  while IFS= read -r entry || [[ -n "${entry}" ]]; do
+    entry="${entry%$'\r'}"
+    if [[ -z "${entry}" || "${entry}" == \#* ]]; then
+      continue
+    fi
+    count=$((count + 1))
+    found="${entry}"
+  done < "${path}"
+  if (( count != 1 )); then
+    die "Token file ${path} must contain exactly one token line"
+  fi
+  found="${found#CARELESS_TUNNEL_TOKEN=}"
+  validate_token "Token in ${path}" "${found}"
+  TOKEN_VALUE="${found}"
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --role)
+        [[ $# -ge 2 ]] || die "--role requires a value"
+        ROLE="$2"
+        shift 2
+        ;;
+      --version)
+        [[ $# -ge 2 ]] || die "--version requires a value"
+        VERSION="$2"
+        shift 2
+        ;;
+      --repo)
+        [[ $# -ge 2 ]] || die "--repo requires a value"
+        REPO="$2"
+        shift 2
+        ;;
+      --bind)
+        [[ $# -ge 2 ]] || die "--bind requires a value"
+        BIND="$2"
+        shift 2
+        ;;
+      --domain)
+        [[ $# -ge 2 ]] || die "--domain requires a value"
+        validate_hostname "--domain" "$2"
+        DOMAINS+=("${2%.}")
+        ENABLE_DOMAINS=1
+        shift 2
+        ;;
+      --enable-domains)
+        ENABLE_DOMAINS=1
+        shift
+        ;;
+      --http-bind)
+        [[ $# -ge 2 ]] || die "--http-bind requires a value"
+        HTTP_BIND="$2"
+        shift 2
+        ;;
+      --tls-bind)
+        [[ $# -ge 2 ]] || die "--tls-bind requires a value"
+        TLS_BIND="$2"
+        shift 2
+        ;;
+      --https-proxy)
+        [[ $# -ge 2 ]] || die "--https-proxy requires a value"
+        validate_https_proxy "$2"
+        HTTPS_PROXIES+=("$2")
+        shift 2
+        ;;
+      --allow-low-ports)
+        ALLOW_LOW_PORTS=1
+        shift
+        ;;
+      --ufw)
+        ENABLE_UFW=1
+        shift
+        ;;
+      --rotate-token)
+        ROTATE_TOKEN=1
+        shift
+        ;;
+      --token-file)
+        [[ $# -ge 2 ]] || die "--token-file requires a value"
+        reject_unsafe_chars "--token-file" "$2"
+        TOKEN_FILE="$2"
+        shift 2
+        ;;
+      --server)
+        [[ $# -ge 2 ]] || die "--server requires a value"
+        SERVER_ADDR="$2"
+        shift 2
+        ;;
+      --expose)
+        [[ $# -ge 2 ]] || die "--expose requires a value"
+        EXPOSE_SPECS="$2"
+        shift 2
+        ;;
+      --target-ip)
+        [[ $# -ge 2 ]] || die "--target-ip requires a value"
+        TARGET_IP="$2"
+        shift 2
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        shift
+        ;;
+      --uninstall)
+        UNINSTALL=1
+        shift
+        ;;
+      --purge)
+        UNINSTALL=1
+        PURGE=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "Unknown option: $1 (use --help for usage)"
+        ;;
+    esac
+  done
+}
+
+detect_target() {
+  local arch="${CARELESS_ARCH:-$(uname -m)}"
+  case "${arch}" in
+    x86_64|amd64)
+      printf 'x86_64-unknown-linux-gnu'
+      ;;
+    aarch64|arm64)
+      printf 'aarch64-unknown-linux-gnu'
+      ;;
+    *)
+      die "Unsupported CPU architecture: ${arch} (supported: x86_64, aarch64)"
+      ;;
+  esac
+}
+
+# Release binaries are Linux ELF executables managed by systemd.
+require_linux() {
+  local os
+  if [[ -n "${INSTALL_ROOT}" ]]; then
+    os="${CARELESS_OS:-Linux}"
+  else
+    os="$(uname -s)"
+  fi
+  if [[ "${os}" != "Linux" ]]; then
+    die "install.sh installs Linux release binaries and systemd units; detected OS '${os}'. Build from source on other platforms."
+  fi
+}
+
+require_systemd() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    return 0
+  fi
+  if sys_cmd_available systemctl; then
+    return 0
+  fi
+  if [[ -n "${INSTALL_ROOT}" ]]; then
+    log "systemctl not mocked under CARELESS_INSTALL_ROOT; service management will be skipped"
+    return 0
+  fi
+  die "systemctl is required to manage the careless-tunnel systemd service"
+}
+
+require_root_if_needed() {
+  if [[ "${DRY_RUN}" -eq 1 || -n "${INSTALL_ROOT}" ]]; then
+    return 0
+  fi
+  if [[ "$(id -u)" -ne 0 ]]; then
+    die "This installer must be run as root (try: sudo bash ...)"
+  fi
+}
+
+compute_sha256() {
+  local file="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${file}" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "${file}" | awk '{print $1}'
+  else
+    die "Neither sha256sum nor shasum is available for checksum verification"
+  fi
+}
+
+url_is_github() {
+  [[ "$1" == https://github.com/* || "$1" == https://api.github.com/* ]]
+}
+
+# Writes the GitHub bearer header into a 0600 curl config inside the 0700 temp
+# directory so the credential never appears in any process argv.
+write_github_auth_config() {
+  if [[ -n "${GITHUB_CURL_CFG}" ]]; then
+    return 0
+  fi
+  if [[ ! "${GITHUB_TOKEN}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+    die "GITHUB_TOKEN contains unexpected characters; refusing to use it"
+  fi
+  ensure_tmp_dir
+  GITHUB_CURL_CFG="${TMP_DIR}/github-auth.curlrc"
+  (
+    umask 077
+    printf 'header = "Authorization: Bearer %s"\n' "${GITHUB_TOKEN}" > "${GITHUB_CURL_CFG}"
+  )
+  chmod 0600 "${GITHUB_CURL_CFG}"
+}
+
+download_file() {
+  local url="$1"
+  local dest="$2"
+  local -a curl_args=(--fail --silent --show-error --location --max-time 300)
+  case "${url}" in
+    https://*) curl_args+=(--proto '=https' --proto-redir '=https' --tlsv1.2) ;;
+    file://*) ;;
+    *) die "Refusing to download from a non-HTTPS URL: ${url}" ;;
+  esac
+  # Credentials only ever go to GitHub itself. curl drops this custom header
+  # when GitHub redirects the download to another host.
+  if [[ -n "${GITHUB_TOKEN:-}" ]] && url_is_github "${url}"; then
+    write_github_auth_config
+    curl_args+=(-K "${GITHUB_CURL_CFG}")
+  fi
+  if ! curl "${curl_args[@]}" --output "${dest}" "${url}"; then
+    die "Failed to download: ${url}"
+  fi
+}
+
+# Parses a SHA256SUMS manifest into MANIFEST_SHAS / MANIFEST_NAMES. Every
+# non-empty line must be `<64 hex>  [./|*]<basename>`.
+load_manifest() {
+  local file="$1"
+  local re='^([0-9A-Fa-f]{64})[[:space:]]+[*]?([.]/)?([A-Za-z0-9._+-]+)$'
+  local line count=0
+  MANIFEST_SHAS=()
+  MANIFEST_NAMES=()
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%$'\r'}"
+    if [[ -z "${line}" ]]; then
+      continue
+    fi
+    count=$((count + 1))
+    if (( count > 1000 )); then
+      die "SHA256SUMS has too many entries"
+    fi
+    if [[ "${line}" =~ ${re} ]]; then
+      MANIFEST_SHAS+=("${BASH_REMATCH[1]}")
+      MANIFEST_NAMES+=("${BASH_REMATCH[3]}")
+    else
+      die "SHA256SUMS contains a malformed line; refusing to continue"
+    fi
+  done < "${file}"
+  if [[ ${#MANIFEST_NAMES[@]} -eq 0 ]]; then
+    die "SHA256SUMS is empty"
+  fi
+}
+
+# For --version latest: exactly one archive for this target must be listed.
+RESOLVED_LATEST_TAG=""
+resolve_latest_tag_from_manifest() {
+  local target="$1"
+  local suffix="-${target}.tar.gz"
+  local i name tag count=0
+  RESOLVED_LATEST_TAG=""
+  for ((i = 0; i < ${#MANIFEST_NAMES[@]}; i++)); do
+    name="${MANIFEST_NAMES[i]}"
+    if [[ "${name}" == careless-tunnel-*"${suffix}" ]]; then
+      tag="${name#careless-tunnel-}"
+      tag="${tag%"${suffix}"}"
+      if [[ "${tag}" =~ ${VERSION_RE} ]]; then
+        count=$((count + 1))
+        RESOLVED_LATEST_TAG="${tag}"
+      fi
+    fi
+  done
+  if (( count != 1 )); then
+    die "Expected exactly one careless-tunnel-v<version>-${target}.tar.gz entry in the latest SHA256SUMS, found ${count}"
+  fi
+}
+
+# Requires exactly one manifest entry for the exact archive basename.
+EXPECTED_ARCHIVE_SHA=""
+select_exact_manifest_entry() {
+  local expected_name="$1"
+  local i count=0
+  EXPECTED_ARCHIVE_SHA=""
+  for ((i = 0; i < ${#MANIFEST_NAMES[@]}; i++)); do
+    if [[ "${MANIFEST_NAMES[i]}" == "${expected_name}" ]]; then
+      count=$((count + 1))
+      EXPECTED_ARCHIVE_SHA="${MANIFEST_SHAS[i]}"
+    fi
+  done
+  if (( count != 1 )); then
+    die "Expected exactly one SHA256SUMS entry for ${expected_name}, found ${count}"
+  fi
+}
+
+refuse_archive() {
+  die "Refusing to install from archive $1: $2"
+}
+
+# Inspects every member before anything is extracted, then streams only the
+# single regular `<pkg>/careless-tunnel` member into a fresh staging file.
+install_binary_from_archive() {
+  local archive="$1"
+  local pkg="$2"
+  local bin_path="$3"
+  local archive_label="${pkg}.tar.gz"
+  local names_file="${TMP_DIR}/members.txt"
+  local verbose_file="${TMP_DIR}/members-verbose.txt"
+
+  tar -tzf "${archive}" > "${names_file}" 2>/dev/null \
+    || refuse_archive "${archive_label}" "cannot list archive members"
+  tar -tvzf "${archive}" > "${verbose_file}" 2>/dev/null \
+    || refuse_archive "${archive_label}" "cannot list archive member types"
+
+  local -a names=()
+  local -a types=()
+  local line
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    names+=("${line}")
+  done < "${names_file}"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    types+=("${line:0:1}")
+  done < "${verbose_file}"
+
+  if [[ ${#names[@]} -eq 0 ]]; then
+    refuse_archive "${archive_label}" "archive is empty"
+  fi
+  if [[ ${#names[@]} -ne ${#types[@]} ]]; then
+    refuse_archive "${archive_label}" "inconsistent member listing"
+  fi
+  if (( ${#names[@]} > MAX_ARCHIVE_MEMBERS )); then
+    refuse_archive "${archive_label}" "too many members"
+  fi
+
+  local seen=$'\n'
+  local binary_member=""
+  local binary_count=0
+  local i name type norm
+  for ((i = 0; i < ${#names[@]}; i++)); do
+    name="${names[i]}"
+    type="${types[i]}"
+    if [[ -z "${name}" ]]; then
+      refuse_archive "${archive_label}" "empty member name"
+    fi
+    if [[ "${name}" == /* ]]; then
+      refuse_archive "${archive_label}" "absolute member path '${name}'"
+    fi
+    norm="${name#./}"
+    norm="${norm%/}"
+    case "/${norm}/" in
+      */../*|*/./*|*//*)
+        refuse_archive "${archive_label}" "path traversal in member '${name}'"
+        ;;
+    esac
+    if [[ "${seen}" == *$'\n'"${norm}"$'\n'* ]]; then
+      refuse_archive "${archive_label}" "duplicate member '${name}'"
+    fi
+    seen+="${norm}"$'\n'
+    case "${norm}" in
+      "${pkg}")
+        if [[ "${type}" != "d" ]]; then
+          refuse_archive "${archive_label}" "member '${name}' is not a directory"
+        fi
+        ;;
+      "${pkg}/careless-tunnel")
+        if [[ "${type}" != "-" ]]; then
+          refuse_archive "${archive_label}" "member '${name}' is not a regular file"
+        fi
+        binary_member="${name}"
+        binary_count=$((binary_count + 1))
+        ;;
+      "${pkg}/README.md"|"${pkg}/LICENSE")
+        if [[ "${type}" != "-" ]]; then
+          refuse_archive "${archive_label}" "member '${name}' is not a regular file"
+        fi
+        ;;
+      *)
+        refuse_archive "${archive_label}" "unexpected member '${name}'"
+        ;;
+    esac
+  done
+  if (( binary_count != 1 )); then
+    refuse_archive "${archive_label}" "expected exactly one ${pkg}/careless-tunnel member"
+  fi
+
+  local stage_dir="${TMP_DIR}/stage"
+  rm -rf "${stage_dir}"
+  mkdir -m 0700 "${stage_dir}"
+  local staged="${stage_dir}/careless-tunnel"
+  if ! (umask 077 && tar -xOzf "${archive}" "${binary_member}" > "${staged}"); then
+    refuse_archive "${archive_label}" "could not extract ${binary_member}"
+  fi
+  local size
+  size="$(wc -c < "${staged}" | tr -d '[:space:]')"
+  if [[ ! "${size}" =~ ^[0-9]+$ ]] || (( size == 0 || size > MAX_BINARY_BYTES )); then
+    refuse_archive "${archive_label}" "binary has an unexpected size"
+  fi
+  chmod 0755 "${staged}"
+
+  local bin_dir
+  bin_dir="$(dirname "${bin_path}")"
+  mkdir -p "${bin_dir}"
+  local tmp_bin="${bin_dir}/.careless-tunnel.tmp.$$"
+  rm -f "${tmp_bin}"
+  install -m 0755 "${staged}" "${tmp_bin}"
+  mv -f "${tmp_bin}" "${bin_path}"
+  log "Installed binary to ${bin_path}"
+}
+
+fetch_and_install_binary() {
+  local target="$1"
+  local bin_path="$2"
+  local base_url="${RELEASE_BASE_URL:-https://github.com/${REPO}/releases}"
+  base_url="${base_url%/}"
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    if [[ "${VERSION}" == "latest" ]]; then
+      log "[dry-run] Would resolve the exact release tag from ${base_url}/latest/download/SHA256SUMS"
+    else
+      RESOLVED_TAG="$(normalize_tag "${VERSION}")"
+    fi
+    log "[dry-run] Would download ${base_url}/download/${RESOLVED_TAG:-<tag>}/SHA256SUMS and careless-tunnel-${RESOLVED_TAG:-<tag>}-${target}.tar.gz"
+    log "[dry-run] Would verify SHA-256, inspect archive members and install ${bin_path}"
+    return 0
+  fi
+
+  command -v curl >/dev/null 2>&1 || die "curl is required to download release artifacts"
+  command -v tar >/dev/null 2>&1 || die "tar is required to inspect release archives"
+  ensure_tmp_dir
+
+  local tag
+  local latest_sums_digest=""
+  if [[ "${VERSION}" == "latest" ]]; then
+    local latest_sums="${TMP_DIR}/SHA256SUMS.latest"
+    log "Resolving latest release from ${base_url}/latest/download/SHA256SUMS"
+    download_file "${base_url}/latest/download/SHA256SUMS" "${latest_sums}"
+    load_manifest "${latest_sums}"
+    resolve_latest_tag_from_manifest "${target}"
+    tag="${RESOLVED_LATEST_TAG}"
+    latest_sums_digest="$(compute_sha256 "${latest_sums}")"
+    log "Latest release resolved to ${tag}"
+  else
+    tag="$(normalize_tag "${VERSION}")"
+  fi
+
+  local tag_prefix="${base_url}/download/${tag}"
+  local sums_file="${TMP_DIR}/SHA256SUMS"
+  log "Downloading SHA256SUMS for ${tag}"
+  download_file "${tag_prefix}/SHA256SUMS" "${sums_file}"
+  if [[ -n "${latest_sums_digest}" ]]; then
+    if [[ "$(compute_sha256 "${sums_file}")" != "${latest_sums_digest}" ]]; then
+      die "SHA256SUMS for ${tag} differs from the latest manifest (release changed during install); retry"
+    fi
+  fi
+  load_manifest "${sums_file}"
+
+  local pkg="careless-tunnel-${tag}-${target}"
+  local archive_name="${pkg}.tar.gz"
+  select_exact_manifest_entry "${archive_name}"
+  local expected_sha="${EXPECTED_ARCHIVE_SHA}"
+
+  local archive_path="${TMP_DIR}/${archive_name}"
+  log "Downloading ${archive_name}"
+  download_file "${tag_prefix}/${archive_name}" "${archive_path}"
+
+  local actual_sha actual_lc expected_lc
+  actual_sha="$(compute_sha256 "${archive_path}")"
+  actual_lc="$(printf '%s' "${actual_sha}" | tr '[:upper:]' '[:lower:]')"
+  expected_lc="$(printf '%s' "${expected_sha}" | tr '[:upper:]' '[:lower:]')"
+  if [[ "${actual_lc}" != "${expected_lc}" ]]; then
+    die "SHA-256 mismatch for ${archive_name}! Expected ${expected_lc}, got ${actual_lc}"
+  fi
+  log "SHA-256 verified for ${archive_name}"
+
+  install_binary_from_archive "${archive_path}" "${pkg}" "${bin_path}"
+  RESOLVED_TAG="${tag}"
+}
+
+service_user_exists() {
+  id "${SERVICE_USER}" >/dev/null 2>&1
+}
+
+ensure_service_user() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "[dry-run] Would ensure system user '${SERVICE_USER}' exists"
+    return 0
+  fi
+  if service_user_exists; then
+    return 0
+  fi
+  if sys_cmd_available useradd; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin "${SERVICE_USER}" \
+      || die "useradd failed to create system user '${SERVICE_USER}'"
+    log "Created system user '${SERVICE_USER}'"
+  elif [[ -n "${INSTALL_ROOT}" ]]; then
+    log "Skipping system user creation under custom CARELESS_INSTALL_ROOT"
+  else
+    die "useradd not found; cannot create system user '${SERVICE_USER}'"
+  fi
+}
+
+maybe_chown() {
+  local owner_group="$1"
+  local target_path="$2"
+  if [[ "${SKIP_CHOWN}" == "1" ]]; then
+    return 0
+  fi
+  if [[ -n "${INSTALL_ROOT}" && "$(id -u)" -ne 0 ]]; then
+    return 0
+  fi
+  chown "${owner_group}" "${target_path}"
+}
+
+write_token_env_file() {
+  local config_dir="$1"
+  local env_file="$2"
+  local token_value="$3"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "[dry-run] Would store the token in ${env_file} (mode 0640, root:${SERVICE_USER})"
+    return 0
+  fi
+  mkdir -p "${config_dir}"
+  chmod 0750 "${config_dir}"
+  maybe_chown "root:${SERVICE_USER}" "${config_dir}"
+
+  local tmp_env="${config_dir}/.tunnel.env.tmp.$$"
+  rm -f "${tmp_env}"
+  (
+    umask 077
+    printf 'CARELESS_TUNNEL_TOKEN=%s\n' "${token_value}" > "${tmp_env}"
+  )
+  chmod 0640 "${tmp_env}"
+  maybe_chown "root:${SERVICE_USER}" "${tmp_env}"
+  mv -f "${tmp_env}" "${env_file}"
+}
+
+# Writes a unit through a temp file + rename so a half-written unit is never
+# visible to systemd.
+write_unit_file() {
+  local unit_path="$1"
+  local content="$2"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "[dry-run] Would write systemd unit ${unit_path}"
+    return 0
+  fi
+  local unit_dir
+  unit_dir="$(dirname "${unit_path}")"
+  mkdir -p "${unit_dir}"
+  local tmp_unit="${unit_path}.tmp.$$"
+  rm -f "${tmp_unit}"
+  printf '%s\n' "${content}" > "${tmp_unit}"
+  chmod 0644 "${tmp_unit}"
+  mv -f "${tmp_unit}" "${unit_path}"
+  log "Wrote systemd unit ${unit_path}"
+}
+
+add_ufw_rule() {
+  local rule="$1"
+  local existing
+  if [[ ${#UFW_RULES[@]} -gt 0 ]]; then
+    for existing in "${UFW_RULES[@]}"; do
+      if [[ "${existing}" == "${rule}" ]]; then
+        return 0
+      fi
+    done
+  fi
+  UFW_RULES+=("${rule}")
+}
+
+add_listener_ufw_rule() {
+  local addr="$1"
+  local proto="$2"
+  if is_loopback_host "$(bind_host_of "${addr}")"; then
+    return 0
+  fi
+  add_ufw_rule "$(extract_port_from_addr "${addr}")/${proto}"
+}
+
+# Rules come from the actual non-loopback listeners; 80/443 are added only for
+# a configured HTTPS reverse proxy.
+collect_ufw_rules() {
+  UFW_RULES=()
+  add_listener_ufw_rule "${BIND}" udp
+  if [[ -n "${HTTP_BIND}" ]]; then
+    add_listener_ufw_rule "${HTTP_BIND}" tcp
+  fi
+  if [[ -n "${TLS_BIND}" ]]; then
+    add_listener_ufw_rule "${TLS_BIND}" tcp
+  fi
+  if [[ ${#HTTPS_PROXIES[@]} -gt 0 ]]; then
+    add_ufw_rule "80/tcp"
+    add_ufw_rule "443/tcp"
+  fi
+}
+
+configure_ufw_rules() {
+  if [[ "${ENABLE_UFW}" -ne 1 ]]; then
+    return 0
+  fi
+  collect_ufw_rules
+  if [[ ${#UFW_RULES[@]} -eq 0 ]]; then
+    log "No non-loopback listeners; no UFW rules needed"
+    return 0
+  fi
+  local rule
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    for rule in "${UFW_RULES[@]}"; do
+      log "[dry-run] Would run ufw allow ${rule}"
+    done
+    return 0
+  fi
+  if ! sys_cmd_available ufw; then
+    warn "ufw not installed; skipping firewall configuration (open: ${UFW_RULES[*]})"
+    return 0
+  fi
+  for rule in "${UFW_RULES[@]}"; do
+    ufw allow "${rule}" || die "ufw allow ${rule} failed"
+  done
+  log "UFW allows: ${UFW_RULES[*]}"
+}
+
+detect_proxy_backend() {
+  PROXY_BACKEND=""
+  if [[ ${#HTTPS_PROXIES[@]} -eq 0 ]]; then
+    return 0
+  fi
+  if sys_cmd_available caddy; then
+    PROXY_BACKEND="caddy"
+  elif sys_cmd_available nginx; then
+    if ! sys_cmd_available certbot; then
+      if [[ "${DRY_RUN}" -eq 1 ]]; then
+        warn "--https-proxy with nginx requires certbot (python3-certbot-nginx); a real run would fail"
+        return 0
+      fi
+      die "--https-proxy with nginx requires certbot for Let's Encrypt TLS (install certbot and python3-certbot-nginx, or install Caddy); refusing to configure an HTTP-only proxy"
+    fi
+    PROXY_BACKEND="nginx"
+  elif [[ "${DRY_RUN}" -eq 1 ]]; then
+    warn "--https-proxy requires caddy or nginx + certbot on the server; a real run would fail"
+  else
+    die "--https-proxy requires either caddy or nginx + certbot to be installed on the server"
+  fi
+}
+
+restore_file() {
+  local target="$1"
+  local backup="$2"
+  if [[ -n "${backup}" ]]; then
+    cp -p "${backup}" "${target}"
+  else
+    rm -f "${target}"
+  fi
+}
+
+caddyfile_has_conf_d_import() {
+  local caddyfile="$1"
+  [[ -f "${caddyfile}" ]] || return 1
+  grep -Eq '^[[:space:]]*import[[:space:]]+(/etc/caddy/)?conf\.d/\*(\.caddy)?[[:space:]]*$' "${caddyfile}"
+}
+
+reload_service() {
+  local name="$1"
+  if ! sys_cmd_available systemctl; then
+    log "systemctl unavailable; skipping reload of ${name}"
+    return 0
+  fi
+  systemctl reload "${name}" || systemctl restart "${name}"
+}
+
+configure_caddy() {
+  local caddy_root="${INSTALL_ROOT}/etc/caddy"
+  local caddyfile="${caddy_root}/Caddyfile"
+  local conf_dir="${caddy_root}/conf.d"
+  local snippet="${conf_dir}/careless-tunnel.caddy"
+  local snippet_backup=""
+  local caddyfile_backup=""
+  local caddyfile_modified=0
+  ensure_tmp_dir
+  mkdir -p "${conf_dir}"
+  if [[ -f "${snippet}" ]]; then
+    snippet_backup="${TMP_DIR}/careless-tunnel.caddy.bak"
+    cp -p "${snippet}" "${snippet_backup}"
+  fi
+
+  local tmp_snippet="${snippet}.tmp.$$"
+  local entry host port
+  {
+    printf '%s\n' "${PROXY_MANAGED_HEADER}"
+    for entry in "${HTTPS_PROXIES[@]}"; do
+      host="${entry%:*}"
+      port="${entry##*:}"
+      printf '%s {\n    reverse_proxy 127.0.0.1:%s\n}\n' "${host}" "${port}"
+    done
+  } > "${tmp_snippet}"
+  chmod 0644 "${tmp_snippet}"
+  mv -f "${tmp_snippet}" "${snippet}"
+
+  if ! caddyfile_has_conf_d_import "${caddyfile}"; then
+    if [[ -f "${caddyfile}" ]]; then
+      caddyfile_backup="${TMP_DIR}/Caddyfile.bak"
+      cp -p "${caddyfile}" "${caddyfile_backup}"
+    fi
+    printf '\n%s\n%s\n' "${CADDY_IMPORT_MARKER}" "${CADDY_IMPORT_LINE}" >> "${caddyfile}"
+    chmod 0644 "${caddyfile}"
+    caddyfile_modified=1
+    log "Added managed '${CADDY_IMPORT_LINE}' to ${caddyfile}"
+  fi
+
+  if ! caddy validate --config "${caddyfile}" --adapter caddyfile; then
+    restore_file "${snippet}" "${snippet_backup}"
+    if [[ "${caddyfile_modified}" -eq 1 ]]; then
+      restore_file "${caddyfile}" "${caddyfile_backup}"
+    fi
+    die "caddy validate rejected the configuration; restored the previous Caddy configuration"
+  fi
+  if ! reload_service caddy; then
+    restore_file "${snippet}" "${snippet_backup}"
+    if [[ "${caddyfile_modified}" -eq 1 ]]; then
+      restore_file "${caddyfile}" "${caddyfile_backup}"
+    fi
+    die "Reloading Caddy failed; restored the previous Caddy configuration"
+  fi
+  log "Configured Caddy HTTPS proxy in ${snippet}"
+}
+
+configure_nginx() {
+  local nginx_dir="${INSTALL_ROOT}/etc/nginx/conf.d"
+  local nginx_file="${nginx_dir}/careless-tunnel.conf"
+  local backup=""
+  ensure_tmp_dir
+  mkdir -p "${nginx_dir}"
+  if [[ -f "${nginx_file}" ]]; then
+    backup="${TMP_DIR}/careless-tunnel.conf.bak"
+    cp -p "${nginx_file}" "${backup}"
+  fi
+
+  local tmp_conf="${nginx_file}.tmp.$$"
+  local entry host port
+  local -a certbot_domains=()
+  {
+    printf '%s\n' "${PROXY_MANAGED_HEADER}"
+    for entry in "${HTTPS_PROXIES[@]}"; do
+      host="${entry%:*}"
+      port="${entry##*:}"
+      certbot_domains+=(-d "${host}")
+      cat <<EOF
+server {
+    listen 80;
+    server_name ${host};
+    location / {
+        proxy_pass http://127.0.0.1:${port};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+EOF
+    done
+  } > "${tmp_conf}"
+  chmod 0644 "${tmp_conf}"
+  mv -f "${tmp_conf}" "${nginx_file}"
+
+  if ! nginx -t; then
+    restore_file "${nginx_file}" "${backup}"
+    die "nginx -t rejected the configuration; restored the previous Nginx configuration"
+  fi
+  if ! reload_service nginx; then
+    restore_file "${nginx_file}" "${backup}"
+    die "Reloading Nginx failed; restored the previous Nginx configuration"
+  fi
+  # UFW rules (80/443) were applied before this point so the HTTP-01 challenge
+  # can reach the server.
+  if ! certbot --nginx --non-interactive --agree-tos --register-unsafely-without-email --redirect "${certbot_domains[@]}"; then
+    restore_file "${nginx_file}" "${backup}"
+    if nginx -t; then
+      reload_service nginx || warn "Reloading Nginx after restoring its configuration failed"
+    fi
+    die "certbot failed; HTTPS is NOT configured and the previous Nginx configuration was restored"
+  fi
+  if ! nginx -t; then
+    restore_file "${nginx_file}" "${backup}"
+    die "nginx -t failed after certbot; restored the previous Nginx configuration"
+  fi
+  log "Configured Nginx + Let's Encrypt HTTPS proxy in ${nginx_file}"
+}
+
+configure_https_proxies() {
+  if [[ ${#HTTPS_PROXIES[@]} -eq 0 ]]; then
+    return 0
+  fi
+  local entry
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    for entry in "${HTTPS_PROXIES[@]}"; do
+      log "[dry-run] Would configure ${PROXY_BACKEND:-caddy/nginx} HTTPS reverse proxy: https://${entry%:*} -> 127.0.0.1:${entry##*:}"
+    done
+    return 0
+  fi
+  case "${PROXY_BACKEND}" in
+    caddy) configure_caddy ;;
+    nginx) configure_nginx ;;
+    *) die "No supported HTTPS proxy backend detected" ;;
+  esac
+}
+
+# Removes only installer-owned proxy files and reloads the proxy.
+remove_proxy_config() {
+  local caddy_root="${INSTALL_ROOT}/etc/caddy"
+  local caddyfile="${caddy_root}/Caddyfile"
+  local snippet="${caddy_root}/conf.d/careless-tunnel.caddy"
+  local nginx_file="${INSTALL_ROOT}/etc/nginx/conf.d/careless-tunnel.conf"
+
+  if [[ -f "${snippet}" ]]; then
+    rm -f "${snippet}" || record_error "Failed to remove ${snippet}"
+    log "Removed Caddy proxy config ${snippet}"
+    if [[ -f "${caddyfile}" ]] && grep -Fqx "${CADDY_IMPORT_MARKER}" "${caddyfile}"; then
+      local others
+      others="$(find "${caddy_root}/conf.d" -maxdepth 1 -name '*.caddy' 2>/dev/null | head -n 1)"
+      if [[ -z "${others}" ]]; then
+        ensure_tmp_dir
+        local stripped="${TMP_DIR}/Caddyfile.stripped"
+        awk -v marker="${CADDY_IMPORT_MARKER}" -v line="${CADDY_IMPORT_LINE}" '
+          {
+            if (skip) { skip = 0; if ($0 == line) next }
+            if ($0 == marker) { skip = 1; next }
+            print
+          }
+        ' "${caddyfile}" > "${stripped}"
+        cat "${stripped}" > "${caddyfile}"
+        log "Removed managed Caddy import from ${caddyfile}"
+      else
+        log "Keeping managed Caddy import because other conf.d/*.caddy files exist"
+      fi
+    fi
+    if sys_cmd_available caddy; then
+      caddy validate --config "${caddyfile}" --adapter caddyfile \
+        || record_error "caddy validate failed after removing careless-tunnel config"
+      reload_service caddy || record_error "Reloading Caddy failed"
+    fi
+  fi
+
+  if [[ -f "${nginx_file}" ]]; then
+    rm -f "${nginx_file}" || record_error "Failed to remove ${nginx_file}"
+    log "Removed Nginx proxy config ${nginx_file} (certificates stay in /etc/letsencrypt; remove with certbot delete)"
+    if sys_cmd_available nginx; then
+      if nginx -t; then
+        reload_service nginx || record_error "Reloading Nginx failed"
+      else
+        record_error "nginx -t failed after removing careless-tunnel config"
+      fi
+    fi
+  fi
+}
+
+# daemon-reload, enable, then an explicit restart so upgrades, flag changes and
+# token rotations always reach the running process; finally verify readiness.
+enable_and_verify_service() {
+  local service_name="$1"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "[dry-run] Would run systemctl daemon-reload, enable ${service_name}, restart ${service_name} and verify it is active"
+    return 0
+  fi
+  if ! sys_cmd_available systemctl; then
+    log "Skipping systemctl for ${service_name} under custom CARELESS_INSTALL_ROOT"
+    return 0
+  fi
+  systemctl daemon-reload || die "systemctl daemon-reload failed"
+  systemctl enable "${service_name}" || die "systemctl enable ${service_name} failed"
+  systemctl restart "${service_name}" \
+    || die "Service ${service_name} failed to (re)start (check: journalctl -u ${service_name} -n 50)"
+  if [[ -z "${INSTALL_ROOT}" ]]; then
+    sleep 2
+  fi
+  if ! systemctl is-active --quiet "${service_name}"; then
+    die "Service ${service_name} is not active after restart (check: journalctl -u ${service_name} -n 50)"
+  fi
+  log "Service ${service_name} restarted and active"
+}
+
+run_uninstall() {
+  local service_name="careless-tunnel-${ROLE}"
+  local unit_dir="${INSTALL_ROOT}/etc/systemd/system"
+  local unit_path="${unit_dir}/${service_name}.service"
+  local bin_path="${INSTALL_ROOT}/usr/local/bin/careless-tunnel"
+  local config_dir="${INSTALL_ROOT}/etc/careless-tunnel"
+
+  local -a remaining=()
+  local role
+  for role in "${ALL_ROLES[@]}"; do
+    if [[ "${role}" != "${ROLE}" && -f "${unit_dir}/careless-tunnel-${role}.service" ]]; then
+      remaining+=("${role}")
+    fi
+  done
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "[dry-run] Would stop/disable ${service_name} and remove ${unit_path}"
+    if [[ "${ROLE}" == "server" ]]; then
+      log "[dry-run] Would remove installer-owned Caddy/Nginx proxy config and reload the proxy"
+    fi
+    if [[ ${#remaining[@]} -gt 0 ]]; then
+      log "[dry-run] Would preserve ${bin_path}, ${config_dir} and user '${SERVICE_USER}' (still used by: ${remaining[*]})"
+    else
+      log "[dry-run] Would remove ${bin_path}"
+      if [[ "${PURGE}" -eq 1 ]]; then
+        log "[dry-run] Would purge ${config_dir} and user '${SERVICE_USER}'"
+      fi
+    fi
+    return 0
+  fi
+
+  if sys_cmd_available systemctl; then
+    if [[ -f "${unit_path}" ]]; then
+      systemctl disable --now "${service_name}" \
+        || die "Failed to stop/disable ${service_name}; its unit was left in place"
+      log "Stopped and disabled ${service_name}"
+    else
+      log "${service_name} unit is not installed; nothing to stop"
+    fi
+  elif [[ -n "${INSTALL_ROOT}" ]]; then
+    log "Skipping systemctl under custom CARELESS_INSTALL_ROOT"
+  else
+    die "systemctl is required to stop ${service_name}"
+  fi
+
+  if [[ -f "${unit_path}" ]]; then
+    rm -f "${unit_path}" || die "Failed to remove ${unit_path}"
+    log "Removed ${unit_path}"
+  fi
+  if sys_cmd_available systemctl; then
+    systemctl daemon-reload || record_error "systemctl daemon-reload failed"
+  fi
+
+  if [[ "${ROLE}" == "server" ]]; then
+    remove_proxy_config
+  fi
+
+  if [[ ${#remaining[@]} -gt 0 ]]; then
+    log "Preserved ${bin_path}, ${config_dir} and user '${SERVICE_USER}' because other careless-tunnel role(s) remain installed: ${remaining[*]}"
+  else
+    if [[ -f "${bin_path}" ]]; then
+      rm -f "${bin_path}" || record_error "Failed to remove ${bin_path}"
+      log "Removed ${bin_path}"
+    fi
+    if [[ "${PURGE}" -eq 1 ]]; then
+      if [[ -d "${config_dir}" ]]; then
+        rm -rf "${config_dir}" || record_error "Failed to remove ${config_dir}"
+        log "Purged ${config_dir}"
+      fi
+      if service_user_exists; then
+        if sys_cmd_available userdel; then
+          if userdel "${SERVICE_USER}"; then
+            log "Removed system user '${SERVICE_USER}'"
+          else
+            record_error "userdel ${SERVICE_USER} failed"
+          fi
+        elif [[ -n "${INSTALL_ROOT}" ]]; then
+          log "Skipping user removal under custom CARELESS_INSTALL_ROOT"
+        else
+          record_error "userdel not found; system user '${SERVICE_USER}' was not removed"
+        fi
+      fi
+    else
+      log "Preserved ${config_dir} (pass --purge to remove the token and config)"
+    fi
+  fi
+
+  if (( UNINSTALL_ERRORS > 0 )); then
+    die "Uninstall of ${service_name} finished with ${UNINSTALL_ERRORS} error(s); see warnings above"
+  fi
+  log "Uninstalled ${service_name}"
+}
+
+port_of_listener_is_low() {
+  local addr="$1"
+  local port
+  port="$(extract_port_from_addr "${addr}")"
+  (( 10#${port} < 1024 ))
+}
+
+proxy_conflicts_with() {
+  local addr="$1"
+  local port
+  [[ -n "${addr}" ]] || return 1
+  port="$(extract_port_from_addr "${addr}")"
+  if is_loopback_host "$(bind_host_of "${addr}")"; then
+    return 1
+  fi
+  [[ "${port}" == "80" || "${port}" == "443" ]]
+}
+
+install_server() {
+  validate_socket_addr "--bind" "${BIND}"
+
+  # Native listeners default to :80/:443 only without an HTTPS reverse proxy,
+  # which needs those ports itself.
+  if [[ "${ENABLE_DOMAINS}" -eq 1 && ${#HTTPS_PROXIES[@]} -eq 0 ]]; then
+    [[ -n "${HTTP_BIND}" ]] || HTTP_BIND="${DEFAULT_HTTP_BIND}"
+    [[ -n "${TLS_BIND}" ]] || TLS_BIND="${DEFAULT_TLS_BIND}"
+  fi
+  if [[ -n "${HTTP_BIND}" ]]; then
+    validate_socket_addr "--http-bind" "${HTTP_BIND}"
+  fi
+  if [[ -n "${TLS_BIND}" ]]; then
+    validate_socket_addr "--tls-bind" "${TLS_BIND}"
+  fi
+  if [[ -n "${HTTP_BIND}" && -n "${TLS_BIND}" && "${HTTP_BIND}" == "${TLS_BIND}" ]]; then
+    die "--http-bind and --tls-bind must use distinct socket addresses"
+  fi
+  if [[ ${#HTTPS_PROXIES[@]} -gt 0 ]]; then
+    if proxy_conflicts_with "${HTTP_BIND}" || proxy_conflicts_with "${TLS_BIND}"; then
+      die "--https-proxy needs public ports 80/443 for Caddy/Nginx; move --http-bind/--tls-bind to other ports"
+    fi
+  fi
+  local bin_path="${INSTALL_ROOT}/usr/local/bin/careless-tunnel"
+  local config_dir="${INSTALL_ROOT}/etc/careless-tunnel"
+  local env_file="${config_dir}/tunnel.env"
+  local unit_path="${INSTALL_ROOT}/etc/systemd/system/careless-tunnel-server.service"
+
+  # Decide and validate the token source before anything is downloaded or written.
+  local token_source="generate"
+  TOKEN_VALUE=""
+  if [[ -n "${TOKEN_FILE}" ]]; then
+    read_token_file "${TOKEN_FILE}"
+    token_source="file"
+  elif [[ -f "${env_file}" && "${ROTATE_TOKEN}" -eq 0 ]]; then
+    token_source="preserve"
+  elif [[ -n "${CARELESS_TUNNEL_TOKEN:-}" && "${ROTATE_TOKEN}" -eq 0 ]]; then
+    validate_token "CARELESS_TUNNEL_TOKEN" "${CARELESS_TUNNEL_TOKEN}"
+    TOKEN_VALUE="${CARELESS_TUNNEL_TOKEN}"
+    token_source="env"
+  fi
+
+  local quic_port
+  quic_port="$(extract_port_from_addr "${BIND}")"
+  local need_low_ports="${ALLOW_LOW_PORTS}"
+  if port_of_listener_is_low "${BIND}"; then
+    need_low_ports=1
+  fi
+  if [[ -n "${HTTP_BIND}" ]] && port_of_listener_is_low "${HTTP_BIND}"; then
+    need_low_ports=1
+  fi
+  if [[ -n "${TLS_BIND}" ]] && port_of_listener_is_low "${TLS_BIND}"; then
+    need_low_ports=1
+  fi
+
+  local target
+  target="$(detect_target)"
+  require_systemd
+  detect_proxy_backend
+
+  fetch_and_install_binary "${target}" "${bin_path}"
+  ensure_service_user
+
+  local token_status
+  if [[ "${token_source}" == "file" ]]; then
+    write_token_env_file "${config_dir}" "${env_file}" "${TOKEN_VALUE}"
+    token_status="installed from --token-file"
+  elif [[ "${token_source}" == "preserve" ]]; then
+    if [[ -n "${CARELESS_TUNNEL_TOKEN:-}" ]]; then
+      warn "Ignoring CARELESS_TUNNEL_TOKEN because ${env_file} already exists (use --rotate-token or --token-file to replace it)"
+    fi
+    log "Preserving existing token in ${env_file} (use --rotate-token to replace)"
+    token_status="existing token preserved"
+  elif [[ "${token_source}" == "env" ]]; then
+    write_token_env_file "${config_dir}" "${env_file}" "${TOKEN_VALUE}"
+    token_status="installed from CARELESS_TUNNEL_TOKEN"
+  elif [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "[dry-run] Would generate a new 256-bit token into ${env_file}"
+    token_status="new token would be generated"
+  else
+    local generated
+    generated="$("${bin_path}" generate-token)" || die "careless-tunnel generate-token failed"
+    validate_token "Generated token" "${generated}"
+    write_token_env_file "${config_dir}" "${env_file}" "${generated}"
+    generated=""
+    if [[ "${ROTATE_TOKEN}" -eq 1 ]]; then
+      token_status="token rotated (owners and monitors must be updated)"
+    else
+      token_status="new 256-bit token generated"
+    fi
+    log "Generated new 256-bit tunnel token in ${env_file}"
+  fi
+  TOKEN_VALUE=""
+
+  local exec_cmd="/usr/local/bin/careless-tunnel serve --bind ${BIND}"
+  if [[ -n "${HTTP_BIND}" ]]; then
+    exec_cmd+=" --http-bind ${HTTP_BIND}"
+  fi
+  if [[ -n "${TLS_BIND}" ]]; then
+    exec_cmd+=" --tls-bind ${TLS_BIND}"
+  fi
+
+  local caps_block=""
+  if [[ "${need_low_ports}" -eq 1 ]]; then
+    caps_block=$'AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n'
+  fi
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "[dry-run] ExecStart=${exec_cmd}"
+  fi
+  write_unit_file "${unit_path}" "[Unit]
+Description=careless-tunnel public relay
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+EnvironmentFile=${TOKEN_ENV_PATH}
+ExecStart=${exec_cmd}
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+${caps_block}
+[Install]
+WantedBy=multi-user.target"
+
+  enable_and_verify_service "careless-tunnel-server"
+  # Firewall rules go in before the proxy so Certbot's HTTP-01 challenge works.
+  configure_ufw_rules
+  configure_https_proxies
+
+  print_server_summary "${quic_port}" "${token_status}"
+}
+
+print_server_summary() {
+  local quic_port="$1"
+  local token_status="$2"
+
+  local example_host="dnd.example.com"
+  if [[ ${#DOMAINS[@]} -gt 0 ]]; then
+    example_host="${DOMAINS[0]}"
+  fi
+  local primary_host="<YOUR_SERVER_DOMAIN_OR_IP>"
+  if [[ ${#DOMAINS[@]} -gt 0 ]]; then
+    primary_host="${DOMAINS[0]}"
+  elif [[ ${#HTTPS_PROXIES[@]} -gt 0 ]]; then
+    primary_host="${HTTPS_PROXIES[0]%:*}"
+  fi
+
+  local -a specs=()
+  local routing="raw tcp:/udp: ports only"
+  if [[ -n "${HTTP_BIND}" && -n "${TLS_BIND}" ]]; then
+    specs+=("domain:${example_host}:30000")
+    routing="HTTP Host on ${HTTP_BIND} and TLS SNI on ${TLS_BIND}"
+  elif [[ -n "${HTTP_BIND}" ]]; then
+    specs+=("http:${example_host}:30000")
+    routing="HTTP Host on ${HTTP_BIND} only (use http: specs)"
+  elif [[ -n "${TLS_BIND}" ]]; then
+    specs+=("tls:${example_host}:30000")
+    routing="TLS SNI on ${TLS_BIND} only (use tls: specs)"
+  fi
+  local entry seen_ports=" "
+  if [[ ${#HTTPS_PROXIES[@]} -gt 0 ]]; then
+    routing="${routing}; HTTPS proxy (${PROXY_BACKEND:-caddy/nginx}):"
+    for entry in "${HTTPS_PROXIES[@]}"; do
+      routing="${routing} https://${entry%:*} -> 127.0.0.1:${entry##*:}"
+      if [[ "${seen_ports}" != *" ${entry##*:} "* ]]; then
+        specs+=("tcp:${entry##*:}")
+        seen_ports+="${entry##*:} "
+      fi
+    done
+  else
+    specs+=("tcp:25565")
+  fi
+  local example_expose="${specs[*]}"
+
+  local installer_url="https://github.com/${REPO}/releases/latest/download/install.sh"
+  local -a cmd_args=(
+    "--role owner"
+    "--token-file ${TOKEN_FILE_HINT}"
+    "--server ${primary_host}:${quic_port}"
+    "--expose \"${example_expose}\""
+  )
+  if [[ "${REPO}" != "${DEFAULT_REPO}" ]]; then
+    cmd_args+=("--repo ${REPO}")
+  fi
+  if [[ -n "${RESOLVED_TAG}" ]]; then
+    installer_url="https://github.com/${REPO}/releases/download/${RESOLVED_TAG}/install.sh"
+    cmd_args+=("--version ${RESOLVED_TAG}")
+  fi
+
+  local heading="careless-tunnel server is installed and running!"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    heading="careless-tunnel server dry run complete (nothing was changed)"
+  fi
+
+  printf '\n========================================================================\n'
+  printf '%s\n' "${heading}"
+  printf '========================================================================\n\n'
+  printf 'Token: %s. It is stored in %s (0640 root:%s) and is never printed.\n' \
+    "${token_status}" "${TOKEN_ENV_PATH}" "${SERVICE_USER}"
+  printf 'Copy it to the owner over a secure channel; print it on this server with:\n'
+  printf "  sudo grep '^CARELESS_TUNNEL_TOKEN=' %s | cut -d= -f2-\n\n" "${TOKEN_ENV_PATH}"
+  printf 'Save it on the owner as a root-only file (chmod 0600), then run there\n'
+  printf '(adjust the example local ports to your services):\n\n'
+  printf '  curl -fsSL %s | sudo bash -s -- \\\n' "${installer_url}"
+  local i last=$((${#cmd_args[@]} - 1))
+  for ((i = 0; i < ${#cmd_args[@]}; i++)); do
+    if (( i < last )); then
+      printf '    %s \\\n' "${cmd_args[i]}"
+    else
+      printf '    %s\n' "${cmd_args[i]}"
+    fi
+  done
+  printf '\nNotes:\n'
+  printf '  - Routing:      %s\n' "${routing}"
+  printf '  - Server --domain values only feed setup and these examples; they are NOT a\n'
+  printf '    hostname allowlist. Any token holder may claim any hostname or port.\n'
+  printf '  - Also open every raw tcp:/udp: port owners will claim (e.g. sudo ufw allow 25565/tcp).\n'
+  if [[ -n "${RELEASE_BASE_URL}" ]]; then
+    printf '  - Release mirror: set the same CARELESS_RELEASE_BASE_URL for the owner install too.\n'
+  fi
+  printf '  - Check status: sudo systemctl status careless-tunnel-server\n'
+  printf '  - Follow logs:  sudo journalctl -u careless-tunnel-server -f\n'
+}
+
+install_owner() {
+  [[ -n "${SERVER_ADDR}" ]] || die "--role owner requires --server <host[:port]>"
+  [[ -n "${EXPOSE_SPECS}" ]] || die "--role owner requires --expose \"<specs>\""
+
+  validate_server_arg "${SERVER_ADDR}"
+  validate_expose_specs "${EXPOSE_SPECS}"
+  if [[ -n "${TARGET_IP}" ]]; then
+    validate_ip_arg "${TARGET_IP}"
+  fi
+
+  local target
+  target="$(detect_target)"
+  require_systemd
+  local bin_path="${INSTALL_ROOT}/usr/local/bin/careless-tunnel"
+  local config_dir="${INSTALL_ROOT}/etc/careless-tunnel"
+  local env_file="${config_dir}/tunnel.env"
+  local unit_path="${INSTALL_ROOT}/etc/systemd/system/careless-tunnel-owner.service"
+
+  # Validate the token before anything is downloaded or written.
+  TOKEN_VALUE=""
+  if [[ -n "${TOKEN_FILE}" ]]; then
+    read_token_file "${TOKEN_FILE}"
+  elif [[ -n "${CARELESS_TUNNEL_TOKEN:-}" ]]; then
+    validate_token "CARELESS_TUNNEL_TOKEN" "${CARELESS_TUNNEL_TOKEN}"
+    TOKEN_VALUE="${CARELESS_TUNNEL_TOKEN}"
+  elif [[ -f "${env_file}" ]]; then
+    log "Preserving existing token in ${env_file}"
+  elif [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "[dry-run] A real run requires --token-file <path> or CARELESS_TUNNEL_TOKEN"
+  elif [[ -t 0 ]]; then
+    local entered=""
+    read -rsp "Enter tunnel token: " entered
+    printf '\n' >&2
+    validate_token "Entered token" "${entered}"
+    TOKEN_VALUE="${entered}"
+  else
+    die "--role owner requires --token-file <path> (or CARELESS_TUNNEL_TOKEN)"
+  fi
+
+  fetch_and_install_binary "${target}" "${bin_path}"
+  ensure_service_user
+
+  if [[ -n "${TOKEN_VALUE}" ]]; then
+    write_token_env_file "${config_dir}" "${env_file}" "${TOKEN_VALUE}"
+    TOKEN_VALUE=""
+  fi
+
+  local -a spec_items=()
+  read -r -a spec_items <<< "${EXPOSE_SPECS}"
+  local exec_cmd="/usr/local/bin/careless-tunnel"
+  local spec
+  for spec in "${spec_items[@]}"; do
+    exec_cmd+=" ${spec}"
+  done
+  if [[ -n "${TARGET_IP}" ]]; then
+    exec_cmd+=" ip:${TARGET_IP}"
+  fi
+  exec_cmd+=" --server ${SERVER_ADDR}"
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    log "[dry-run] ExecStart=${exec_cmd}"
+  fi
+  write_unit_file "${unit_path}" "[Unit]
+Description=careless-tunnel owner
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+EnvironmentFile=${TOKEN_ENV_PATH}
+ExecStart=${exec_cmd}
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target"
+
+  enable_and_verify_service "careless-tunnel-owner"
+
+  local heading="careless-tunnel owner is installed and running!"
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    heading="careless-tunnel owner dry run complete (nothing was changed)"
+  fi
+  printf '\n========================================================================\n'
+  printf '%s\n' "${heading}"
+  printf '========================================================================\n'
+  printf '  - Server:       %s\n' "${SERVER_ADDR}"
+  printf '  - Exposed:      %s\n' "${EXPOSE_SPECS}"
+  printf '  - Token:        stored in %s (never printed)\n' "${TOKEN_ENV_PATH}"
+  if [[ -n "${TOKEN_FILE}" ]]; then
+    printf '  - You may now securely delete %s\n' "${TOKEN_FILE}"
+  fi
+  printf '  - Check status: sudo systemctl status careless-tunnel-owner\n'
+  printf '  - Follow logs:  sudo journalctl -u careless-tunnel-owner -f\n'
+}
+
+main() {
+  parse_args "$@"
+
+  case "${ROLE}" in
+    server|owner) ;;
+    monitor)
+      if [[ "${UNINSTALL}" -ne 1 ]]; then
+        die "install.sh does not install the monitor role; use --role monitor only with --uninstall/--purge (see README for the monitor unit)"
+      fi
+      ;;
+    *) die "Unsupported --role '${ROLE}' (expected: server, owner, or monitor for --uninstall/--purge)" ;;
+  esac
+  validate_version "${VERSION}"
+  validate_repo "${REPO}"
+  validate_release_base_url
+  require_root_if_needed
+
+  if [[ "${UNINSTALL}" -eq 1 ]]; then
+    run_uninstall
+    return 0
+  fi
+
+  require_linux
+  case "${ROLE}" in
+    server) install_server ;;
+    owner) install_owner ;;
+  esac
+}
+
+if [[ "${CARELESS_INSTALLER_SOURCE_ONLY:-0}" != "1" ]]; then
+  main "$@"
+fi

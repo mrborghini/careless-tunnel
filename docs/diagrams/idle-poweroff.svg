@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="784" viewBox="0 0 980 784" role="img">
+  <title>Idle poweroff decision flow on the owner, including the server side standby check</title>
+  <defs>
+    <marker id="aSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+    <marker id="aRed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#dc2626"/></marker>
+  </defs>
+  <style>
+    .bg { fill: #fbfcfd; }
+    .h1 { font: 600 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .sub { font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+    .node { font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .nodeMono { font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; fill: #0f172a; }
+    .tag { font: 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #64748b; letter-spacing: 0.4px; }
+    .edge { font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
+    .exit { font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #b91c1c; }
+    .lSlate { stroke: #475569; stroke-width: 1.7; fill: none; }
+    .lRed { stroke: #dc2626; stroke-width: 1.6; fill: none; stroke-dasharray: 6 4; }
+  </style>
+  <rect class="bg" width="980" height="784"/>
+  <text class="h1" x="28" y="40">Idle poweroff</text>
+  <text class="sub" x="28" y="62">Opt in with --poweroff-after. The owner never powers off unless every one of its ports has a standby monitor.</text>
+
+  <rect x="280" y="110" width="420" height="48" rx="24" fill="#f1f5f9" stroke="#475569" stroke-width="1.5"/>
+  <text class="node" x="490" y="140" text-anchor="middle">idle for the full poweroff-after interval</text>
+
+  <path class="lSlate" d="M490,158 V188" marker-end="url(#aSlate)"/>
+
+  <rect x="280" y="192" width="420" height="48" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text class="node" x="490" y="222" text-anchor="middle">active TCP flow or inhibitor lease?</text>
+  <path class="lRed" d="M276,216 H254" marker-end="url(#aRed)"/>
+  <text class="edge" x="267" y="208" text-anchor="middle">yes</text>
+  <rect x="40" y="200" width="212" height="32" rx="6" fill="#fef2f2" stroke="#f4a9a9" stroke-width="1.2"/>
+  <text class="exit" x="146" y="220" text-anchor="middle">keep running, re-check in 1 s</text>
+
+  <path class="lSlate" d="M490,240 V270" marker-end="url(#aSlate)"/>
+  <text class="edge" x="500" y="259">no</text>
+
+  <rect x="280" y="274" width="420" height="48" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text class="nodeMono" x="490" y="304" text-anchor="middle">PreparePowerOff</text>
+
+  <path class="lSlate" d="M490,322 V352" marker-end="url(#aSlate)"/>
+
+  <rect x="280" y="356" width="420" height="48" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text class="tag" x="294" y="372">SERVER</text>
+  <text class="node" x="490" y="390" text-anchor="middle">does every owned port have a monitor?</text>
+  <path class="lRed" d="M276,380 H254" marker-end="url(#aRed)"/>
+  <text class="edge" x="267" y="372" text-anchor="middle">no</text>
+  <rect x="40" y="364" width="212" height="32" rx="6" fill="#fef2f2" stroke="#f4a9a9" stroke-width="1.2"/>
+  <text class="exit" x="146" y="384" text-anchor="middle">deferred, retry in 60 s</text>
+
+  <path class="lSlate" d="M490,404 V434" marker-end="url(#aSlate)"/>
+  <text class="edge" x="500" y="423">yes</text>
+
+  <rect x="280" y="438" width="420" height="48" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text class="nodeMono" x="490" y="468" text-anchor="middle">PowerOffApproved</text>
+
+  <path class="lSlate" d="M490,486 V516" marker-end="url(#aSlate)"/>
+
+  <rect x="280" y="520" width="420" height="48" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text class="node" x="490" y="550" text-anchor="middle">activity or lease in the final re-check?</text>
+  <path class="lRed" d="M276,544 H254" marker-end="url(#aRed)"/>
+  <text class="edge" x="267" y="536" text-anchor="middle">yes</text>
+  <rect x="40" y="528" width="212" height="32" rx="6" fill="#fef2f2" stroke="#f4a9a9" stroke-width="1.2"/>
+  <text class="exit" x="146" y="548" text-anchor="middle">PowerOffFailed, resume</text>
+
+  <path class="lSlate" d="M490,568 V598" marker-end="url(#aSlate)"/>
+  <text class="edge" x="500" y="587">no</text>
+
+  <rect x="280" y="602" width="420" height="48" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text class="node" x="490" y="632" text-anchor="middle">run the fixed platform command, no shell</text>
+
+  <path class="lSlate" d="M490,650 V680" marker-end="url(#aSlate)"/>
+
+  <rect x="280" y="684" width="420" height="48" rx="24" fill="#f1f5f9" stroke="#475569" stroke-width="1.5"/>
+  <text class="node" x="490" y="714" text-anchor="middle">powers off, the monitor holds the ports</text>
+
+  <text class="sub" x="740" y="228">The server keeps the owner marked</text>
+  <text class="sub" x="740" y="246">as pending for 30 s, and gives new</text>
+  <text class="sub" x="740" y="264">connections a 15 s grace before</text>
+  <text class="sub" x="740" y="282">falling back to the wake path.</text>
+</svg>

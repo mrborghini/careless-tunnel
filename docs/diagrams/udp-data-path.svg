@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="648" viewBox="0 0 980 648" role="img">
+  <title>UDP data path with association tracking and datagram fragmentation</title>
+  <defs>
+    <marker id="aSlate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#475569"/></marker>
+    <marker id="aBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2563eb"/></marker>
+    <marker id="aGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#059669"/></marker>
+  </defs>
+  <style>
+    .bg { fill: #fbfcfd; }
+    .h1 { font: 600 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .sub { font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+    .name { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; fill: #0f172a; }
+    .edge { font: 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .edgeMono { font: 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; fill: #0f172a; }
+    .note { font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #334155; }
+    .life { stroke: #cbd5e1; stroke-width: 1.4; stroke-dasharray: 5 5; }
+    .lSlate { stroke: #475569; stroke-width: 1.7; fill: none; }
+    .lBlue { stroke: #2563eb; stroke-width: 1.7; fill: none; }
+    .lGreen { stroke: #059669; stroke-width: 1.7; fill: none; }
+  </style>
+  <rect class="bg" width="980" height="648"/>
+  <text class="h1" x="28" y="40">UDP data path</text>
+  <text class="sub" x="28" y="62">Datagram boundaries are preserved. QUIC datagrams carry the payload, fragmented only when it exceeds the path MTU.</text>
+
+  <rect x="15" y="88" width="170" height="40" rx="8" fill="#f1f5f9" stroke="#475569" stroke-width="1.5"/>
+  <text class="name" x="100" y="113" text-anchor="middle">peer</text>
+  <rect x="275" y="88" width="170" height="40" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+  <text class="name" x="360" y="113" text-anchor="middle">server</text>
+  <rect x="535" y="88" width="170" height="40" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+  <text class="name" x="620" y="113" text-anchor="middle">owner</text>
+  <rect x="795" y="88" width="170" height="40" rx="8" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text class="name" x="880" y="113" text-anchor="middle">local service</text>
+  <path class="life" d="M100,130 V596"/>
+  <path class="life" d="M360,130 V596"/>
+  <path class="life" d="M620,130 V596"/>
+  <path class="life" d="M880,130 V596"/>
+
+  <path class="lSlate" d="M104,172 H354" marker-end="url(#aSlate)"/>
+  <text class="edge" x="229" y="162" text-anchor="middle">datagram</text>
+
+  <rect x="200" y="192" width="460" height="34" rx="6" fill="#eff6ff" stroke="#93b4fd" stroke-width="1.2"/>
+  <text class="note" x="430" y="214" text-anchor="middle">peer address maps to a 32 bit association id, 4096 live per mapping</text>
+
+  <path class="lBlue" d="M364,268 H614" marker-end="url(#aBlue)"/>
+  <text class="edgeMono" x="489" y="258" text-anchor="middle">UDP_FRAGMENT</text>
+  <text class="sub" x="489" y="286" text-anchor="middle">26 byte header, then the sealed slice</text>
+
+  <rect x="452" y="306" width="470" height="52" rx="6" fill="#ecfdf5" stroke="#8fd8bd" stroke-width="1.2"/>
+  <text class="note" x="466" y="326">reassemble by port, association and packet id</text>
+  <text class="note" x="466" y="346">one local socket per association, connected to the target</text>
+
+  <path class="lGreen" d="M624,392 H874" marker-end="url(#aGreen)"/>
+  <text class="edge" x="749" y="382" text-anchor="middle">datagram, source port is the owner</text>
+
+  <path class="lGreen" d="M874,442 H624" marker-end="url(#aGreen)"/>
+  <text class="edge" x="749" y="432" text-anchor="middle">reply</text>
+
+  <path class="lGreen" d="M616,492 H366" marker-end="url(#aGreen)"/>
+  <text class="edgeMono" x="491" y="482" text-anchor="middle">UDP_FRAGMENT</text>
+  <text class="sub" x="491" y="510" text-anchor="middle">direction byte 1 on the way back</text>
+
+  <path class="lSlate" d="M354,548 H104" marker-end="url(#aSlate)"/>
+  <text class="edge" x="229" y="538" text-anchor="middle">sent to the original peer address</text>
+
+  <rect x="180" y="586" width="620" height="34" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text class="note" x="490" y="608" text-anchor="middle">reassembly gives up after 2 s with an 8 MiB ceiling, associations idle out after 120 s</text>
+</svg>
