@@ -53,5 +53,5 @@ jobs:
       - uses: actions/checkout@v6
       - run: bash -n install.sh
       - run: bash -n tests/install_sh.sh
-      - run: shellcheck install.sh tests/install_sh.sh
+      - run: shellcheck install.sh tests/install_sh.sh src/invite/unix.sh
       - run: bash tests/install_sh.sh

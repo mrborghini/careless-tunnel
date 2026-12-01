@@ -2,6 +2,7 @@ pub mod cli;
 pub mod crypto;
 pub mod domain;
 pub mod error;
+pub mod invite;
 pub mod monitor;
 pub mod power;
 pub mod protocol;

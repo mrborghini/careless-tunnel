@@ -33,6 +33,7 @@ use crate::{
         DomainRouteKind, DomainSpec, MAX_PEEK_BYTES, PeekResult, extract_http_host, extract_tls_sni,
     },
     error::Error,
+    invite,
     power::{Activity, PowerRuntime},
     protocol::{
         ControlMessage, DomainMappingAck, HandshakeError, KIND_TCP_DATA, KIND_TCP_OPEN,
@@ -932,6 +933,8 @@ pub struct RunningServer {
     quic_addr: SocketAddr,
     http_addr: Option<SocketAddr>,
     tls_addr: Option<SocketAddr>,
+    status_addr: Option<SocketAddr>,
+    invite_addr: Option<SocketAddr>,
     endpoint: Endpoint,
     cancel: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
@@ -948,6 +951,16 @@ impl RunningServer {
 
     pub fn tls_addr(&self) -> Option<SocketAddr> {
         self.tls_addr
+    }
+
+    /// Bound address of the status/admin API (`--status-bind`).
+    pub fn status_addr(&self) -> Option<SocketAddr> {
+        self.status_addr
+    }
+
+    /// Bound address of the one-time install endpoint (`--invite-bind`).
+    pub fn invite_addr(&self) -> Option<SocketAddr> {
+        self.invite_addr
     }
 
     pub async fn shutdown(self) {
@@ -998,6 +1011,14 @@ async fn start_server_with_limits(
     let http_addr = http_listener.as_ref().map(|(addr, _)| *addr);
     let tls_addr = tls_listener.as_ref().map(|(addr, _)| *addr);
 
+    // Bind (but do not start) the invite listeners while startup can still fail
+    // without leaving tasks behind.
+    let invite_servers = invite::server::bind(&config.admin, &config.token, quic_addr.port())?;
+    let status_addr = invite_servers.as_ref().map(|servers| servers.status_addr);
+    let invite_addr = invite_servers
+        .as_ref()
+        .and_then(|servers| servers.invite_addr);
+
     let state = ServerState::new(
         config.bind.ip(),
         config.token,
@@ -1038,11 +1059,16 @@ async fn start_server_with_limits(
         endpoint.clone(),
         cancel.clone(),
     )));
+    if let Some(servers) = invite_servers {
+        tasks.extend(servers.spawn(&cancel));
+    }
 
     Ok(RunningServer {
         quic_addr,
         http_addr,
         tls_addr,
+        status_addr,
+        invite_addr,
         endpoint,
         cancel,
         tasks,
@@ -2833,6 +2859,7 @@ mod tests {
             bind: "127.0.0.1:0".parse().unwrap(),
             http_bind: None,
             tls_bind: None,
+            admin: Default::default(),
         }
     }
 

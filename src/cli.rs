@@ -1,5 +1,6 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
     str::FromStr,
     time::Duration,
 };
@@ -10,6 +11,13 @@ use secrecy::{ExposeSecret, SecretString};
 use crate::{
     domain::{DomainRouteKind, DomainSpec, MAX_DOMAINS, normalize_host},
     error::{Error, Result},
+    invite::{
+        ADMIN_URL_ENV, AdminConfig, CreateInviteRequest, DEFAULT_ADMIN_URL, DEFAULT_INVITE_TTL,
+        DEFAULT_REPO, DEFAULT_VERSION, InviteSpec, PublicUrl, ScriptOs, canonicalize_expose,
+        client::{AdminAccess, AdminUrl, CreateMode, InviteCommand, resolve_invite_token},
+        is_invite_id, normalize_invite_server, normalize_version, validate_embeddable_token,
+        validate_repo, validate_ttl,
+    },
     protocol::{PortProtocol, PortSpec, TriggerMode},
 };
 
@@ -52,6 +60,10 @@ pub enum Command {
     Monitor(MonitorArgs),
     /// Generate a high-entropy tunnel token.
     GenerateToken,
+    /// Onboard a client device in one command: mint a one-time, expiring install
+    /// link (Linux, macOS and Windows) through the running server, or render an
+    /// install script offline with --stdout/--out.
+    Invite(InviteArgs),
 }
 
 #[derive(Debug, Args)]
@@ -70,6 +82,121 @@ pub struct ServeArgs {
     /// Optional public TCP address for TLS SNI domain routing (for example `0.0.0.0:443`).
     #[arg(long, value_name = "ADDR")]
     pub tls_bind: Option<SocketAddr>,
+
+    /// Loopback address for the status and invite admin API (`/status`,
+    /// `/admin/invites`), for example `127.0.0.1:9001`. Admin requests must carry
+    /// `Authorization: Bearer <tunnel token>`.
+    #[arg(long, value_name = "ADDR")]
+    pub status_bind: Option<SocketAddr>,
+
+    /// Address that serves ONLY one-time install scripts
+    /// (`GET /_ct/install/{token}` and `/_ct/install/{token}.ps1`), for example
+    /// `127.0.0.1:9002` behind an HTTPS reverse proxy. Requires --status-bind.
+    #[arg(long, value_name = "ADDR")]
+    pub invite_bind: Option<SocketAddr>,
+
+    /// Default public base URL for invite links, for example
+    /// `https://dnd.example.com`. Requires --invite-bind.
+    #[arg(long, value_name = "URL")]
+    pub invite_public_url: Option<String>,
+
+    /// Allow a plaintext `http://` --invite-public-url on a non-loopback host
+    /// (invite links and scripts would then travel unencrypted).
+    #[arg(long)]
+    pub allow_insecure_http_invite: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct InviteArgs {
+    #[command(subcommand)]
+    pub action: Option<InviteAction>,
+
+    #[command(flatten)]
+    pub create: InviteCreateArgs,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InviteAction {
+    /// List pending (unused, unexpired) invites. Never prints secret tokens.
+    List(InviteAdminArgs),
+    /// Revoke a pending invite before it is used.
+    Revoke(InviteRevokeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct InviteAdminArgs {
+    /// Loopback URL of the server's admin API (its --status-bind). Defaults to
+    /// CARELESS_TUNNEL_ADMIN_URL, then http://127.0.0.1:9001.
+    #[arg(long, value_name = "URL")]
+    pub admin_url: Option<String>,
+
+    /// File with the server's tunnel token (raw or `CARELESS_TUNNEL_TOKEN=<token>`).
+    /// Defaults to CARELESS_TUNNEL_TOKEN, then /etc/careless-tunnel/tunnel.env.
+    #[arg(long, value_name = "PATH")]
+    pub token_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct InviteRevokeArgs {
+    /// Invite id as printed by `invite` or `invite list`.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    #[command(flatten)]
+    pub admin: InviteAdminArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct InviteCreateArgs {
+    /// Specs the device will expose: repeatable and/or space-separated, for
+    /// example --expose "domain:dnd.example.com:30000 tcp:25565".
+    #[arg(long = "expose", value_name = "SPECS")]
+    pub expose: Vec<String>,
+
+    /// Public tunnel server (`host[:port]`). Defaults to the public URL's host and
+    /// the server's QUIC port (9000 offline).
+    #[arg(long, value_name = "HOST[:PORT]")]
+    pub server: Option<String>,
+
+    /// Local IP the device forwards to (default 127.0.0.1).
+    #[arg(long, value_name = "IP")]
+    pub target_ip: Option<IpAddr>,
+
+    /// How long the link stays valid, 1m to 24h (online invites only).
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    pub ttl: Option<Duration>,
+
+    /// Public base URL for the link (default: the server's --invite-public-url).
+    #[arg(long, value_name = "URL")]
+    pub public_url: Option<String>,
+
+    /// Allow a plaintext `http://` --public-url on a non-loopback host.
+    #[arg(long)]
+    pub allow_insecure_http: bool,
+
+    /// GitHub repository the device downloads release binaries from.
+    #[arg(long, value_name = "OWNER/NAME", default_value = DEFAULT_REPO)]
+    pub repo: String,
+
+    /// Release to install: `latest` (resolved to one exact tag) or vX.Y.Z.
+    #[arg(long = "version", id = "release_version", value_name = "latest|vX.Y.Z", default_value = DEFAULT_VERSION)]
+    pub release_version: String,
+
+    /// Offline: print the install script to stdout instead of minting a link.
+    #[arg(long, conflicts_with = "out")]
+    pub stdout: bool,
+
+    /// Offline: write the install script to a new file (mode 0600).
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
+
+    /// Script flavour for --stdout/--out (default unix).
+    #[arg(long, value_enum, value_name = "unix|windows")]
+    pub os: Option<ScriptOs>,
+
+    #[command(flatten)]
+    pub admin: InviteAdminArgs,
 }
 
 #[derive(Debug, Args)]
@@ -165,12 +292,15 @@ pub struct ServerConfig {
     pub bind: SocketAddr,
     pub http_bind: Option<SocketAddr>,
     pub tls_bind: Option<SocketAddr>,
+    /// Status/admin API and one-time install endpoint; disabled by default.
+    pub admin: AdminConfig,
 }
 
 pub enum ParsedCommand {
     Owner(OwnerConfig),
     Monitor(MonitorConfig),
     Server(ServerConfig),
+    Invite(InviteCommand),
     GenerateToken,
 }
 
@@ -192,12 +322,23 @@ impl Cli {
                         ));
                     }
                 }
+                let admin = parse_admin_config(&args)?;
                 Ok(ParsedCommand::Server(ServerConfig {
                     token: resolve_token(args.token.as_deref().map(normalize_serve_token))?,
                     bind: args.bind,
                     http_bind: args.http_bind,
                     tls_bind: args.tls_bind,
+                    admin,
                 }))
+            }
+            Some(Command::Invite(args)) => {
+                if !self.specs.is_empty() || self.server.is_some() || self.poweroff_after.is_some()
+                {
+                    return Err(Error::Cli(
+                        "owner options cannot be used with `invite`".into(),
+                    ));
+                }
+                Ok(ParsedCommand::Invite(args.into_command()?))
             }
             Some(Command::Monitor(args)) => {
                 if !self.specs.is_empty() || self.server.is_some() || self.poweroff_after.is_some()
@@ -250,8 +391,170 @@ fn parse_duration(value: &str) -> std::result::Result<Duration, String> {
     humantime::parse_duration(value).map_err(|error| error.to_string())
 }
 
+/// Validates the server's status/invite flags before anything is bound.
+fn parse_admin_config(args: &ServeArgs) -> Result<AdminConfig> {
+    if let Some(status_bind) = args.status_bind {
+        if !status_bind.ip().is_loopback() {
+            return Err(Error::Cli(
+                "--status-bind must be a loopback address (for example 127.0.0.1:9001): the admin API authenticates with the tunnel token"
+                    .into(),
+            ));
+        }
+    }
+    if args.invite_bind.is_some() && args.status_bind.is_none() {
+        return Err(Error::Cli(
+            "--invite-bind requires --status-bind (invites are created through the loopback admin API)"
+                .into(),
+        ));
+    }
+    if args.invite_public_url.is_some() && args.invite_bind.is_none() {
+        return Err(Error::Cli(
+            "--invite-public-url requires --invite-bind".into(),
+        ));
+    }
+    let tcp_binds: Vec<(&str, SocketAddr)> = [
+        ("--http-bind", args.http_bind),
+        ("--tls-bind", args.tls_bind),
+        ("--status-bind", args.status_bind),
+        ("--invite-bind", args.invite_bind),
+    ]
+    .into_iter()
+    .filter_map(|(name, addr)| addr.map(|addr| (name, addr)))
+    .collect();
+    for (index, (name, addr)) in tcp_binds.iter().enumerate() {
+        for (other_name, other) in &tcp_binds[index + 1..] {
+            if addr.port() != 0 && addr == other {
+                return Err(Error::Cli(format!(
+                    "{name} and {other_name} must use distinct socket addresses"
+                )));
+            }
+        }
+    }
+    let invite_public_url = args
+        .invite_public_url
+        .as_deref()
+        .map(|url| {
+            PublicUrl::parse(
+                url,
+                args.allow_insecure_http_invite,
+                "--allow-insecure-http-invite",
+            )
+        })
+        .transpose()?;
+    Ok(AdminConfig {
+        status_bind: args.status_bind,
+        invite_bind: args.invite_bind,
+        invite_public_url,
+    })
+}
+
+impl InviteAdminArgs {
+    fn into_access(self) -> Result<AdminAccess> {
+        let url = self
+            .admin_url
+            .or_else(|| {
+                std::env::var(ADMIN_URL_ENV)
+                    .ok()
+                    .filter(|url| !url.is_empty())
+            })
+            .unwrap_or_else(|| DEFAULT_ADMIN_URL.to_owned());
+        Ok(AdminAccess {
+            url: AdminUrl::parse(&url)?,
+            token: resolve_invite_token(self.token_file.as_deref())?,
+        })
+    }
+}
+
+impl InviteArgs {
+    fn into_command(self) -> Result<InviteCommand> {
+        match self.action {
+            Some(InviteAction::List(admin)) => Ok(InviteCommand::List(admin.into_access()?)),
+            Some(InviteAction::Revoke(args)) => {
+                if !is_invite_id(&args.id) {
+                    return Err(Error::Cli(format!(
+                        "invalid invite id `{}`: expected 32 lower-case hex characters",
+                        args.id
+                    )));
+                }
+                Ok(InviteCommand::Revoke {
+                    access: args.admin.into_access()?,
+                    id: args.id,
+                })
+            }
+            None => self.create.into_command(),
+        }
+    }
+}
+
+impl InviteCreateArgs {
+    /// Everything that can be rejected without the network is rejected here.
+    fn into_command(self) -> Result<InviteCommand> {
+        let expose = canonicalize_expose(&self.expose)?;
+        let repo = validate_repo(&self.repo)?.to_owned();
+        let version = normalize_version(&self.release_version)?;
+        let ttl = validate_ttl(self.ttl.unwrap_or(DEFAULT_INVITE_TTL))?;
+        let public_url = self
+            .public_url
+            .as_deref()
+            .map(|url| PublicUrl::parse(url, self.allow_insecure_http, "--allow-insecure-http"))
+            .transpose()?;
+        let server = self
+            .server
+            .as_deref()
+            .map(normalize_invite_server)
+            .transpose()?;
+        let offline = self.stdout || self.out.is_some();
+        if !offline {
+            if self.os.is_some() {
+                return Err(Error::Cli(
+                    "--os only applies to --stdout/--out; an online invite serves both scripts"
+                        .into(),
+                ));
+            }
+            return Ok(InviteCommand::Create(CreateMode::Online {
+                access: self.admin.into_access()?,
+                request: CreateInviteRequest {
+                    expose,
+                    server,
+                    target_ip: self.target_ip.map(|ip| ip.to_string()),
+                    ttl_secs: Some(ttl.as_secs()),
+                    repo: Some(repo),
+                    version: Some(version),
+                    public_url: public_url.map(|url| url.as_str().to_owned()),
+                    allow_insecure_http: self.allow_insecure_http,
+                },
+            }));
+        }
+        if self.ttl.is_some() {
+            eprintln!(
+                "careless-tunnel: note: --ttl is ignored with --stdout/--out; an offline script never expires, so delete it after use"
+            );
+        }
+        let server = server
+            .or_else(|| {
+                public_url
+                    .as_ref()
+                    .map(|url| url.derived_server(DEFAULT_SERVER_PORT))
+            })
+            .ok_or_else(|| {
+                Error::Cli(
+                    "offline invites need --server <host[:port]> (or --public-url to derive it)"
+                        .into(),
+                )
+            })?;
+        let token = resolve_invite_token(self.admin.token_file.as_deref())?;
+        validate_embeddable_token(token.expose_secret())?;
+        Ok(InviteCommand::Create(CreateMode::Offline {
+            spec: InviteSpec::new(&server, &expose, self.target_ip, &repo, &version)?,
+            token,
+            os: self.os.unwrap_or(ScriptOs::Unix),
+            out: self.out,
+        }))
+    }
+}
+
 #[derive(Debug)]
-struct ParsedSpecs {
+pub(crate) struct ParsedSpecs {
     ports: Vec<PortSpec>,
     domains: Vec<DomainSpec>,
     target_ip: Option<IpAddr>,
@@ -289,7 +592,7 @@ fn push_domain_spec(
     Ok(())
 }
 
-fn parse_specs(values: &[String], allow_ip: bool) -> Result<ParsedSpecs> {
+pub(crate) fn parse_specs(values: &[String], allow_ip: bool) -> Result<ParsedSpecs> {
     let mut ports = Vec::new();
     let mut domains = Vec::new();
     let mut ip = None;

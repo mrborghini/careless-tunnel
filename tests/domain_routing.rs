@@ -118,6 +118,7 @@ async fn two_owners_share_server_over_http_host_and_tls_sni_unmodified() {
         bind: "127.0.0.1:0".parse().unwrap(),
         http_bind: Some("127.0.0.1:0".parse().unwrap()),
         tls_bind: Some("127.0.0.1:0".parse().unwrap()),
+        admin: Default::default(),
     })
     .await
     .unwrap();
@@ -241,6 +242,7 @@ async fn atomic_conflict_rejection_rolls_back_ports_and_domains() {
         bind: "127.0.0.1:0".parse().unwrap(),
         http_bind: Some("127.0.0.1:0".parse().unwrap()),
         tls_bind: Some("127.0.0.1:0".parse().unwrap()),
+        admin: Default::default(),
     })
     .await
     .unwrap();
@@ -348,6 +350,7 @@ async fn server_without_domain_listeners_rejects_domain_requests() {
         bind: "127.0.0.1:0".parse().unwrap(),
         http_bind: None,
         tls_bind: None,
+        admin: Default::default(),
     })
     .await
     .unwrap();
@@ -385,6 +388,7 @@ async fn mixed_domain_tcp_and_udp_forwarding_work_together() {
         bind: "127.0.0.1:0".parse().unwrap(),
         http_bind: Some("127.0.0.1:0".parse().unwrap()),
         tls_bind: Some("127.0.0.1:0".parse().unwrap()),
+        admin: Default::default(),
     })
     .await
     .unwrap();
@@ -497,6 +501,7 @@ async fn domain_standby_monitor_wakes_and_forwards_after_owner_connects() {
         bind: "127.0.0.1:0".parse().unwrap(),
         http_bind: Some("127.0.0.1:0".parse().unwrap()),
         tls_bind: None,
+        admin: Default::default(),
     })
     .await
     .unwrap();
@@ -633,6 +638,7 @@ impl DomainFixture {
             bind: "127.0.0.1:0".parse().unwrap(),
             http_bind: Some("127.0.0.1:0".parse().unwrap()),
             tls_bind: Some("127.0.0.1:0".parse().unwrap()),
+            admin: Default::default(),
         })
         .await
         .unwrap();

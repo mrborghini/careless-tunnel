@@ -207,6 +207,13 @@ source is validated as one line of printable, non-whitespace ASCII from a fixed
 alphabet before it is written, so a token cannot inject extra systemd
 environment assignments or break out of quoting.
 
+`careless-tunnel invite` hands the same token to new devices through one-time
+install links. The link's own secret is single use, short lived and stored only
+as a digest, and the installed device keeps the token in a private file that a
+launcher reads into the environment; see [invites.md](invites.md) for the
+threat model. A device installed through an invite is an ordinary owner with the
+shared token, so the revocation story below applies to it as well.
+
 The inline `token:<value>` form exists for interactive use and is genuinely less
 safe: it lands in shell history and is visible in `ps` output to any local user
 for as long as the process runs. Supplying it both inline and in the environment

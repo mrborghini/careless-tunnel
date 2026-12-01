@@ -34,5 +34,6 @@ async fn run() -> Result<()> {
         ParsedCommand::Server(config) => careless_tunnel::tunnel::run_server(config).await,
         ParsedCommand::Owner(config) => careless_tunnel::tunnel::run_owner(config).await,
         ParsedCommand::Monitor(config) => careless_tunnel::monitor::run(config).await,
+        ParsedCommand::Invite(command) => careless_tunnel::invite::client::run(command).await,
     }
 }

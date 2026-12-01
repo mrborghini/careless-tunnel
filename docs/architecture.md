@@ -67,12 +67,12 @@ given protocol and port at a time.
 
 ![Module map](diagrams/module-map.svg)
 
-`main.rs` sets up tracing, parses arguments and dispatches to one of four
+`main.rs` sets up tracing, parses arguments and dispatches to one of five
 entry points. It holds no logic beyond that, including the `generate-token`
 implementation, which is short enough to live there.
 
-`cli.rs` turns arguments into one of `OwnerConfig`, `MonitorConfig` or
-`ServerConfig`. Everything that can be rejected without touching the network is
+`cli.rs` turns arguments into one of `OwnerConfig`, `MonitorConfig`,
+`ServerConfig` or an `InviteCommand`. Everything that can be rejected without touching the network is
 rejected here: unknown spec kinds, duplicate ports, port 0, a token shorter than
 32 bytes, a token supplied twice, a non-loopback inhibitor address. `parse_specs`
 handles the positional `tcp:`, `udp:`, `ip:` and `token:` forms — `ip:` is
@@ -125,6 +125,14 @@ machine, and the owner side forwarding. The server half owns the mapping
 registry, claims and rollback. The owner half accepts QUIC streams, connects to
 the local target and pumps bytes. They share a file because both halves have to
 agree on the same owner and monitor transitions.
+
+`invite.rs` and `invite/` implement `careless-tunnel invite`. `invite.rs` holds the
+validators, the bounded `InviteStore` of pending invites (SHA-256 digests,
+constant-time lookup, burned on first fetch) and the single-pass script renderer;
+`invite/server.rs` serves the loopback admin API on `--status-bind` and the
+install-script endpoint on `--invite-bind`; `invite/client.rs` is the CLI side,
+with a minimal HTTP/1.1 client for the admin API. The scripts themselves are the
+templates `invite/unix.sh` and `invite/windows.ps1`. See [invites.md](invites.md).
 
 `monitor.rs` is the standby loop and the Wake-on-LAN sender, including
 `magic_packet`, which is small enough to unit test directly.

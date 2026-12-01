@@ -46,6 +46,7 @@ jobs:
     outputs:
       should_release: ${{ steps.version.outputs.should_release }}
       resume: ${{ steps.version.outputs.resume }}
+      as_is: ${{ steps.version.outputs.as_is }}
       base_sha: ${{ steps.version.outputs.base_sha }}
       build_sha: ${{ steps.version.outputs.build_sha }}
       version: ${{ steps.version.outputs.version }}
@@ -139,6 +140,7 @@ jobs:
               {
                 echo "should_release=true"
                 echo "resume=true"
+                echo "as_is=false"
                 echo "base_sha=$BASE_SHA"
                 echo "build_sha=$tag_sha"
                 echo "version=$current"
@@ -166,14 +168,30 @@ jobs:
             fi
           fi
 
-          case "$bump" in
-            major) next="$((major + 1)).0.0" ;;
-            minor) next="$major.$((minor + 1)).0" ;;
-            patch) next="$major.$minor.$((patch + 1))" ;;
-            *) echo "Unsupported version bump: $bump" >&2; exit 1 ;;
-          esac
+          # A version bumped by hand in Cargo.toml (untagged and newer than
+          # every release tag) is released as-is instead of being bumped past.
+          as_is=false
+          latest_tag="$(git tag --list 'v[0-9]*' --sort=-version:refname | head -n 1)"
+          if ! git rev-parse --quiet --verify "refs/tags/v$current" >/dev/null; then
+            if [[ -z "$latest_tag" ]] || [[ "$(printf '%s\n%s\n' "${latest_tag#v}" "$current" \
+                 | sort -V | tail -n 1)" == "$current" ]]; then
+              as_is=true
+            fi
+          fi
 
-          python3 - "$current" "$next" <<'PY'
+          if [[ "$as_is" == "true" ]]; then
+            next="$current"
+            echo "Cargo.toml carries the unreleased version $current (latest tag: ${latest_tag:-none}); releasing it as-is"
+            cargo check --locked
+          else
+            case "$bump" in
+              major) next="$((major + 1)).0.0" ;;
+              minor) next="$major.$((minor + 1)).0" ;;
+              patch) next="$major.$minor.$((patch + 1))" ;;
+              *) echo "Unsupported version bump: $bump" >&2; exit 1 ;;
+            esac
+
+            python3 - "$current" "$next" <<'PY'
           import pathlib
           import sys
 
@@ -186,8 +204,9 @@ jobs:
           path.write_text(contents.replace(needle, f'version = "{new}"', 1))
           PY
 
-          cargo check
-          cargo check --locked
+            cargo check
+            cargo check --locked
+          fi
 
           unexpected="$(git diff --name-only \
             | grep -Ev '^(Cargo\.toml|Cargo\.lock)$' || true)"
@@ -203,10 +222,11 @@ jobs:
             exit 1
           fi
 
-          echo "Bumping $current to $next ($bump)"
+          echo "Releasing $next (from $current; as-is: $as_is)"
           {
             echo "should_release=true"
             echo "resume=false"
+            echo "as_is=$as_is"
             echo "base_sha=$BASE_SHA"
             echo "build_sha=$BASE_SHA"
             echo "version=$next"
@@ -230,10 +250,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - x86_64-unknown-linux-gnu
-          - aarch64-unknown-linux-gnu
-    runs-on: ubuntu-22.04
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: x86_64-apple-darwin
+            os: macos-14
+          - target: aarch64-apple-darwin
+            os: macos-14
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -274,35 +302,128 @@ jobs:
           fi
 
       - name: Build release binary
+        shell: bash
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --locked --target "${{ matrix.target }}"
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET"
 
-      - name: Package release archive
+      # Apple silicon only runs signed code; re-apply an ad-hoc signature after
+      # stripping and check that the binary has the expected architecture.
+      - name: Sign and check macOS binary
+        if: endsWith(matrix.target, '-apple-darwin')
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          package="careless-tunnel-v${VERSION}-${TARGET}"
-          mkdir -p "dist/$package"
-          install -m 0755 "target/$TARGET/release/careless-tunnel" \
-            "dist/$package/careless-tunnel"
-          install -m 0644 LICENSE "dist/$package/LICENSE"
-          install -m 0644 README.md "dist/$package/README.md"
-          tar -C dist --owner=0 --group=0 --numeric-owner -czf "dist/$package.tar.gz" "$package"
-          tar -tzf "dist/$package.tar.gz"
+          binary="target/$TARGET/release/careless-tunnel"
+          codesign --force --sign - "$binary"
+          codesign --verify --verbose "$binary"
+          want="${TARGET%%-*}"
+          [[ "$want" == "aarch64" ]] && want="arm64"
+          [[ "$(lipo -archs "$binary")" == "$want" ]]
+
+      - name: Stage release binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          exe=""
+          if [[ "$TARGET" == *-windows-* ]]; then
+            exe=".exe"
+          fi
+          mkdir -p dist
+          cp "target/$TARGET/release/careless-tunnel$exe" "dist/careless-tunnel$exe"
+          ls -l dist
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: release-${{ matrix.target }}
-          path: dist/*.tar.gz
+          name: bin-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Every archive is assembled on one Linux runner from the built binaries, so
+  # all of them get identical, reproducible metadata and the same LICENSE and
+  # README.md (GPL-3.0-or-later) from the built commit.
+  package:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.build_sha }}
+
+      - name: Download release binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: bin-*
+          path: bins
+
+      - name: Package release archives
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          targets=(
+            x86_64-unknown-linux-gnu
+            aarch64-unknown-linux-gnu
+            x86_64-apple-darwin
+            aarch64-apple-darwin
+            x86_64-pc-windows-msvc
+          )
+          mkdir -p stage dist
+          for target in "${targets[@]}"; do
+            package="careless-tunnel-v${VERSION}-${target}"
+            mkdir -p "stage/$package"
+            install -m 0644 LICENSE "stage/$package/LICENSE"
+            install -m 0644 README.md "stage/$package/README.md"
+            if [[ "$target" == *-windows-* ]]; then
+              install -m 0755 "bins/bin-$target/careless-tunnel.exe" "stage/$package/careless-tunnel.exe"
+              python3 - "$package" "dist/$package.zip" <<'PY'
+          import pathlib
+          import sys
+          import zipfile
+
+          package, output = sys.argv[1:]
+          stamp = (1980, 1, 1, 0, 0, 0)
+          with zipfile.ZipFile(output, "w") as archive:
+              directory = zipfile.ZipInfo(f"{package}/", date_time=stamp)
+              directory.external_attr = (0o40755 << 16) | 0x10
+              archive.writestr(directory, b"")
+              for name, mode in (
+                  ("careless-tunnel.exe", 0o100755),
+                  ("LICENSE", 0o100644),
+                  ("README.md", 0o100644),
+              ):
+                  info = zipfile.ZipInfo(f"{package}/{name}", date_time=stamp)
+                  info.external_attr = mode << 16
+                  info.compress_type = zipfile.ZIP_DEFLATED
+                  archive.writestr(info, pathlib.Path("stage", package, name).read_bytes())
+          PY
+              python3 -m zipfile -l "dist/$package.zip"
+            else
+              install -m 0755 "bins/bin-$target/careless-tunnel" "stage/$package/careless-tunnel"
+              tar -C stage --owner=0 --group=0 --numeric-owner -czf "dist/$package.tar.gz" "$package"
+              tar -tzf "dist/$package.tar.gz"
+            fi
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-archives
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
           if-no-files-found: error
           retention-days: 1
 
   publish:
-    needs: [prepare, build]
+    needs: [prepare, build, package]
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-22.04
     permissions:
@@ -317,6 +438,7 @@ jobs:
       BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
       BUILD_SHA: ${{ needs.prepare.outputs.build_sha }}
       RESUME: ${{ needs.prepare.outputs.resume }}
+      AS_IS: ${{ needs.prepare.outputs.as_is }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -363,11 +485,17 @@ jobs:
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
           git add Cargo.toml Cargo.lock
-          git diff --cached --quiet && {
-            echo "Version files did not change" >&2
-            exit 1
-          }
-          git commit -m "chore(release): $TAG [skip ci] [skip release]"
+          commit_args=()
+          if git diff --cached --quiet; then
+            if [[ "$AS_IS" != "true" ]]; then
+              echo "Version files did not change" >&2
+              exit 1
+            fi
+            # The version was bumped by hand: an empty release commit keeps the
+            # "release commit on top of the built commit" invariant.
+            commit_args=(--allow-empty)
+          fi
+          git commit ${commit_args[@]+"${commit_args[@]}"} -m "chore(release): $TAG [skip ci] [skip release]"
           git tag -a "$TAG" -m "Release $TAG"
           git push --atomic origin HEAD:main "refs/tags/$TAG"
 
@@ -396,6 +524,9 @@ jobs:
           expected="$(printf '%s\n' \
             "careless-tunnel-$TAG-aarch64-unknown-linux-gnu.tar.gz" \
             "careless-tunnel-$TAG-x86_64-unknown-linux-gnu.tar.gz" \
+            "careless-tunnel-$TAG-aarch64-apple-darwin.tar.gz" \
+            "careless-tunnel-$TAG-x86_64-apple-darwin.tar.gz" \
+            "careless-tunnel-$TAG-x86_64-pc-windows-msvc.zip" \
             install.sh | LC_ALL=C sort)"
           actual="$(find release-assets -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)"
           if [[ "$actual" != "$expected" ]]; then
@@ -412,8 +543,19 @@ jobs:
               exit 1
             fi
           done
+          for archive in release-assets/*.zip; do
+            members="$(python3 -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' \
+              "$archive" | LC_ALL=C sort)"
+            package="$(basename "$archive" .zip)"
+            want="$(printf '%s\n' "$package/" "$package/LICENSE" "$package/README.md" \
+              "$package/careless-tunnel.exe" | LC_ALL=C sort)"
+            if [[ "$members" != "$want" ]]; then
+              printf 'Unexpected members in %s:\n%s\n' "$archive" "$members" >&2
+              exit 1
+            fi
+          done
 
-          (cd release-assets && sha256sum ./*.tar.gz ./install.sh > SHA256SUMS)
+          (cd release-assets && sha256sum ./*.tar.gz ./*.zip ./install.sh > SHA256SUMS)
           cat release-assets/SHA256SUMS
 
       - name: Attest build provenance
@@ -421,6 +563,7 @@ jobs:
         with:
           subject-path: |
             release-assets/*.tar.gz
+            release-assets/*.zip
             release-assets/install.sh
             release-assets/SHA256SUMS
 

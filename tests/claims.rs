@@ -34,6 +34,7 @@ async fn start() -> RunningServer {
         bind: "127.0.0.1:0".parse().unwrap(),
         http_bind: Some("127.0.0.1:0".parse().unwrap()),
         tls_bind: Some("127.0.0.1:0".parse().unwrap()),
+        admin: Default::default(),
     })
     .await
     .unwrap()

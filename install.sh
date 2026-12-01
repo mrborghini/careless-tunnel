@@ -19,6 +19,9 @@ DEFAULT_VERSION="latest"
 DEFAULT_BIND="0.0.0.0:9000"
 DEFAULT_HTTP_BIND="0.0.0.0:80"
 DEFAULT_TLS_BIND="0.0.0.0:443"
+DEFAULT_STATUS_BIND="127.0.0.1:9001"
+DEFAULT_INVITE_BIND="127.0.0.1:9002"
+INVITE_PATH="/_ct/install/"
 SERVICE_USER="careless-tunnel"
 ALL_ROLES=(server owner monitor)
 TOKEN_MIN_BYTES=32
@@ -49,6 +52,11 @@ TARGET_IP=""
 DRY_RUN=0
 UNINSTALL=0
 PURGE=0
+STATUS_BIND=""
+INVITE_BIND=""
+INVITE_PUBLIC_URL=""
+INVITE_HOST=""
+NO_INVITES=0
 
 DOMAINS=()
 HTTPS_PROXIES=()
@@ -109,6 +117,13 @@ Server options (--role server):
   --allow-low-ports             Grant CAP_NET_BIND_SERVICE so owners may claim ports below 1024
   --ufw                         Allow the configured non-loopback listener ports via UFW
   --rotate-token                Generate a new tunnel token and restart the server
+  --status-bind <ip:port>       Loopback admin API used by `careless-tunnel invite`
+                                (default with --https-proxy or an invite flag: 127.0.0.1:9001)
+  --invite-bind <ip:port>       Endpoint serving only one-time /_ct/install/ scripts
+                                (default with --https-proxy or --invite-public-url: 127.0.0.1:9002)
+  --invite-public-url <url>     https://<host>[:port] printed in invite links
+                                (default with --https-proxy: https://<first proxy host>)
+  --no-invites                  Do not enable `careless-tunnel invite` endpoints
 
 Owner options (--role owner):
   --server <host[:port]>        Public tunnel server address (required)
@@ -447,6 +462,87 @@ validate_https_proxy() {
   validate_port "--https-proxy" "${port}"
 }
 
+lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+# Invite links must use HTTPS: they carry a one-time secret and the scripts
+# they return carry the tunnel token. Only an origin is accepted (no path).
+validate_invite_public_url() {
+  local value="$1"
+  reject_unsafe_chars "--invite-public-url" "${value}"
+  local re='^[Hh][Tt][Tt][Pp][Ss]://([^/:]+)(:([0-9]+))?/?$'
+  if [[ ! "${value}" =~ ${re} ]]; then
+    die "--invite-public-url must be https://<host>[:port] without a path, query or credentials: ${value}"
+  fi
+  local host="${BASH_REMATCH[1]}"
+  local port="${BASH_REMATCH[3]}"
+  validate_hostname "--invite-public-url" "${host}"
+  if [[ -n "${port}" ]]; then
+    validate_port "--invite-public-url" "${port}"
+  fi
+  host="$(lower "${host%.}")"
+  INVITE_HOST="${host}"
+  INVITE_PUBLIC_URL="https://${host}${port:+:${port}}"
+}
+
+# Proxies reach the invite endpoint over loopback when it binds a wildcard.
+invite_upstream() {
+  local host
+  host="$(bind_host_of "${INVITE_BIND}")"
+  case "${host}" in
+    0.0.0.0) printf '127.0.0.1:%s' "$(extract_port_from_addr "${INVITE_BIND}")" ;;
+    ::|0:0:0:0:0:0:0:0) printf '[::1]:%s' "$(extract_port_from_addr "${INVITE_BIND}")" ;;
+    *) printf '%s' "${INVITE_BIND}" ;;
+  esac
+}
+
+# Returns success when the managed HTTPS proxy for <host> should route
+# /_ct/install/ to the invite endpoint.
+proxy_routes_invites() {
+  [[ -n "${INVITE_BIND}" && -n "${INVITE_HOST}" ]] || return 1
+  [[ "$(lower "${1%.}")" == "${INVITE_HOST}" ]]
+}
+
+# --https-proxy enables invites by default; explicit flags override and
+# --no-invites opts out.
+resolve_invite_settings() {
+  if [[ "${NO_INVITES}" -eq 1 ]]; then
+    if [[ -n "${STATUS_BIND}${INVITE_BIND}${INVITE_PUBLIC_URL}" ]]; then
+      die "--no-invites cannot be combined with --status-bind, --invite-bind or --invite-public-url"
+    fi
+    return 0
+  fi
+  if [[ ${#HTTPS_PROXIES[@]} -gt 0 && -z "${INVITE_PUBLIC_URL}" ]]; then
+    INVITE_PUBLIC_URL="https://${HTTPS_PROXIES[0]%:*}"
+  fi
+  if [[ -n "${INVITE_PUBLIC_URL}" ]]; then
+    validate_invite_public_url "${INVITE_PUBLIC_URL}"
+    [[ -n "${INVITE_BIND}" ]] || INVITE_BIND="${DEFAULT_INVITE_BIND}"
+  fi
+  if [[ -n "${INVITE_BIND}" ]]; then
+    [[ -n "${STATUS_BIND}" ]] || STATUS_BIND="${DEFAULT_STATUS_BIND}"
+    validate_socket_addr "--invite-bind" "${INVITE_BIND}"
+  fi
+  if [[ -n "${STATUS_BIND}" ]]; then
+    validate_socket_addr "--status-bind" "${STATUS_BIND}"
+    if ! is_loopback_host "$(bind_host_of "${STATUS_BIND}")"; then
+      die "--status-bind must be a loopback address (e.g. ${DEFAULT_STATUS_BIND}): the admin API authenticates with the tunnel token"
+    fi
+  fi
+  local -a binds=()
+  local addr other
+  for addr in "${HTTP_BIND}" "${TLS_BIND}" "${STATUS_BIND}" "${INVITE_BIND}"; do
+    [[ -n "${addr}" ]] || continue
+    if [[ ${#binds[@]} -gt 0 ]]; then
+      for other in "${binds[@]}"; do
+        [[ "${other}" != "${addr}" ]] || die "--http-bind, --tls-bind, --status-bind and --invite-bind must use distinct addresses (${addr} is used twice)"
+      done
+    fi
+    binds+=("${addr}")
+  done
+}
+
 VERSION_RE='^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z-]+)*$'
 
 validate_version() {
@@ -597,6 +693,25 @@ parse_args() {
         ;;
       --rotate-token)
         ROTATE_TOKEN=1
+        shift
+        ;;
+      --status-bind)
+        [[ $# -ge 2 ]] || die "--status-bind requires a value"
+        STATUS_BIND="$2"
+        shift 2
+        ;;
+      --invite-bind)
+        [[ $# -ge 2 ]] || die "--invite-bind requires a value"
+        INVITE_BIND="$2"
+        shift 2
+        ;;
+      --invite-public-url)
+        [[ $# -ge 2 ]] || die "--invite-public-url requires a value"
+        INVITE_PUBLIC_URL="$2"
+        shift 2
+        ;;
+      --no-invites)
+        NO_INVITES=1
         shift
         ;;
       --token-file)
@@ -1111,6 +1226,9 @@ collect_ufw_rules() {
   if [[ -n "${TLS_BIND}" ]]; then
     add_listener_ufw_rule "${TLS_BIND}" tcp
   fi
+  if [[ -n "${INVITE_BIND}" ]]; then
+    add_listener_ufw_rule "${INVITE_BIND}" tcp
+  fi
   if [[ ${#HTTPS_PROXIES[@]} -gt 0 ]]; then
     add_ufw_rule "80/tcp"
     add_ufw_rule "443/tcp"
@@ -1213,7 +1331,21 @@ configure_caddy() {
     for entry in "${HTTPS_PROXIES[@]}"; do
       host="${entry%:*}"
       port="${entry##*:}"
-      printf '%s {\n    reverse_proxy 127.0.0.1:%s\n}\n' "${host}" "${port}"
+      if proxy_routes_invites "${host}"; then
+        # One-time install scripts first; flush_interval -1 disables buffering.
+        printf '%s {\n' "${host}"
+        printf '    handle %s* {\n' "${INVITE_PATH}"
+        printf '        reverse_proxy %s {\n' "$(invite_upstream)"
+        printf '            flush_interval -1\n'
+        printf '        }\n'
+        printf '    }\n'
+        printf '    handle {\n'
+        printf '        reverse_proxy 127.0.0.1:%s\n' "${port}"
+        printf '    }\n'
+        printf '}\n'
+      else
+        printf '%s {\n    reverse_proxy 127.0.0.1:%s\n}\n' "${host}" "${port}"
+      fi
     done
   } > "${tmp_snippet}"
   chmod 0644 "${tmp_snippet}"
@@ -1267,11 +1399,26 @@ configure_nginx() {
       host="${entry%:*}"
       port="${entry##*:}"
       certbot_domains+=(-d "${host}")
+      local invite_location=""
+      if proxy_routes_invites "${host}"; then
+        # One-time install scripts: never buffered, cached or access-logged
+        # (the URL itself is the secret).
+        invite_location="    location ^~ ${INVITE_PATH} {
+        proxy_pass http://$(invite_upstream);
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        access_log off;
+    }
+"
+      fi
       cat <<EOF
 server {
     listen 80;
     server_name ${host};
-    location / {
+${invite_location}    location / {
         proxy_pass http://127.0.0.1:${port};
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
@@ -1538,6 +1685,7 @@ install_server() {
       die "--https-proxy needs public ports 80/443 for Caddy/Nginx; move --http-bind/--tls-bind to other ports"
     fi
   fi
+  resolve_invite_settings
   local bin_path="${INSTALL_ROOT}/usr/local/bin/careless-tunnel"
   local config_dir="${INSTALL_ROOT}/etc/careless-tunnel"
   local env_file="${config_dir}/tunnel.env"
@@ -1615,6 +1763,15 @@ install_server() {
   fi
   if [[ -n "${TLS_BIND}" ]]; then
     exec_cmd+=" --tls-bind ${TLS_BIND}"
+  fi
+  if [[ -n "${STATUS_BIND}" ]]; then
+    exec_cmd+=" --status-bind ${STATUS_BIND}"
+  fi
+  if [[ -n "${INVITE_BIND}" ]]; then
+    exec_cmd+=" --invite-bind ${INVITE_BIND}"
+  fi
+  if [[ -n "${INVITE_PUBLIC_URL}" ]]; then
+    exec_cmd+=" --invite-public-url ${INVITE_PUBLIC_URL}"
   fi
 
   local caps_block=""
@@ -1735,6 +1892,33 @@ print_server_summary() {
       printf '    %s\n' "${cmd_args[i]}"
     fi
   done
+  if [[ -n "${INVITE_BIND}" ]]; then
+    local invite_cmd="sudo careless-tunnel invite --expose \"${example_expose}\""
+    if [[ "${STATUS_BIND}" != "${DEFAULT_STATUS_BIND}" ]]; then
+      invite_cmd+=" --admin-url http://${STATUS_BIND}"
+    fi
+    if [[ -z "${INVITE_PUBLIC_URL}" ]]; then
+      invite_cmd+=" --public-url https://<YOUR_PUBLIC_HOST>"
+    fi
+    printf '\nOr add a client device (Linux, macOS or Windows) in one command. Run on this server:\n\n'
+    printf '  %s\n\n' "${invite_cmd}"
+    printf 'and send the printed one-time command (curl ... | sudo bash, or irm ... | iex)\n'
+    printf 'to whoever sets up the device. Each link works once and expires after 15m (--ttl).\n'
+    if [[ -n "${INVITE_HOST}" ]]; then
+      local proxied=0 entry
+      if [[ ${#HTTPS_PROXIES[@]} -gt 0 ]]; then
+        for entry in "${HTTPS_PROXIES[@]}"; do
+          if proxy_routes_invites "${entry%:*}"; then
+            proxied=1
+          fi
+        done
+      fi
+      if [[ "${proxied}" -eq 0 ]]; then
+        printf 'Route %s%s* to http://%s in your HTTPS reverse proxy (no caching, no access log).\n' \
+          "${INVITE_PUBLIC_URL}" "${INVITE_PATH}" "$(invite_upstream)"
+      fi
+    fi
+  fi
   printf '\nNotes:\n'
   printf '  - Routing:      %s\n' "${routing}"
   printf '  - Server --domain values only feed setup and these examples; they are NOT a\n'

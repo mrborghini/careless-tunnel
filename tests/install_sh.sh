@@ -394,6 +394,9 @@ UNIT2="$(cat "${ROOT2}/etc/systemd/system/careless-tunnel-server.service")"
 assert_contains "${UNIT2}" "ExecStart=/usr/local/bin/careless-tunnel serve --bind 0.0.0.0:9000" "default server unit uses bind 9000 only"
 assert_not_contains "${UNIT2}" "--http-bind" "default server unit omits --http-bind"
 assert_not_contains "${UNIT2}" "CAP_NET_BIND_SERVICE" "default server unit omits CAP_NET_BIND_SERVICE"
+assert_not_contains "${UNIT2}" "--status-bind" "default server unit enables no admin API"
+assert_not_contains "${UNIT2}" "--invite-bind" "default server unit enables no invite endpoint"
+assert_not_contains "${OUT}" "careless-tunnel invite" "no invite one-liner without invite endpoints"
 assert_contains "${OUT}" "--expose \"tcp:25565\"" "raw-only server prints a tcp: example"
 assert_token_hidden "$(token_of "${ROOT2}/etc/careless-tunnel/tunnel.env")" "default install" \
   "${ROOT2}/etc/systemd/system/careless-tunnel-server.service"
@@ -671,6 +674,23 @@ assert_contains "${LOG10}" "ufw allow 443/tcp" "proxy mode opens 443/tcp"
 assert_contains "${OUT}" "--expose \"tcp:30000\"" "owner command exposes the proxy's loopback port"
 assert_not_contains "${OUT}" "tcp:25565" "owner command has no hardcoded tcp:25565 in proxy mode"
 assert_contains "${OUT}" "--server dnd.example.com:9000" "proxy owner command targets the proxy host"
+CADDY10="$(cat "${SNIPPET10}")"
+assert_contains "${CADDY10}" "handle /_ct/install/* {" "Caddy routes /_ct/install/ separately"
+assert_contains "${CADDY10}" "reverse_proxy 127.0.0.1:9002 {" "Caddy invite route targets --invite-bind"
+assert_contains "${CADDY10}" "flush_interval -1" "Caddy invite route disables response buffering"
+INVITE_ROUTE10="$(line_of "handle /_ct/install/*" "${SNIPPET10}")"
+DEFAULT_ROUTE10="$(line_of "reverse_proxy 127.0.0.1:30000" "${SNIPPET10}")"
+if (( INVITE_ROUTE10 > 0 && INVITE_ROUTE10 < DEFAULT_ROUTE10 )); then
+  pass "Caddy invite route precedes the default upstream"
+else
+  fail "Caddy invite route must precede the default upstream (${INVITE_ROUTE10} vs ${DEFAULT_ROUTE10})"
+fi
+UNIT10="$(cat "${ROOT10}/etc/systemd/system/careless-tunnel-server.service")"
+assert_contains "${UNIT10}" "--status-bind 127.0.0.1:9001 --invite-bind 127.0.0.1:9002 --invite-public-url https://dnd.example.com" "proxy mode enables the admin API and invite endpoint"
+assert_contains "${OUT}" 'sudo careless-tunnel invite --expose "tcp:30000"' "summary prints the invite one-liner"
+assert_not_contains "${OUT}" "--admin-url" "default admin URL is not repeated"
+assert_not_contains "${LOG10}" "ufw allow 9001" "loopback admin API gets no UFW rule"
+assert_not_contains "${LOG10}" "ufw allow 9002" "loopback invite endpoint gets no UFW rule"
 
 run_install "${ROOT10}" "${RELEASE_DIR}" "${MOCK_CADDY}" --role server --https-proxy dnd.example.com:30000
 expect_success "Caddy proxy re-run succeeds"
@@ -699,6 +719,24 @@ else
   fail "UFW rules must precede certbot (ufw line ${UFW_LINE}, certbot line ${CERTBOT_LINE})"
 fi
 assert_contains "$(cat "${MOCK_LOG}")" "nginx -t" "nginx -t validates the config"
+NGINX11="${ROOT11}/etc/nginx/conf.d/careless-tunnel.conf"
+NGINX11_TEXT="$(cat "${NGINX11}")"
+assert_contains "${NGINX11_TEXT}" "location ^~ /_ct/install/ {" "Nginx routes /_ct/install/ separately"
+assert_contains "${NGINX11_TEXT}" "proxy_pass http://127.0.0.1:9002;" "Nginx invite route targets --invite-bind"
+assert_contains "${NGINX11_TEXT}" "proxy_buffering off;" "Nginx invite route disables buffering"
+assert_contains "${NGINX11_TEXT}" "proxy_cache off;" "Nginx invite route disables caching"
+assert_contains "${NGINX11_TEXT}" "access_log off;" "Nginx never logs invite URLs"
+INVITE_ROUTE11="$(line_of "location ^~ /_ct/install/" "${NGINX11}")"
+DEFAULT_ROUTE11="$(line_of "location / {" "${NGINX11}")"
+if (( INVITE_ROUTE11 > 0 && INVITE_ROUTE11 < DEFAULT_ROUTE11 )); then
+  pass "Nginx invite location precedes the default location"
+else
+  fail "Nginx invite location must precede location / (${INVITE_ROUTE11} vs ${DEFAULT_ROUTE11})"
+fi
+assert_contains "$(cat "${ROOT11}/etc/systemd/system/careless-tunnel-server.service")" \
+  "--status-bind 127.0.0.1:9001 --invite-bind 127.0.0.1:9002 --invite-public-url https://dnd.example.com" \
+  "Nginx proxy mode enables the invite endpoints"
+assert_contains "${OUT}" 'sudo careless-tunnel invite --expose "tcp:30000"' "Nginx summary prints the invite one-liner"
 
 ROOT11B="${WORK_DIR}/root11b"
 run_install "${ROOT11B}" "${RELEASE_DIR}" "${MOCK_NGINX_NO_CERTBOT}" --role server --https-proxy dnd.example.com:30000
@@ -714,6 +752,68 @@ expect_failure "certbot failure fails loudly"
 assert_contains "${ERR}" "HTTPS is NOT configured" "certbot failure never claims HTTPS success"
 assert_not_contains "${OUT}" "installed and running" "no success banner after certbot failure"
 assert_absent "${ROOT11C}/etc/nginx/conf.d/careless-tunnel.conf" "Nginx config restored after certbot failure"
+
+# ---------------------------------------------------------------------------
+printf 'Test 11b: Invite endpoint flags\n'
+ROOT11D="${WORK_DIR}/root11d"
+run_install "${ROOT11D}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server \
+  --status-bind 127.0.0.1:9101 --invite-bind 127.0.0.1:9102 --invite-public-url HTTPS://Tunnel.Example.com/
+expect_success "explicit invite flags without a managed proxy"
+UNIT11D="$(cat "${ROOT11D}/etc/systemd/system/careless-tunnel-server.service")"
+assert_contains "${UNIT11D}" "--status-bind 127.0.0.1:9101 --invite-bind 127.0.0.1:9102 --invite-public-url https://tunnel.example.com" "explicit invite flags reach the unit (URL normalized)"
+assert_contains "${OUT}" "--admin-url http://127.0.0.1:9101" "non-default admin URL is printed"
+assert_contains "${OUT}" "Route https://tunnel.example.com/_ct/install/* to http://127.0.0.1:9102" "explains routing for an unmanaged proxy"
+
+ROOT11E="${WORK_DIR}/root11e"
+run_install "${ROOT11E}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server --invite-public-url https://tunnel.example.com:8443 --ufw
+expect_success "--invite-public-url alone enables default invite binds"
+assert_contains "$(cat "${ROOT11E}/etc/systemd/system/careless-tunnel-server.service")" \
+  "--status-bind 127.0.0.1:9001 --invite-bind 127.0.0.1:9002 --invite-public-url https://tunnel.example.com:8443" \
+  "default invite binds are filled in"
+assert_not_contains "$(cat "${MOCK_LOG}")" "ufw allow 9002" "loopback invite bind is not opened in UFW"
+
+ROOT11F="${WORK_DIR}/root11f"
+run_install "${ROOT11F}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server --status-bind 127.0.0.1:9001 \
+  --invite-bind 0.0.0.0:9002 --invite-public-url https://tunnel.example.com --ufw
+expect_success "public invite bind"
+assert_contains "$(cat "${MOCK_LOG}")" "ufw allow 9002/tcp" "non-loopback invite bind is opened in UFW"
+assert_contains "${OUT}" "to http://127.0.0.1:9002" "wildcard invite bind is reached over loopback"
+
+ROOT11G="${WORK_DIR}/root11g"
+mkdir -p "${ROOT11G}/etc/caddy"
+printf '%s\n' "${STOCK_CADDYFILE}" > "${ROOT11G}/etc/caddy/Caddyfile"
+run_install "${ROOT11G}" "${RELEASE_DIR}" "${MOCK_CADDY}" --role server --https-proxy dnd.example.com:30000 --no-invites
+expect_success "--no-invites with --https-proxy"
+assert_not_contains "$(cat "${ROOT11G}/etc/systemd/system/careless-tunnel-server.service")" "--invite-bind" "--no-invites leaves the invite endpoint off"
+assert_not_contains "$(cat "${ROOT11G}/etc/systemd/system/careless-tunnel-server.service")" "--status-bind" "--no-invites leaves the admin API off"
+assert_not_contains "$(cat "${ROOT11G}/etc/caddy/conf.d/careless-tunnel.caddy")" "/_ct/install/" "--no-invites adds no proxy route"
+assert_not_contains "${OUT}" "careless-tunnel invite" "--no-invites prints no invite one-liner"
+
+ROOT11H="${WORK_DIR}/root11h"
+mkdir -p "${ROOT11H}/etc/caddy"
+printf '%s\n' "${STOCK_CADDYFILE}" > "${ROOT11H}/etc/caddy/Caddyfile"
+run_install "${ROOT11H}" "${RELEASE_DIR}" "${MOCK_CADDY}" --role server \
+  --https-proxy dnd.example.com:30000 --https-proxy app.example.com:8080 --invite-public-url https://app.example.com
+expect_success "invite route follows --invite-public-url"
+CADDY11H="$(cat "${ROOT11H}/etc/caddy/conf.d/careless-tunnel.caddy")"
+assert_eq "$(grep -c '/_ct/install/' "${ROOT11H}/etc/caddy/conf.d/careless-tunnel.caddy")" "1" "only one host routes /_ct/install/"
+if [[ "${CADDY11H}" == *$'app.example.com {\n    handle /_ct/install/* {'* ]]; then
+  pass "the invite route sits on the --invite-public-url host"
+else
+  fail "the invite route must sit on app.example.com:\n${CADDY11H}"
+fi
+
+reject_case "non-loopback --status-bind" --role server --status-bind 0.0.0.0:9001
+reject_case "hostname --invite-bind" --role server --invite-bind localhost:9002
+reject_case "plaintext --invite-public-url" --role server --invite-public-url http://tunnel.example.com
+reject_case "--invite-public-url with a path" --role server --invite-public-url https://tunnel.example.com/ct
+reject_case "--invite-public-url with credentials" --role server --invite-public-url 'https://user@tunnel.example.com'
+reject_case "--invite-public-url IP literal" --role server --invite-public-url https://203.0.113.7
+reject_case "--invite-public-url injection" --role server --invite-public-url 'https://tunnel.example.com;id'
+reject_case "--no-invites with --invite-bind" --role server --no-invites --invite-bind 127.0.0.1:9002
+reject_case "shared status/invite bind" --role server --status-bind 127.0.0.1:9002 --invite-bind 127.0.0.1:9002
+assert_contains "${ERR}" "distinct addresses" "shared bind is explained"
+reject_case "loopback check after validation" --role server --status-bind '[::]:9001'
 
 # ---------------------------------------------------------------------------
 printf 'Test 12: GITHUB_TOKEN is only sent to GitHub, via a 0600 curl config\n'

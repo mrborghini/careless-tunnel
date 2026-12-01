@@ -13,6 +13,7 @@ Read them in this order the first time. Each page assumes the ones above it.
 | [architecture.md](architecture.md) | The three roles, what every source file is for, the task and locking model |
 | [protocol.md](protocol.md) | Frame layouts on the wire, message catalogue, every hard limit in one table |
 | [security.md](security.md) | What the token protects, how the handshake binds to the TLS session, the key schedule |
+| [invites.md](invites.md) | One-command client onboarding: the admin API, one-time install links, the generated scripts, the threat model |
 | [wake-and-power.md](wake-and-power.md) | Standby, Wake-on-LAN, idle poweroff and the inhibitor API |
 
 If you only want the shape of the thing, the topology and module map diagrams in
