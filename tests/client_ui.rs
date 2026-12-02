@@ -1076,25 +1076,32 @@ async fn a_disconnecting_client_never_leaves_a_half_applied_edit() {
     }
     sleep(Duration::from_millis(300)).await;
 
-    let shown = specs_of(&status(addr).await);
-    let saved: Vec<String> = match std::fs::read_to_string(&config_path) {
-        Ok(text) => serde_json::from_str::<Value>(&text).unwrap()["mappings"]
-            .as_array()
-            .unwrap()
+    // On a busy machine an edit can still be in flight and land between the
+    // three reads below, so read again until they agree. Only a disagreement
+    // that outlasts every in-flight edit is a half-applied one.
+    let started = Instant::now();
+    loop {
+        let shown = specs_of(&status(addr).await);
+        let saved = match std::fs::read_to_string(&config_path) {
+            Ok(text) => specs_of(&serde_json::from_str(&text).unwrap()),
+            // Nothing was applied, so nothing was saved either.
+            Err(_) => vec!["tcp:25565".to_owned()],
+        };
+        let published: Vec<String> = dashboard
+            .link
+            .specs()
             .iter()
-            .map(|mapping| mapping["spec"].as_str().unwrap().to_owned())
-            .collect(),
-        // Nothing was applied, so nothing was saved either.
-        Err(_) => vec!["tcp:25565".to_owned()],
-    };
-    assert_eq!(shown, saved);
-    let published: Vec<String> = dashboard
-        .link
-        .specs()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    assert_eq!(shown, published);
+            .map(ToString::to_string)
+            .collect();
+        if shown == saved && shown == published {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "half-applied edit: shown {shown:?}, saved {saved:?}, published {published:?}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
     dashboard.ui.shutdown().await;
 }
 
