@@ -1,6 +1,7 @@
 //! Integration tests for the owner's loopback client dashboard.
 
 use std::{
+    fmt::Debug,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -20,11 +21,16 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
+    task::JoinHandle,
     time::{sleep, timeout},
 };
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef-dashboard-test";
+/// Dashboard bind for owners under test: the OS picks a free port and the
+/// test reads the real address back from `dashboard.url`, so parallel tests
+/// can never race each other for a port.
+const ANY_LOOPBACK_PORT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 const EXPECTED_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 const SERVER: &str = "tunnel.example.com:9000";
 
@@ -284,12 +290,17 @@ fn assert_strict_headers(response: &HttpResponse) {
     assert_eq!(response.header("x-frame-options"), Some("DENY"));
 }
 
-fn free_tcp_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Claims a loopback port without listening on it, for as long as the
+/// returned socket lives: connections to the port are refused, and the OS
+/// cannot hand it to anyone else in the meantime.
+///
+/// Binding a listener and dropping it to "find a free port" is a TOCTOU race:
+/// a test running in parallel can take the port before it is used.
+fn claim_closed_port() -> (TcpSocket, u16) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(ANY_LOOPBACK_PORT).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
 }
 
 fn read_config(path: &Path) -> Value {
@@ -807,7 +818,7 @@ async fn reconnect_requests_trigger_the_reload_channel() {
 async fn local_port_probe_reports_whether_the_app_is_listening() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let open_port = listener.local_addr().unwrap().port();
-    let closed_port = free_tcp_port();
+    let (_closed, closed_port) = claim_closed_port();
     let open_spec = format!("tcp:{open_port}");
     let closed_spec = format!("domain:app.example.com:{closed_port}");
     let dashboard = start_dashboard(&[&open_spec, &closed_spec, "udp:19132"], None).await;
@@ -984,7 +995,7 @@ async fn mutating_routes_refuse_unexpected_or_oversized_bodies() {
 /// inhibitor API would let them keep it from powering off.
 #[tokio::test]
 async fn mappings_cannot_target_the_dashboard_or_the_inhibitor_api() {
-    let inhibit_port = free_tcp_port();
+    let (_inhibit, inhibit_port) = claim_closed_port();
     let inhibit: SocketAddr = SocketAddr::from(([127, 0, 0, 1], inhibit_port));
     let mut dashboard = start_dashboard_reserving(
         &["tcp:25565"],
@@ -1197,10 +1208,9 @@ async fn dashboard_hot_reloads_a_live_owner_without_exposing_the_token() {
     let backend_port = spawn_echo(b"BACKEND:").await;
     let temp = TempDir::new("e2e");
     let config_path = temp.file("mappings.json");
-    let ui_addr = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
 
     // No mappings at all: the owner starts paused and is driven from the UI.
-    let owner = tokio::spawn(client_ui::run_owner(
+    let mut owner = tokio::spawn(client_ui::run_owner(
         OwnerConfig {
             ports: vec![],
             domains: vec![],
@@ -1211,13 +1221,13 @@ async fn dashboard_hot_reloads_a_live_owner_without_exposing_the_token() {
             inhibit_api: "127.0.0.1:9909".parse().unwrap(),
         },
         ClientUiOptions {
-            bind: Some(ui_addr),
+            bind: Some(ANY_LOOPBACK_PORT),
             config_path: Some(config_path.clone()),
         },
     ));
-    // dashboard.url next to the config file tells scripts the real address.
-    let ready = wait_for_ready_file(&temp).await;
-    assert_eq!(ready, format!("http://{ui_addr}\n"));
+    // dashboard.url next to the config file tells scripts the real address,
+    // including the port the OS picked.
+    let ui_addr = wait_for_dashboard(&temp, &mut owner).await;
     assert_private(&temp.file("dashboard.url"));
     wait_for_state(ui_addr, "paused").await;
 
@@ -1279,7 +1289,9 @@ async fn dashboard_hot_reloads_a_live_owner_without_exposing_the_token() {
     server.shutdown().await;
 }
 
-async fn wait_for_ready_file(temp: &TempDir) -> String {
+/// Waits for the owner to write `dashboard.url`. If `run_owner` returns or
+/// panics first, fails at once with its outcome instead of timing out.
+async fn wait_for_ready_file<T: Debug>(temp: &TempDir, owner: &mut JoinHandle<T>) -> String {
     let path = temp.file("dashboard.url");
     let started = Instant::now();
     loop {
@@ -1290,8 +1302,27 @@ async fn wait_for_ready_file(temp: &TempDir) -> String {
             started.elapsed() < Duration::from_secs(5),
             "dashboard.url was never written"
         );
-        sleep(Duration::from_millis(20)).await;
+        tokio::select! {
+            outcome = &mut *owner => {
+                panic!("the owner stopped before writing dashboard.url: {outcome:?}")
+            }
+            () = sleep(Duration::from_millis(20)) => {}
+        }
     }
+}
+
+/// Waits for the owner's dashboard and returns the address it really serves
+/// on, as published in `dashboard.url`.
+async fn wait_for_dashboard<T: Debug>(temp: &TempDir, owner: &mut JoinHandle<T>) -> SocketAddr {
+    let ready = wait_for_ready_file(temp, owner).await;
+    let addr: SocketAddr = ready
+        .strip_suffix('\n')
+        .and_then(|line| line.strip_prefix("http://"))
+        .and_then(|addr| addr.parse().ok())
+        .unwrap_or_else(|| panic!("dashboard.url is not `http://<addr>\\n`: {ready:?}"));
+    assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST), "{ready:?}");
+    assert_ne!(addr.port(), 0, "{ready:?}");
+    addr
 }
 
 fn assert_private(path: &Path) {
@@ -1381,22 +1412,21 @@ async fn ready_file_says_headless_without_a_dashboard() {
 #[tokio::test]
 async fn edits_restart_a_pending_connection_attempt() {
     let (hole, server) = black_hole().await;
-    let ui_addr = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
-    let owner = tokio::spawn(client_ui::run_owner(
+    // The config file is only here so dashboard.url reports the real address.
+    let temp = TempDir::new("pending");
+    let mut owner = tokio::spawn(client_ui::run_owner(
         owner_config(server, &["tcp:25565"]),
         ClientUiOptions {
-            bind: Some(ui_addr),
-            config_path: None,
+            bind: Some(ANY_LOOPBACK_PORT),
+            config_path: Some(temp.file("mappings.json")),
         },
     ));
+    let ui_addr = wait_for_dashboard(&temp, &mut owner).await;
     let mut buffer = vec![0_u8; 2048];
     let (_, first) = timeout(Duration::from_secs(5), hole.recv_from(&mut buffer))
         .await
         .expect("the owner never tried to connect")
         .unwrap();
-    while TcpStream::connect(ui_addr).await.is_err() {
-        sleep(Duration::from_millis(20)).await;
-    }
 
     let added = mutate(
         ui_addr,
@@ -1433,15 +1463,14 @@ async fn saved_edits_of_command_line_mappings_survive_a_restart() {
     let config_path = temp.file("mappings.json");
     let command_line = ["domain:dnd.example.com:30000", "tcp:25565"];
 
-    let ui_addr = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
-    let owner = tokio::spawn(client_ui::run_owner(
+    let mut owner = tokio::spawn(client_ui::run_owner(
         owner_config(server.clone(), &command_line),
         ClientUiOptions {
-            bind: Some(ui_addr),
+            bind: Some(ANY_LOOPBACK_PORT),
             config_path: Some(config_path.clone()),
         },
     ));
-    wait_for_ready_file(&temp).await;
+    let ui_addr = wait_for_dashboard(&temp, &mut owner).await;
     let current = status(ui_addr).await;
     assert_eq!(
         specs_of(&current),
@@ -1464,15 +1493,14 @@ async fn saved_edits_of_command_line_mappings_survive_a_restart() {
     std::fs::remove_file(temp.file("dashboard.url")).unwrap();
 
     // Restart with the same command line and config file.
-    let ui_addr = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
-    let owner = tokio::spawn(client_ui::run_owner(
+    let mut owner = tokio::spawn(client_ui::run_owner(
         owner_config(server, &command_line),
         ClientUiOptions {
-            bind: Some(ui_addr),
+            bind: Some(ANY_LOOPBACK_PORT),
             config_path: Some(config_path),
         },
     ));
-    wait_for_ready_file(&temp).await;
+    let ui_addr = wait_for_dashboard(&temp, &mut owner).await;
     let current = status(ui_addr).await;
     assert_eq!(
         specs_of(&current),
@@ -1490,7 +1518,10 @@ async fn saved_edits_of_command_line_mappings_survive_a_restart() {
 async fn startup_refuses_saved_mappings_to_the_dashboard_port() {
     let temp = TempDir::new("reserved");
     let config_path = temp.file("mappings.json");
-    let ui_addr = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    // Startup must refuse before binding anything; the claim keeps the port
+    // ours regardless, so no other test can be sharing it.
+    let (_ui_socket, ui_port) = claim_closed_port();
+    let ui_addr = SocketAddr::from(([127, 0, 0, 1], ui_port));
     std::fs::write(
         &config_path,
         json!({ "version": 1, "mappings": [{ "spec": format!("tcp:{}", ui_addr.port()) }] })
