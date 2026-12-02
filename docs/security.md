@@ -196,9 +196,10 @@ is.
 
 ## Handling the token in practice
 
-Prefer the environment. `CARELESS_TUNNEL_TOKEN` is what the systemd units in the
-root README use, through an `EnvironmentFile` that is `0600 root:root` (systemd
-reads it as root before dropping privileges).
+Prefer the environment. `CARELESS_TUNNEL_TOKEN` is what the systemd units in
+[reference.md](reference.md#run-as-systemd-services) use, through an
+`EnvironmentFile` that is `0600 root:root` (systemd reads it as root before
+dropping privileges).
 
 `install.sh` never prints the token: not on a fresh install, not after
 `--rotate-token`, and not in `--dry-run` output or in the generated units. It

@@ -4,8 +4,9 @@
 mints a one-time, expiring invite code; the device runs a static installer that
 redeems the code for the tunnel token, downloads a verified release, stores the
 token in a private file and starts the owner as a service. Install steps live
-in the [root README](../README.md#adding-client-devices-in-one-command-careless-tunnel-invite);
-this page covers how it works and what it protects.
+in the [root README](../README.md) and the
+[reference](reference.md#client-invites-careless-tunnel-invite); this page
+covers how it works and what it protects.
 
 All of it lives in `invite.rs` (validation, the store, rendering, the printed
 commands), `invite/server.rs` (the two HTTP listeners), `invite/auth.rs` (admin

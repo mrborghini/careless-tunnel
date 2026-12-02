@@ -1,8 +1,9 @@
 # careless-tunnel internals
 
-These pages explain how the code is put together. If you are looking for install
-steps, systemd units or firewall rules, those live in the
-[root README](../README.md).
+These pages explain how the code is put together. The step-by-step Quick Start
+lives in the [root README](../README.md). Every install option, command-line
+flag, systemd unit and firewall rule is in [reference.md](reference.md), and
+testing and releases are in [development.md](development.md).
 
 ## Where to start
 
@@ -10,6 +11,8 @@ Read them in this order the first time. Each page assumes the ones above it.
 
 | Page | What it covers |
 | --- | --- |
+| [reference.md](reference.md) | Operator reference: install.sh, invites, every CLI flag, manual setup, systemd units, domain routing, Wake-on-LAN, idle poweroff |
+| [development.md](development.md) | Test fixtures, local quality gates and the automated release workflow |
 | [architecture.md](architecture.md) | The three roles, what every source file is for, the task and locking model |
 | [protocol.md](protocol.md) | Frame layouts on the wire, message catalogue, every hard limit in one table |
 | [security.md](security.md) | What the token protects, how the handshake binds to the TLS session, the key schedule |

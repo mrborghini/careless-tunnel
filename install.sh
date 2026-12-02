@@ -2514,7 +2514,7 @@ main() {
     server|owner) ;;
     monitor)
       if [[ "${UNINSTALL}" -ne 1 ]]; then
-        die "install.sh does not install the monitor role; use --role monitor only with --uninstall/--purge (see README for the monitor unit)"
+        die "install.sh does not install the monitor role; use --role monitor only with --uninstall/--purge (see docs/reference.md for the monitor unit)"
       fi
       ;;
     *) die "Unsupported --role '${ROLE}' (expected: server, owner, or monitor for --uninstall/--purge)" ;;
