@@ -9,14 +9,21 @@ export LC_ALL
 #   expected archive, verifies its SHA-256, inspects every archive member and
 #   extracts only the single regular `careless-tunnel` binary.
 # - Never prints the shared tunnel token. It is stored in
-#   /etc/careless-tunnel/tunnel.env (0640 root:careless-tunnel) and referenced by
-#   hardened systemd units through EnvironmentFile=.
+#   /etc/careless-tunnel/tunnel.env (0600 root:root: systemd reads
+#   EnvironmentFile= as root before dropping privileges) and referenced by
+#   hardened systemd units.
 # - Restarts the service after every install, upgrade, flag change or
 #   --rotate-token so the running process always uses the new binary and token.
 # - Owner role: --expose seeds /var/lib/careless-tunnel/mappings.json (a systemd
 #   StateDirectory=, the only path the hardened unit may write), which the owner
 #   loads with --config and updates on every edit made in its local dashboard
-#   (http://127.0.0.1:24532). An existing file is kept across re-runs.
+#   (http://127.0.0.1:24532). An existing file is kept across re-runs. The
+#   final banner shows the dashboard URL the started owner reports in
+#   /var/lib/careless-tunnel/dashboard.url (or says it is running headless).
+# - Server invites: `serve --invite-bind` (loopback only) serves the static
+#   /_ct/bootstrap.sh and /_ct/bootstrap.ps1 scripts and POST /_ct/redeem; a
+#   managed Caddy/Nginx proxy routes the whole /_ct/ prefix there over HTTPS
+#   only (port 80 only redirects and answers ACME challenges).
 
 DEFAULT_REPO="mrborghini/careless-tunnel"
 DEFAULT_VERSION="latest"
@@ -25,7 +32,8 @@ DEFAULT_HTTP_BIND="0.0.0.0:80"
 DEFAULT_TLS_BIND="0.0.0.0:443"
 DEFAULT_STATUS_BIND="127.0.0.1:9001"
 DEFAULT_INVITE_BIND="127.0.0.1:9002"
-INVITE_PATH="/_ct/install/"
+INVITE_PATH="/_ct/"
+MIN_OWNER_MINOR_VERSION=3
 SERVICE_USER="careless-tunnel"
 ALL_ROLES=(server owner monitor)
 TOKEN_MIN_BYTES=32
@@ -33,10 +41,15 @@ TOKEN_MAX_BYTES=4096
 TOKEN_FILE_MAX_BYTES=16384
 MAX_BINARY_BYTES=$((256 * 1024 * 1024))
 MAX_ARCHIVE_MEMBERS=16
+MAX_ARCHIVE_BYTES=$((320 * 1024 * 1024))
+MAX_MANIFEST_BYTES=$((1024 * 1024))
+MAX_PORT_SPECS=128
+MAX_DOMAIN_ROUTES=64
 TOKEN_FILE_HINT="/path/to/tunnel.token"
 TOKEN_ENV_PATH="/etc/careless-tunnel/tunnel.env"
 OWNER_STATE_DIR="/var/lib/careless-tunnel"
 OWNER_MAPPINGS_PATH="${OWNER_STATE_DIR}/mappings.json"
+OWNER_DASHBOARD_FILE="dashboard.url"
 DASHBOARD_URL="http://127.0.0.1:24532"
 CADDY_IMPORT_LINE="import /etc/caddy/conf.d/*.caddy"
 CADDY_IMPORT_MARKER="# Added by careless-tunnel install.sh (removed by --uninstall --role server)"
@@ -127,13 +140,14 @@ Server options (--role server):
   --rotate-token                Generate a new tunnel token and restart the server
   --status-bind <ip:port>       Loopback admin API used by `careless-tunnel invite`
                                 (default with --https-proxy or an invite flag: 127.0.0.1:9001)
-  --invite-bind <ip:port>       Endpoint serving only one-time /_ct/install/ scripts
+  --invite-bind <ip:port>       Loopback endpoint serving only /_ct/bootstrap.sh, /_ct/bootstrap.ps1
+                                and POST /_ct/redeem, reached through the HTTPS proxy
                                 (default with --https-proxy or --invite-public-url: 127.0.0.1:9002)
-  --invite-public-url <url>     https://<host>[:port] printed in invite links
+  --invite-public-url <url>     https://<host>[:port] printed in invite commands
                                 (default with --https-proxy: https://<first proxy host>)
   --no-invites                  Do not enable `careless-tunnel invite` endpoints
 
-Owner options (--role owner):
+Owner options (--role owner, releases v0.3.0 and newer):
   --server <host[:port]>        Public tunnel server address (required)
   --expose "<specs>"            Space-separated specs, e.g. "domain:dnd.example.com:30000 tcp:25565" (required).
                                 Seeds /var/lib/careless-tunnel/mappings.json on the first install; afterwards
@@ -142,6 +156,8 @@ Owner options (--role owner):
 
 Environment variables:
   CARELESS_TUNNEL_TOKEN         Shared tunnel token (prefer --token-file; never printed)
+  CARELESS_DASHBOARD_WAIT_SECS  Seconds an owner install waits for the dashboard to report
+                                its address (default 15)
   GITHUB_TOKEN                  Optional token, sent only to https://github.com/ and
                                 https://api.github.com/ through a 0600 curl config file
 EOF
@@ -187,9 +203,12 @@ ensure_tmp_dir() {
   fi
 }
 
+# With a third argument `quiet`, the rejected value is never echoed (URLs may
+# carry credentials or secret query strings).
 reject_unsafe_chars() {
   local label="$1"
   local value="$2"
+  local quiet="${3:-}"
   local unsafe_re='[;|&$`'\''"\\<>(){}]'
   if [[ -z "${value}" ]]; then
     die "${label} cannot be empty"
@@ -198,6 +217,9 @@ reject_unsafe_chars() {
     die "${label} must not contain newlines or tabs"
   fi
   if [[ "${value}" =~ ${unsafe_re} ]]; then
+    if [[ "${quiet}" == "quiet" ]]; then
+      die "${label} contains forbidden shell characters"
+    fi
     die "${label} contains forbidden shell characters: ${value}"
   fi
 }
@@ -425,6 +447,9 @@ validate_ip_arg() {
   is_ip_literal "${value}" || die "--target-ip is not a valid IPv4 or IPv6 address: ${value}"
 }
 
+# Validates the complete --expose list with the owner's own rules before it
+# seeds mappings.json: every item, duplicates (a domain: spec is both the http:
+# and the tls: route of its host) and the per-owner limits.
 validate_expose_specs() {
   local raw="$1"
   reject_unsafe_chars "--expose" "${raw}"
@@ -433,7 +458,9 @@ validate_expose_specs() {
   if [[ ${#items[@]} -eq 0 ]]; then
     die "--expose must contain at least one specification"
   fi
-  local item kind rest host port
+  local item kind rest host port key
+  local seen=$'\n'
+  local port_count=0 route_count=0
   for item in "${items[@]}"; do
     if [[ "${item}" != *:* ]]; then
       die "--expose contains invalid specification: ${item}"
@@ -457,7 +484,37 @@ validate_expose_specs() {
         die "--expose has unsupported spec kind '${kind}' in: ${item}"
         ;;
     esac
+    local -a keys=()
+    case "${kind}" in
+      tcp|udp)
+        keys=("${kind}:$((10#${rest}))")
+        port_count=$((port_count + 1))
+        ;;
+      domain)
+        host="$(lower "${host%.}")"
+        keys=("http:${host}" "tls:${host}")
+        ;;
+      *)
+        host="$(lower "${host%.}")"
+        keys=("${kind}:${host}")
+        ;;
+    esac
+    if [[ "${kind}" != tcp && "${kind}" != udp ]]; then
+      route_count=$((route_count + ${#keys[@]}))
+    fi
+    for key in "${keys[@]}"; do
+      if [[ "${seen}" == *$'\n'"${key}"$'\n'* ]]; then
+        die "--expose contains a duplicate or overlapping specification: ${item}"
+      fi
+      seen+="${key}"$'\n'
+    done
   done
+  if (( port_count > MAX_PORT_SPECS )); then
+    die "--expose may contain at most ${MAX_PORT_SPECS} tcp:/udp: ports"
+  fi
+  if (( route_count > MAX_DOMAIN_ROUTES )); then
+    die "--expose may contain at most ${MAX_DOMAIN_ROUTES} domain routes (a domain: spec counts as two)"
+  fi
 }
 
 validate_https_proxy() {
@@ -476,14 +533,18 @@ lower() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
 }
 
-# Invite links must use HTTPS: they carry a one-time secret and the scripts
-# they return carry the tunnel token. Only an origin is accepted (no path).
+# Invite commands must use HTTPS: redemption hands out the tunnel token. Only
+# an origin is accepted (no path). The value is never echoed in errors, since a
+# mistyped URL may carry credentials or a secret query string.
 validate_invite_public_url() {
   local value="$1"
-  reject_unsafe_chars "--invite-public-url" "${value}"
-  local re='^[Hh][Tt][Tt][Pp][Ss]://([^/:]+)(:([0-9]+))?/?$'
+  reject_unsafe_chars "--invite-public-url" "${value}" quiet
+  if [[ "${value}" =~ [[:space:]] ]]; then
+    die "--invite-public-url must not contain whitespace"
+  fi
+  local re='^[Hh][Tt][Tt][Pp][Ss]://([A-Za-z0-9.-]+)(:([0-9]{1,5}))?/?$'
   if [[ ! "${value}" =~ ${re} ]]; then
-    die "--invite-public-url must be https://<host>[:port] without a path, query or credentials: ${value}"
+    die "--invite-public-url must be https://<host>[:port] without a path, query, fragment or credentials"
   fi
   local host="${BASH_REMATCH[1]}"
   local port="${BASH_REMATCH[3]}"
@@ -496,19 +557,14 @@ validate_invite_public_url() {
   INVITE_PUBLIC_URL="https://${host}${port:+:${port}}"
 }
 
-# Proxies reach the invite endpoint over loopback when it binds a wildcard.
+# The invite endpoint is loopback-only (validated in resolve_invite_settings),
+# so the proxy reaches it at exactly its bind address.
 invite_upstream() {
-  local host
-  host="$(bind_host_of "${INVITE_BIND}")"
-  case "${host}" in
-    0.0.0.0) printf '127.0.0.1:%s' "$(extract_port_from_addr "${INVITE_BIND}")" ;;
-    ::|0:0:0:0:0:0:0:0) printf '[::1]:%s' "$(extract_port_from_addr "${INVITE_BIND}")" ;;
-    *) printf '%s' "${INVITE_BIND}" ;;
-  esac
+  printf '%s' "${INVITE_BIND}"
 }
 
-# Returns success when the managed HTTPS proxy for <host> should route
-# /_ct/install/ to the invite endpoint.
+# Returns success when the managed HTTPS proxy for <host> should route the
+# /_ct/ prefix (bootstrap scripts and POST /_ct/redeem) to the invite endpoint.
 proxy_routes_invites() {
   [[ -n "${INVITE_BIND}" && -n "${INVITE_HOST}" ]] || return 1
   [[ "$(lower "${1%.}")" == "${INVITE_HOST}" ]]
@@ -533,6 +589,11 @@ resolve_invite_settings() {
   if [[ -n "${INVITE_BIND}" ]]; then
     [[ -n "${STATUS_BIND}" ]] || STATUS_BIND="${DEFAULT_STATUS_BIND}"
     validate_socket_addr "--invite-bind" "${INVITE_BIND}"
+    # Redemption hands out the tunnel token, so it must only ever be reached
+    # through the HTTPS reverse proxy on this machine, never in plaintext.
+    if ! is_loopback_host "$(bind_host_of "${INVITE_BIND}")"; then
+      die "--invite-bind must be a loopback address (e.g. ${DEFAULT_INVITE_BIND}); expose invites through an HTTPS reverse proxy on this server"
+    fi
   fi
   if [[ -n "${STATUS_BIND}" ]]; then
     validate_socket_addr "--status-bind" "${STATUS_BIND}"
@@ -550,6 +611,30 @@ resolve_invite_settings() {
       done
     fi
     binds+=("${addr}")
+  done
+  reject_proxy_upstream_conflicts
+}
+
+# A managed proxy forwards every request for its host to 127.0.0.1:<port>.
+# Pointing it at the admin API or the invite endpoint would publish them
+# through the proxy's catch-all route, so such upstreams are refused before
+# any proxy or service configuration is touched.
+reject_proxy_upstream_conflicts() {
+  [[ ${#HTTPS_PROXIES[@]} -gt 0 ]] || return 0
+  local entry port addr name
+  for entry in "${HTTPS_PROXIES[@]}"; do
+    port="${entry##*:}"
+    for name in status invite; do
+      if [[ "${name}" == "status" ]]; then
+        addr="${STATUS_BIND}"
+      else
+        addr="${INVITE_BIND}"
+      fi
+      [[ -n "${addr}" ]] || continue
+      if (( 10#${port} == 10#$(extract_port_from_addr "${addr}") )); then
+        die "--https-proxy ${entry} would publish the ${name} listener (--${name}-bind ${addr}) through the proxy; choose a different tunnel port or bind"
+      fi
+    done
   done
 }
 
@@ -576,26 +661,40 @@ normalize_tag() {
   printf '%s' "${value}"
 }
 
+# Same rule as `careless-tunnel invite --repo`: owner/name using A-Z a-z 0-9
+# . _ - where neither part is `.` or `..`.
 validate_repo() {
   local value="$1"
   reject_unsafe_chars "--repo" "${value}"
-  if [[ ! "${value}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+  if [[ ${#value} -gt 200 || ! "${value}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
     die "Invalid --repo format (expected owner/name): ${value}"
   fi
+  local owner="${value%%/*}"
+  local name="${value#*/}"
+  case "${owner}" in
+    .|..) die "Invalid --repo owner (must not be . or ..): ${value}" ;;
+  esac
+  case "${name}" in
+    .|..) die "Invalid --repo name (must not be . or ..): ${value}" ;;
+  esac
 }
 
 validate_release_base_url() {
   if [[ -z "${RELEASE_BASE_URL}" ]]; then
     return 0
   fi
-  reject_unsafe_chars "CARELESS_RELEASE_BASE_URL" "${RELEASE_BASE_URL}"
+  reject_unsafe_chars "CARELESS_RELEASE_BASE_URL" "${RELEASE_BASE_URL}" quiet
   case "${RELEASE_BASE_URL}" in
     https://*|file://*) ;;
     *) die "CARELESS_RELEASE_BASE_URL must start with https:// (or file:// for local mirrors)" ;;
   esac
-  # The URL is logged, so it must never carry credentials (user:password@host).
+  # The URL is logged, so it must never carry credentials (user:password@host)
+  # or a (possibly signed) query string; error messages never echo it.
   if [[ "${RELEASE_BASE_URL}" == *@* ]]; then
     die "CARELESS_RELEASE_BASE_URL must not contain credentials; use a ~/.netrc file for authenticated mirrors"
+  fi
+  if [[ "${RELEASE_BASE_URL}" == *[?#[:space:]]* ]]; then
+    die "CARELESS_RELEASE_BASE_URL must be a plain base URL without whitespace, a query or a fragment"
   fi
 }
 
@@ -853,10 +952,13 @@ write_github_auth_config() {
   chmod 0600 "${GITHUB_CURL_CFG}"
 }
 
+# download_file <url> <dest> [max-bytes]: the size limit is enforced by curl
+# while streaming and checked again afterwards.
 download_file() {
   local url="$1"
   local dest="$2"
-  local -a curl_args=(--fail --silent --show-error --location --max-time 300)
+  local max_bytes="${3:-${MAX_ARCHIVE_BYTES}}"
+  local -a curl_args=(--fail --silent --show-error --location --max-time 300 --max-filesize "${max_bytes}")
   case "${url}" in
     https://*) curl_args+=(--proto '=https' --proto-redir '=https' --tlsv1.2) ;;
     file://*) ;;
@@ -870,6 +972,11 @@ download_file() {
   fi
   if ! curl "${curl_args[@]}" --output "${dest}" "${url}"; then
     die "Failed to download: ${url}"
+  fi
+  local size
+  size="$(wc -c < "${dest}" | tr -d '[:space:]')"
+  if [[ ! "${size}" =~ ^[0-9]+$ ]] || (( size > max_bytes )); then
+    die "Download is larger than expected: ${url}"
   fi
 }
 
@@ -946,6 +1053,26 @@ refuse_archive() {
   die "Refusing to install from archive $1: $2"
 }
 
+# bounded_listing <archive> <output> <tar flags>: writes at most
+# MAX_ARCHIVE_MEMBERS + 1 listing lines. Fails when tar fails on a listing
+# that was not cut short (a cut-short listing is refused by the member count).
+bounded_listing() {
+  local archive="$1"
+  local output="$2"
+  local flags="$3"
+  local limit=$((MAX_ARCHIVE_MEMBERS + 1))
+  local tar_rc=0 lines
+  set +o pipefail
+  tar "${flags}" "${archive}" 2>/dev/null | head -n "${limit}" > "${output}"
+  tar_rc="${PIPESTATUS[0]}"
+  set -o pipefail
+  lines="$(wc -l < "${output}" | tr -d '[:space:]')"
+  if [[ "${tar_rc}" != "0" ]] && (( lines < limit )); then
+    return 1
+  fi
+  return 0
+}
+
 # Inspects every member before anything is extracted, then streams only the
 # single regular `<pkg>/careless-tunnel` member into a fresh staging file.
 install_binary_from_archive() {
@@ -956,9 +1083,11 @@ install_binary_from_archive() {
   local names_file="${TMP_DIR}/members.txt"
   local verbose_file="${TMP_DIR}/members-verbose.txt"
 
-  tar -tzf "${archive}" > "${names_file}" 2>/dev/null \
+  # Listings stop after MAX_ARCHIVE_MEMBERS + 1 lines, so an archive with a
+  # huge member table is refused without materializing it.
+  bounded_listing "${archive}" "${names_file}" -tzf \
     || refuse_archive "${archive_label}" "cannot list archive members"
-  tar -tvzf "${archive}" > "${verbose_file}" 2>/dev/null \
+  bounded_listing "${archive}" "${verbose_file}" -tvzf \
     || refuse_archive "${archive_label}" "cannot list archive member types"
 
   local -a names=()
@@ -991,6 +1120,11 @@ install_binary_from_archive() {
     if [[ -z "${name}" ]]; then
       refuse_archive "${archive_label}" "empty member name"
     fi
+    # Only regular files and directories: no links, devices or FIFOs.
+    case "${type}" in
+      -|d) ;;
+      *) refuse_archive "${archive_label}" "member '${name}' has an unsupported type" ;;
+    esac
     if [[ "${name}" == /* ]]; then
       refuse_archive "${archive_label}" "absolute member path '${name}'"
     fi
@@ -1018,7 +1152,7 @@ install_binary_from_archive() {
         binary_member="${name}"
         binary_count=$((binary_count + 1))
         ;;
-      "${pkg}/README.md"|"${pkg}/LICENSE")
+      "${pkg}/README.md"|"${pkg}/LICENSE"|"${pkg}/THIRD_PARTY_NOTICES.txt")
         if [[ "${type}" != "-" ]]; then
           refuse_archive "${archive_label}" "member '${name}' is not a regular file"
         fi
@@ -1036,13 +1170,24 @@ install_binary_from_archive() {
   rm -rf "${stage_dir}"
   mkdir -m 0700 "${stage_dir}"
   local staged="${stage_dir}/careless-tunnel"
-  if ! (umask 077 && tar -xOzf "${archive}" "${binary_member}" > "${staged}"); then
-    refuse_archive "${archive_label}" "could not extract ${binary_member}"
-  fi
+  # At most MAX_BINARY_BYTES + 1 bytes are ever written, so an oversized (or
+  # decompression-bomb) member is refused while it streams.
+  local tar_rc=0 old_umask
+  old_umask="$(umask)"
+  umask 077
+  set +o pipefail
+  tar -xOzf "${archive}" "${binary_member}" 2>/dev/null \
+    | head -c "$((MAX_BINARY_BYTES + 1))" > "${staged}"
+  tar_rc="${PIPESTATUS[0]}"
+  set -o pipefail
+  umask "${old_umask}"
   local size
   size="$(wc -c < "${staged}" | tr -d '[:space:]')"
   if [[ ! "${size}" =~ ^[0-9]+$ ]] || (( size == 0 || size > MAX_BINARY_BYTES )); then
     refuse_archive "${archive_label}" "binary has an unexpected size"
+  fi
+  if [[ "${tar_rc}" != "0" ]]; then
+    refuse_archive "${archive_label}" "could not extract ${binary_member}"
   fi
   chmod 0755 "${staged}"
 
@@ -1056,6 +1201,21 @@ install_binary_from_archive() {
   log "Installed binary to ${bin_path}"
 }
 
+# The owner unit always passes --config (dashboard mappings), which releases
+# before v0.3.0 do not understand; refuse them before anything is replaced.
+require_owner_capable_release() {
+  local tag="$1"
+  [[ "${ROLE}" == "owner" ]] || return 0
+  if [[ ! "${tag}" =~ ^v([0-9]+)\.([0-9]+)\. ]]; then
+    die "Cannot determine the release version of ${tag}"
+  fi
+  local major="${BASH_REMATCH[1]}"
+  local minor="${BASH_REMATCH[2]}"
+  if (( 10#${major} == 0 && 10#${minor} < MIN_OWNER_MINOR_VERSION )); then
+    die "The owner role needs careless-tunnel v0.${MIN_OWNER_MINOR_VERSION}.0 or newer (its service loads the dashboard mappings with --config); ${tag} is too old"
+  fi
+}
+
 fetch_and_install_binary() {
   local target="$1"
   local bin_path="$2"
@@ -1067,6 +1227,7 @@ fetch_and_install_binary() {
       log "[dry-run] Would resolve the exact release tag from ${base_url}/latest/download/SHA256SUMS"
     else
       RESOLVED_TAG="$(normalize_tag "${VERSION}")"
+      require_owner_capable_release "${RESOLVED_TAG}"
     fi
     log "[dry-run] Would download ${base_url}/download/${RESOLVED_TAG:-<tag>}/SHA256SUMS and careless-tunnel-${RESOLVED_TAG:-<tag>}-${target}.tar.gz"
     log "[dry-run] Would verify SHA-256, inspect archive members and install ${bin_path}"
@@ -1082,7 +1243,7 @@ fetch_and_install_binary() {
   if [[ "${VERSION}" == "latest" ]]; then
     local latest_sums="${TMP_DIR}/SHA256SUMS.latest"
     log "Resolving latest release from ${base_url}/latest/download/SHA256SUMS"
-    download_file "${base_url}/latest/download/SHA256SUMS" "${latest_sums}"
+    download_file "${base_url}/latest/download/SHA256SUMS" "${latest_sums}" "${MAX_MANIFEST_BYTES}"
     load_manifest "${latest_sums}"
     resolve_latest_tag_from_manifest "${target}"
     tag="${RESOLVED_LATEST_TAG}"
@@ -1092,10 +1253,12 @@ fetch_and_install_binary() {
     tag="$(normalize_tag "${VERSION}")"
   fi
 
+  require_owner_capable_release "${tag}"
+
   local tag_prefix="${base_url}/download/${tag}"
   local sums_file="${TMP_DIR}/SHA256SUMS"
   log "Downloading SHA256SUMS for ${tag}"
-  download_file "${tag_prefix}/SHA256SUMS" "${sums_file}"
+  download_file "${tag_prefix}/SHA256SUMS" "${sums_file}" "${MAX_MANIFEST_BYTES}"
   if [[ -n "${latest_sums_digest}" ]]; then
     if [[ "$(compute_sha256 "${sums_file}")" != "${latest_sums_digest}" ]]; then
       die "SHA256SUMS for ${tag} differs from the latest manifest (release changed during install); retry"
@@ -1148,16 +1311,18 @@ ensure_service_user() {
   fi
 }
 
+# chown -h never follows a symlink. Under CARELESS_INSTALL_ROOT (tests) only a
+# mocked chown from CARELESS_MOCK_BIN is ever run.
 maybe_chown() {
   local owner_group="$1"
   local target_path="$2"
   if [[ "${SKIP_CHOWN}" == "1" ]]; then
     return 0
   fi
-  if [[ -n "${INSTALL_ROOT}" && "$(id -u)" -ne 0 ]]; then
+  if [[ -n "${INSTALL_ROOT}" ]] && ! sys_cmd_available chown; then
     return 0
   fi
-  chown "${owner_group}" "${target_path}"
+  chown -h "${owner_group}" "${target_path}"
 }
 
 write_token_env_file() {
@@ -1165,22 +1330,63 @@ write_token_env_file() {
   local env_file="$2"
   local token_value="$3"
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    log "[dry-run] Would store the token in ${env_file} (mode 0640, root:${SERVICE_USER})"
+    log "[dry-run] Would store the token in ${env_file} (mode 0600, root:root)"
     return 0
   fi
   mkdir -p "${config_dir}"
   chmod 0750 "${config_dir}"
   maybe_chown "root:${SERVICE_USER}" "${config_dir}"
 
+  # systemd (PID 1, root) reads EnvironmentFile= before dropping privileges,
+  # and `sudo careless-tunnel invite` reads it as root, so the token stays
+  # root-only.
   local tmp_env="${config_dir}/.tunnel.env.tmp.$$"
   rm -f "${tmp_env}"
   (
     umask 077
     printf 'CARELESS_TUNNEL_TOKEN=%s\n' "${token_value}" > "${tmp_env}"
   )
-  chmod 0640 "${tmp_env}"
-  maybe_chown "root:${SERVICE_USER}" "${tmp_env}"
+  chmod 0600 "${tmp_env}"
+  maybe_chown "root:root" "${tmp_env}"
   mv -f "${tmp_env}" "${env_file}"
+}
+
+# Every role on a machine shares tunnel.env. Giving the owner a different token
+# while a server or monitor is installed here would silently replace that
+# role's token, so it is refused. The tokens are compared, never printed.
+guard_shared_token() {
+  local env_file="$1"
+  [[ -n "${TOKEN_VALUE}" && -f "${env_file}" && ! -L "${env_file}" ]] || return 0
+  local unit_dir="${INSTALL_ROOT}/etc/systemd/system"
+  local role others=""
+  for role in "${ALL_ROLES[@]}"; do
+    if [[ "${role}" != "${ROLE}" && -f "${unit_dir}/careless-tunnel-${role}.service" ]]; then
+      others+="${others:+ and }${role}"
+    fi
+  done
+  [[ -n "${others}" ]] || return 0
+  local line current=""
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if [[ "${line}" == CARELESS_TUNNEL_TOKEN=* ]]; then
+      current="${line#CARELESS_TUNNEL_TOKEN=}"
+      current="${current%$'\r'}"
+      break
+    fi
+  done < "${env_file}"
+  if [[ "${current}" != "${TOKEN_VALUE}" ]]; then
+    die "${env_file} holds the token of the careless-tunnel ${others} installed on this machine and the new token differs; use the same token, or uninstall the ${others} first"
+  fi
+}
+
+# A token file preserved from an older install (0640 root:careless-tunnel) is
+# tightened to the current 0600 root:root. Symlinks are never followed.
+tighten_token_env_file() {
+  local env_file="$1"
+  if [[ "${DRY_RUN}" -eq 1 || -L "${env_file}" || ! -f "${env_file}" ]]; then
+    return 0
+  fi
+  chmod 0600 "${env_file}"
+  maybe_chown "root:root" "${env_file}"
 }
 
 # Seeds the owner's dashboard mappings file from --expose, in the format the
@@ -1191,8 +1397,10 @@ write_token_env_file() {
 #
 # The state directory is owned by the service user once the unit has run, and
 # root must never write or chown inside a directory another user can
-# rearrange. So it is reclaimed as root:root 0700 first; StateDirectory= hands
-# it and its contents back to the service user, recursively, on the next start.
+# rearrange. So it is reclaimed as root:root 0700 first and the file is staged
+# there; the staged file is handed to the service user before the rename and
+# the directory last. That works on every systemd version (before v247,
+# StateDirectory= did not chown existing contents recursively).
 seed_owner_mappings() {
   local state_dir="$1"
   local mappings_file="$2"
@@ -1204,8 +1412,11 @@ seed_owner_mappings() {
     return 0
   fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    log "[dry-run] Would save the initial mappings to ${mappings_file} (mode 0600; systemd hands it to ${SERVICE_USER})"
+    log "[dry-run] Would save the initial mappings to ${mappings_file} (mode 0600, owned by ${SERVICE_USER})"
     return 0
+  fi
+  if [[ -L "${state_dir}" ]]; then
+    die "${state_dir} is a symbolic link; refusing to write the owner's mappings through it"
   fi
   mkdir -p "${state_dir}"
   maybe_chown "root:root" "${state_dir}"
@@ -1225,18 +1436,78 @@ seed_owner_mappings() {
     printf '%s\n' "${json}" > "${tmp_file}"
   )
   chmod 0600 "${tmp_file}"
+  if service_user_exists; then
+    maybe_chown "${SERVICE_USER}:${SERVICE_USER}" "${tmp_file}"
+  fi
   mv -f "${tmp_file}" "${mappings_file}"
+  if service_user_exists; then
+    maybe_chown "${SERVICE_USER}:${SERVICE_USER}" "${state_dir}"
+  fi
   log "Saved the initial mappings to ${mappings_file}"
 }
 
 # The last thing an owner install prints, so the dashboard cannot be missed.
 print_dashboard_banner() {
+  local url="$1"
   printf '\n================================================================\n'
   printf '  careless-tunnel is installed and running!\n'
   printf '\n'
   printf '  Open this URL in your browser to view & manage domains/ports:\n'
-  printf '    %s\n' "${DASHBOARD_URL}"
+  printf '    %s\n' "${url}"
   printf '================================================================\n'
+}
+
+print_headless_banner() {
+  printf '\n================================================================\n'
+  printf '  careless-tunnel is installed and running, but its dashboard\n'
+  printf '  did not start (the owner runs headless; tunnels still work).\n'
+  printf '\n'
+  printf '  See why with:\n'
+  printf '    sudo journalctl -u careless-tunnel-owner -n 50\n'
+  printf '================================================================\n'
+}
+
+# The owner writes the dashboard URL it actually serves (or `headless`) to
+# dashboard.url once its web UI is up. Sets DASHBOARD_STATUS to url, headless
+# or none and REPORTED_DASHBOARD_URL. Only loopback http URLs are accepted;
+# the file is never followed through a symlink and is read bounded.
+DASHBOARD_STATUS="none"
+REPORTED_DASHBOARD_URL=""
+read_dashboard_status() {
+  local file="$1"
+  [[ -f "${file}" && ! -L "${file}" ]] || return 1
+  local content
+  content="$(head -c 256 -- "${file}" 2>/dev/null)" || return 1
+  content="${content%%$'\n'*}"
+  content="${content%$'\r'}"
+  if [[ "${content}" == "headless" ]]; then
+    DASHBOARD_STATUS="headless"
+    return 0
+  fi
+  if [[ "${content}" =~ ^http://(127\.[0-9.]+|localhost|\[::1\]):[0-9]{1,5}$ ]]; then
+    DASHBOARD_STATUS="url"
+    REPORTED_DASHBOARD_URL="${content}"
+    return 0
+  fi
+  return 1
+}
+
+wait_for_dashboard() {
+  local file="$1"
+  local wait_secs="${CARELESS_DASHBOARD_WAIT_SECS:-15}"
+  if [[ ! "${wait_secs}" =~ ^[0-9]{1,3}$ ]]; then
+    wait_secs=15
+  fi
+  wait_secs=$((10#${wait_secs}))
+  local waited=0
+  while :; do
+    if read_dashboard_status "${file}"; then
+      return 0
+    fi
+    (( waited < wait_secs )) || return 0
+    sleep 1
+    waited=$((waited + 1))
+  done
 }
 
 # Writes a unit through a temp file + rename so a half-written unit is never
@@ -1292,9 +1563,8 @@ collect_ufw_rules() {
   if [[ -n "${TLS_BIND}" ]]; then
     add_listener_ufw_rule "${TLS_BIND}" tcp
   fi
-  if [[ -n "${INVITE_BIND}" ]]; then
-    add_listener_ufw_rule "${INVITE_BIND}" tcp
-  fi
+  # The invite listener is loopback-only (resolve_invite_settings enforces it)
+  # and is published through the HTTPS proxy, never directly.
   if [[ ${#HTTPS_PROXIES[@]} -gt 0 ]]; then
     add_ufw_rule "80/tcp"
     add_ufw_rule "443/tcp"
@@ -1398,7 +1668,10 @@ configure_caddy() {
       host="${entry%:*}"
       port="${entry##*:}"
       if proxy_routes_invites "${host}"; then
-        # One-time install scripts first; flush_interval -1 disables buffering.
+        # The invite endpoints (/_ct/bootstrap.sh, /_ct/bootstrap.ps1 and
+        # POST /_ct/redeem) first; flush_interval -1 disables buffering. Caddy
+        # redirects plain HTTP to HTTPS itself, and this site has no log
+        # directive, so nothing is access-logged.
         printf '%s {\n' "${host}"
         printf '    handle %s* {\n' "${INVITE_PATH}"
         printf '        reverse_proxy %s {\n' "$(invite_upstream)"
@@ -1445,45 +1718,71 @@ configure_caddy() {
   log "Configured Caddy HTTPS proxy in ${snippet}"
 }
 
-configure_nginx() {
-  local nginx_dir="${INSTALL_ROOT}/etc/nginx/conf.d"
-  local nginx_file="${nginx_dir}/careless-tunnel.conf"
-  local backup=""
-  ensure_tmp_dir
-  mkdir -p "${nginx_dir}"
-  if [[ -f "${nginx_file}" ]]; then
-    backup="${TMP_DIR}/careless-tunnel.conf.bak"
-    cp -p "${nginx_file}" "${backup}"
-  fi
+nginx_cert_dir() {
+  printf '%s/etc/letsencrypt/live/%s' "${INSTALL_ROOT}" "$1"
+}
 
-  local tmp_conf="${nginx_file}.tmp.$$"
-  local entry host port
-  local -a certbot_domains=()
-  {
-    printf '%s\n' "${PROXY_MANAGED_HEADER}"
-    for entry in "${HTTPS_PROXIES[@]}"; do
-      host="${entry%:*}"
-      port="${entry##*:}"
-      certbot_domains+=(-d "${host}")
-      local invite_location=""
-      if proxy_routes_invites "${host}"; then
-        # One-time install scripts: never buffered, cached or access-logged
-        # (the URL itself is the secret).
-        invite_location="    location ^~ ${INVITE_PATH} {
+nginx_has_cert() {
+  local dir
+  dir="$(nginx_cert_dir "$1")"
+  [[ -s "${dir}/fullchain.pem" && -s "${dir}/privkey.pem" ]]
+}
+
+# Renders the managed Nginx config. In "bootstrap" mode a host without a
+# certificate yet gets an HTTP-only server that answers 404, so nothing is
+# proxied in plaintext while certbot's nginx authenticator injects its exact-
+# match ACME challenge location. Every other host gets the final config: port
+# 80 redirects to HTTPS (inside `location /`, so ACME challenge locations still
+# win on renewal) and port 443 terminates TLS with its Let's Encrypt
+# certificate. The invite endpoints are never buffered, cached or access-logged.
+render_nginx_conf() {
+  local mode="$1"
+  local entry host port invite_location
+  printf '%s\n' "${PROXY_MANAGED_HEADER}"
+  for entry in "${HTTPS_PROXIES[@]}"; do
+    host="${entry%:*}"
+    port="${entry##*:}"
+    if [[ "${mode}" == "bootstrap" ]] && ! nginx_has_cert "${host}"; then
+      cat <<EOF
+server {
+    listen 80;
+    server_name ${host};
+    location / {
+        return 404;
+    }
+}
+EOF
+      continue
+    fi
+    invite_location=""
+    if proxy_routes_invites "${host}"; then
+      invite_location="    location ^~ ${INVITE_PATH} {
         proxy_pass http://$(invite_upstream);
         proxy_http_version 1.1;
         proxy_buffering off;
         proxy_cache off;
+        proxy_request_buffering off;
+        client_max_body_size 4k;
         proxy_set_header Host \$host;
         proxy_set_header X-Forwarded-Proto \$scheme;
         access_log off;
     }
 "
-      fi
-      cat <<EOF
+    fi
+    cat <<EOF
 server {
     listen 80;
     server_name ${host};
+    location / {
+        return 301 https://${host}\$request_uri;
+    }
+}
+server {
+    listen 443 ssl;
+    server_name ${host};
+    ssl_certificate /etc/letsencrypt/live/${host}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${host}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
 ${invite_location}    location / {
         proxy_pass http://127.0.0.1:${port};
         proxy_http_version 1.1;
@@ -1496,31 +1795,72 @@ ${invite_location}    location / {
     }
 }
 EOF
-    done
-  } > "${tmp_conf}"
+  done
+}
+
+# Writes the rendered config, validates it with nginx -t and reloads Nginx.
+# Returns non-zero (leaving the caller to roll back) on any failure.
+apply_nginx_conf() {
+  local mode="$1"
+  local nginx_file="$2"
+  local tmp_conf="${nginx_file}.tmp.$$"
+  render_nginx_conf "${mode}" > "${tmp_conf}"
   chmod 0644 "${tmp_conf}"
   mv -f "${tmp_conf}" "${nginx_file}"
-
   if ! nginx -t; then
-    restore_file "${nginx_file}" "${backup}"
-    die "nginx -t rejected the configuration; restored the previous Nginx configuration"
+    warn "nginx -t rejected the ${mode} configuration"
+    return 1
   fi
   if ! reload_service nginx; then
-    restore_file "${nginx_file}" "${backup}"
-    die "Reloading Nginx failed; restored the previous Nginx configuration"
+    warn "Reloading Nginx with the ${mode} configuration failed"
+    return 1
+  fi
+}
+
+# Two phases: an HTTP-only bootstrap config for hosts without a certificate,
+# `certbot certonly --nginx` per host (it never edits the managed file), then
+# the final HTTPS config. Any failure restores the previous config.
+configure_nginx() {
+  local nginx_dir="${INSTALL_ROOT}/etc/nginx/conf.d"
+  local nginx_file="${nginx_dir}/careless-tunnel.conf"
+  local backup=""
+  ensure_tmp_dir
+  mkdir -p "${nginx_dir}"
+  if [[ -f "${nginx_file}" ]]; then
+    backup="${TMP_DIR}/careless-tunnel.conf.bak"
+    cp -p "${nginx_file}" "${backup}"
+  fi
+
+  local failure=""
+  local entry host
+  if ! apply_nginx_conf bootstrap "${nginx_file}"; then
+    failure="Nginx rejected the bootstrap configuration"
   fi
   # UFW rules (80/443) were applied before this point so the HTTP-01 challenge
   # can reach the server.
-  if ! certbot --nginx --non-interactive --agree-tos --register-unsafely-without-email --redirect "${certbot_domains[@]}"; then
+  if [[ -z "${failure}" ]]; then
+    for entry in "${HTTPS_PROXIES[@]}"; do
+      host="${entry%:*}"
+      if ! certbot certonly --nginx --non-interactive --agree-tos --register-unsafely-without-email \
+        --cert-name "${host}" -d "${host}"; then
+        failure="certbot failed for ${host}"
+        break
+      fi
+      if ! nginx_has_cert "${host}"; then
+        failure="certbot reported success but $(nginx_cert_dir "${host}") has no certificate"
+        break
+      fi
+    done
+  fi
+  if [[ -z "${failure}" ]] && ! apply_nginx_conf final "${nginx_file}"; then
+    failure="Nginx rejected the HTTPS configuration"
+  fi
+  if [[ -n "${failure}" ]]; then
     restore_file "${nginx_file}" "${backup}"
     if nginx -t; then
       reload_service nginx || warn "Reloading Nginx after restoring its configuration failed"
     fi
-    die "certbot failed; HTTPS is NOT configured and the previous Nginx configuration was restored"
-  fi
-  if ! nginx -t; then
-    restore_file "${nginx_file}" "${backup}"
-    die "nginx -t failed after certbot; restored the previous Nginx configuration"
+    die "${failure}; HTTPS is NOT configured and the previous Nginx configuration was restored"
   fi
   log "Configured Nginx + Let's Encrypt HTTPS proxy in ${nginx_file}"
 }
@@ -1731,15 +2071,14 @@ port_of_listener_is_low() {
   (( 10#${port} < 1024 ))
 }
 
+# Caddy/Nginx listen on *:80 and *:443, which collides with a tunnel listener
+# on either port whatever address it binds (loopback included).
 proxy_conflicts_with() {
   local addr="$1"
   local port
   [[ -n "${addr}" ]] || return 1
   port="$(extract_port_from_addr "${addr}")"
-  if is_loopback_host "$(bind_host_of "${addr}")"; then
-    return 1
-  fi
-  [[ "${port}" == "80" || "${port}" == "443" ]]
+  (( 10#${port} == 80 || 10#${port} == 443 ))
 }
 
 install_server() {
@@ -1760,12 +2099,15 @@ install_server() {
   if [[ -n "${HTTP_BIND}" && -n "${TLS_BIND}" && "${HTTP_BIND}" == "${TLS_BIND}" ]]; then
     die "--http-bind and --tls-bind must use distinct socket addresses"
   fi
-  if [[ ${#HTTPS_PROXIES[@]} -gt 0 ]]; then
-    if proxy_conflicts_with "${HTTP_BIND}" || proxy_conflicts_with "${TLS_BIND}"; then
-      die "--https-proxy needs public ports 80/443 for Caddy/Nginx; move --http-bind/--tls-bind to other ports"
-    fi
-  fi
   resolve_invite_settings
+  if [[ ${#HTTPS_PROXIES[@]} -gt 0 ]]; then
+    local listener
+    for listener in "${HTTP_BIND}" "${TLS_BIND}" "${STATUS_BIND}" "${INVITE_BIND}"; do
+      if proxy_conflicts_with "${listener}"; then
+        die "--https-proxy needs ports 80/443 for Caddy/Nginx; move --http-bind/--tls-bind/--status-bind/--invite-bind to other ports"
+      fi
+    done
+  fi
   local bin_path="${INSTALL_ROOT}/usr/local/bin/careless-tunnel"
   local config_dir="${INSTALL_ROOT}/etc/careless-tunnel"
   local env_file="${config_dir}/tunnel.env"
@@ -1791,12 +2133,12 @@ install_server() {
   if port_of_listener_is_low "${BIND}"; then
     need_low_ports=1
   fi
-  if [[ -n "${HTTP_BIND}" ]] && port_of_listener_is_low "${HTTP_BIND}"; then
-    need_low_ports=1
-  fi
-  if [[ -n "${TLS_BIND}" ]] && port_of_listener_is_low "${TLS_BIND}"; then
-    need_low_ports=1
-  fi
+  local low_listener
+  for low_listener in "${HTTP_BIND}" "${TLS_BIND}" "${STATUS_BIND}" "${INVITE_BIND}"; do
+    if [[ -n "${low_listener}" ]] && port_of_listener_is_low "${low_listener}"; then
+      need_low_ports=1
+    fi
+  done
 
   local target
   target="$(detect_target)"
@@ -1815,6 +2157,7 @@ install_server() {
       warn "Ignoring CARELESS_TUNNEL_TOKEN because ${env_file} already exists (use --rotate-token or --token-file to replace it)"
     fi
     log "Preserving existing token in ${env_file} (use --rotate-token to replace)"
+    tighten_token_env_file "${env_file}"
     token_status="existing token preserved"
   elif [[ "${token_source}" == "env" ]]; then
     write_token_env_file "${config_dir}" "${env_file}" "${TOKEN_VALUE}"
@@ -1957,8 +2300,8 @@ print_server_summary() {
   printf '\n========================================================================\n'
   printf '%s\n' "${heading}"
   printf '========================================================================\n\n'
-  printf 'Token: %s. It is stored in %s (0640 root:%s) and is never printed.\n' \
-    "${token_status}" "${TOKEN_ENV_PATH}" "${SERVICE_USER}"
+  printf 'Token: %s. It is stored in %s (0600 root:root) and is never printed.\n' \
+    "${token_status}" "${TOKEN_ENV_PATH}"
   printf 'Copy it to the owner over a secure channel; print it on this server with:\n'
   printf "  sudo grep '^CARELESS_TUNNEL_TOKEN=' %s | cut -d= -f2-\n\n" "${TOKEN_ENV_PATH}"
   printf 'Save it on the owner as a root-only file (chmod 0600), then run there\n'
@@ -1980,10 +2323,19 @@ print_server_summary() {
     if [[ -z "${INVITE_PUBLIC_URL}" ]]; then
       invite_cmd+=" --public-url https://<YOUR_PUBLIC_HOST>"
     fi
+    # The device installs the same release from the same repository as this
+    # server, so the invite pins both.
+    if [[ "${REPO}" != "${DEFAULT_REPO}" ]]; then
+      invite_cmd+=" --repo ${REPO}"
+    fi
+    if [[ -n "${RESOLVED_TAG}" ]]; then
+      invite_cmd+=" --version ${RESOLVED_TAG}"
+    fi
     printf '\nOr add a client device (Linux, macOS or Windows) in one command. Run on this server:\n\n'
     printf '  %s\n\n' "${invite_cmd}"
-    printf 'and send the printed one-time command (curl ... | sudo bash, or irm ... | iex)\n'
-    printf 'to whoever sets up the device. Each link works once and expires after 15m (--ttl).\n'
+    printf 'and send the printed one-time command (curl ... | sudo bash -s -- ... for Linux\n'
+    printf 'and macOS, or the PowerShell command for Windows) to whoever sets up the device.\n'
+    printf 'Each invite works once and expires after 15m (--ttl).\n'
     if [[ -n "${INVITE_HOST}" ]]; then
       local proxied=0 entry
       if [[ ${#HTTPS_PROXIES[@]} -gt 0 ]]; then
@@ -1994,8 +2346,9 @@ print_server_summary() {
         done
       fi
       if [[ "${proxied}" -eq 0 ]]; then
-        printf 'Route %s%s* to http://%s in your HTTPS reverse proxy (no caching, no access log).\n' \
-          "${INVITE_PUBLIC_URL}" "${INVITE_PATH}" "$(invite_upstream)"
+        printf 'Route %s%s* (bootstrap scripts and POST %sredeem) to http://%s in your\n' \
+          "${INVITE_PUBLIC_URL%/}" "${INVITE_PATH}" "${INVITE_PATH}" "$(invite_upstream)"
+        printf 'HTTPS reverse proxy (no caching, no buffering, no access log).\n'
       fi
     fi
   fi
@@ -2051,6 +2404,7 @@ install_owner() {
   else
     die "--role owner requires --token-file <path> (or CARELESS_TUNNEL_TOKEN)"
   fi
+  guard_shared_token "${env_file}"
 
   fetch_and_install_binary "${target}" "${bin_path}"
   ensure_service_user
@@ -2058,6 +2412,8 @@ install_owner() {
   if [[ -n "${TOKEN_VALUE}" ]]; then
     write_token_env_file "${config_dir}" "${env_file}" "${TOKEN_VALUE}"
     TOKEN_VALUE=""
+  else
+    tighten_token_env_file "${env_file}"
   fi
 
   seed_owner_mappings "${state_dir}" "${mappings_file}"
@@ -2097,7 +2453,21 @@ StateDirectoryMode=0700
 [Install]
 WantedBy=multi-user.target"
 
+  # A stale report from a previous run must not be mistaken for this start.
+  local dashboard_file="${state_dir}/${OWNER_DASHBOARD_FILE}"
+  if [[ "${DRY_RUN}" -eq 0 && ! -L "${state_dir}" ]]; then
+    rm -f "${dashboard_file}"
+  fi
   enable_and_verify_service "careless-tunnel-owner"
+  if [[ "${DRY_RUN}" -eq 0 ]]; then
+    wait_for_dashboard "${dashboard_file}"
+  fi
+  local ui_url="${DASHBOARD_URL}"
+  if [[ "${DASHBOARD_STATUS}" == "url" ]]; then
+    ui_url="${REPORTED_DASHBOARD_URL}"
+  fi
+  local ui_hostport="${ui_url#http://}"
+  local ui_port="${ui_hostport##*:}"
 
   local heading="careless-tunnel owner: installation details"
   if [[ "${DRY_RUN}" -eq 1 ]]; then
@@ -2120,12 +2490,20 @@ WantedBy=multi-user.target"
   fi
   printf '  - Check status: sudo systemctl status careless-tunnel-owner\n'
   printf '  - Follow logs:  sudo journalctl -u careless-tunnel-owner -f\n'
-  printf '  - Headless:     from your own computer, run ssh -L 24532:127.0.0.1:24532 <user>@<this-machine>\n'
-  printf '                  and open the URL below there\n'
+  if [[ "${DASHBOARD_STATUS}" != "headless" ]]; then
+    printf '  - Headless:     from your own computer, run ssh -L %s:%s <user>@<this-machine>\n' \
+      "${ui_port}" "${ui_hostport}"
+    printf '                  and open the URL below there\n'
+  fi
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     printf '  - Dashboard:    %s (after a real install)\n' "${DASHBOARD_URL}"
+  elif [[ "${DASHBOARD_STATUS}" == "headless" ]]; then
+    print_headless_banner
   else
-    print_dashboard_banner
+    if [[ "${DASHBOARD_STATUS}" == "none" ]]; then
+      printf '\nNote: the dashboard has not confirmed it is up yet; if the page does not load, check: sudo journalctl -u careless-tunnel-owner -n 50\n'
+    fi
+    print_dashboard_banner "${ui_url}"
   fi
 }
 

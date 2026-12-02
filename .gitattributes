@@ -1,0 +1,11 @@
+# Shell scripts are embedded with include_str! and served to Linux/macOS
+# hosts, so they must keep LF line endings even in Windows checkouts.
+*.sh text eol=lf
+# PowerShell scripts are parsed by Windows PowerShell 5.1 and PowerShell 7;
+# both accept LF, and a fixed ending keeps rendered invites byte-identical.
+*.ps1 text eol=lf
+*.rs text eol=lf
+# Embedded with include_str! and served by the dashboard.
+*.js text eol=lf
+*.css text eol=lf
+*.html text eol=lf

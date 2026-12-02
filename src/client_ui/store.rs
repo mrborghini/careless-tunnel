@@ -109,7 +109,9 @@ impl MappingStore {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Replaces `path` with `bytes` through a fresh owner-only (0600 on Unix)
+/// temporary file and a rename, so readers never see a partial file.
+pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let file_name = path.file_name().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "config path has no file name")
     })?;

@@ -173,3 +173,138 @@ fn server_accepts_http_and_tls_bind_and_rejects_identical_addresses() {
         .code(1)
         .stderr(predicate::str::contains("distinct socket addresses"));
 }
+
+/// Dashboard and power flags only configure owner mode; on a subcommand
+/// they used to be ignored silently.
+#[test]
+fn owner_only_flags_are_rejected_on_subcommands() {
+    let cases: [(&[&str], &str); 6] = [
+        (&["--no-ui", "serve"], "--no-ui"),
+        (&["--ui-bind", "127.0.0.1:24600", "serve"], "--ui-bind"),
+        (&["--config", "mappings.json", "invite"], "--config"),
+        (
+            &["--inhibit-api", "127.0.0.1:9910", "serve"],
+            "--inhibit-api",
+        ),
+        (&["--no-ui", "generate-token"], "--no-ui"),
+        (&["--config", "mappings.json", "generate-token"], "--config"),
+    ];
+    for (args, flag) in cases {
+        let subcommand = args.last().unwrap();
+        command()
+            .args(args)
+            .assert()
+            .failure()
+            .code(1)
+            .stderr(predicate::str::contains(format!(
+                "{flag} only applies to owner mode and cannot be used with `{subcommand}`"
+            )));
+    }
+    command()
+        .args([
+            "--no-ui",
+            "monitor",
+            "--server",
+            "127.0.0.1",
+            "--mac",
+            "00:11:22:33:44:55",
+            "tcp:25565",
+        ])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "--no-ui only applies to owner mode and cannot be used with `monitor`",
+        ));
+    command()
+        .args(["--server", "127.0.0.1", "generate-token"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "owner options cannot be used with `generate-token`",
+        ));
+    // After the subcommand name, clap itself refuses the unknown flag.
+    command()
+        .args(["serve", "--no-ui"])
+        .assert()
+        .failure()
+        .code(2);
+}
+
+#[test]
+fn no_ui_conflicts_with_ui_bind() {
+    command()
+        .args([
+            "tcp:25565",
+            "token:0123456789abcdef0123456789abcdef",
+            "--server",
+            "127.0.0.1",
+            "--no-ui",
+            "--ui-bind",
+            "127.0.0.1:24600",
+        ])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicate::str::contains("cannot be used with"));
+}
+
+/// Mappings may not forward public traffic to the owner's own dashboard or
+/// shutdown-inhibitor API; both are refused before anything is bound.
+#[test]
+fn mappings_to_reserved_management_ports_are_rejected() {
+    let token = "token:0123456789abcdef0123456789abcdef";
+    command()
+        .args(["tcp:24532", token, "--server", "127.0.0.1"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "`tcp:24532` would forward public traffic to 127.0.0.1:24532, which is this computer's client dashboard",
+        ));
+    command()
+        .args([
+            "domain:app.example.com:24600",
+            token,
+            "--server",
+            "127.0.0.1",
+            "--ui-bind",
+            "127.0.0.1:24600",
+        ])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("client dashboard"));
+    command()
+        .args([
+            "tcp:9909",
+            token,
+            "--server",
+            "127.0.0.1",
+            "--no-ui",
+            "--poweroff-after",
+            "30m",
+        ])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("shutdown-inhibitor API"));
+    command()
+        .args([
+            "tcp:25565",
+            token,
+            "--server",
+            "127.0.0.1",
+            "--poweroff-after",
+            "30m",
+            "--ui-bind",
+            "127.0.0.1:9909",
+        ])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "--ui-bind and --inhibit-api cannot both use 127.0.0.1:9909",
+        ));
+}

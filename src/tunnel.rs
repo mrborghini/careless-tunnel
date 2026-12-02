@@ -22,13 +22,13 @@ use tokio::{
     task::JoinHandle,
     time::{sleep, timeout, timeout_at},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use tracing::{debug, info, warn};
 
 use crate::{
     Result,
     cli::{OwnerConfig, ServerConfig},
-    client_ui::OwnerLink,
+    client_ui::{OwnerLink, RESERVED_INHIBIT_API, ReservedSockets},
     crypto::SessionCrypto,
     domain::{
         DomainRouteKind, DomainSpec, MAX_PEEK_BYTES, PeekResult, extract_http_host, extract_tls_sni,
@@ -1566,11 +1566,29 @@ pub async fn run_owner(config: OwnerConfig) -> Result<()> {
     run_owner_linked(config, None).await
 }
 
+/// The owner's own loopback management sockets, which forwarded TCP traffic
+/// must never reach: the dashboard (from `link`) and, with `--poweroff-after`,
+/// the shutdown-inhibitor API.
+fn owner_reserved_sockets(config: &OwnerConfig, link: Option<&OwnerLink>) -> ReservedSockets {
+    let mut reserved = link.map(|link| link.reserved().clone()).unwrap_or_default();
+    if config.poweroff_after.is_some() {
+        reserved.insert(config.inhibit_api, RESERVED_INHIBIT_API);
+    }
+    reserved
+}
+
 /// Runs the owner reconnect loop. With a dashboard `link`, mappings are read
 /// from the link before every attempt, a mapping change or reconnect request
-/// renegotiates the session at once, an empty mapping list pauses the owner,
-/// and connection errors are reported and retried instead of being returned.
+/// renegotiates the session at once (even while a connection attempt is still
+/// in progress), an empty mapping list pauses the owner, and connection errors
+/// are reported and retried instead of being returned.
 pub async fn run_owner_linked(mut config: OwnerConfig, mut link: Option<OwnerLink>) -> Result<()> {
+    let reserved = Arc::new(owner_reserved_sockets(&config, link.as_ref()));
+    if link.is_none() {
+        // Dashboard mappings are checked on every edit; these come straight
+        // from the command line.
+        reserved.check_routes(config.target_ip, &config.ports, &config.domains)?;
+    }
     let mut established = false;
     let mut delay = Duration::from_secs(1);
     loop {
@@ -1586,17 +1604,34 @@ pub async fn run_owner_linked(mut config: OwnerConfig, mut link: Option<OwnerLin
             }
             link.report_connecting();
         }
-        match connect_client(
-            &config.server,
-            SessionRole::Owner,
-            config.ports.clone(),
-            config.domains.clone(),
-            None,
-            &config.token,
-        )
-        .await
-        {
+        // A handshake can take up to HANDSHAKE_TIMEOUT against an unreachable
+        // server. Abandon it as soon as the mappings change or a reconnect is
+        // requested, instead of finishing a session for an outdated list.
+        let attempt = tokio::select! {
+            attempt = connect_client(
+                &config.server,
+                SessionRole::Owner,
+                config.ports.clone(),
+                config.domains.clone(),
+                None,
+                &config.token,
+            ) => attempt,
+            _ = owner_link_changed(link.as_mut()) => {
+                info!("owner mappings changed while connecting; starting over");
+                delay = Duration::from_secs(1);
+                continue;
+            }
+            _ = shutdown_signal() => return Ok(()),
+        };
+        match attempt {
             Ok(session) => {
+                if link.as_ref().is_some_and(OwnerLink::has_pending_change) {
+                    // Changed in the same instant the handshake finished.
+                    info!("owner mappings changed during the handshake; renegotiating");
+                    close_owner_session(&session, b"owner mappings changed").await;
+                    delay = Duration::from_secs(1);
+                    continue;
+                }
                 established = true;
                 delay = Duration::from_secs(1);
                 if let Some(link) = &link {
@@ -1609,7 +1644,7 @@ pub async fn run_owner_linked(mut config: OwnerConfig, mut link: Option<OwnerLin
                     domains = ?config.domains,
                     "owner tunnel established"
                 );
-                match run_owner_session(&config, session, link.as_mut()).await {
+                match run_owner_session(&config, session, link.as_mut(), reserved.clone()).await {
                     Ok(OwnerExit::Shutdown) => return Ok(()),
                     Ok(OwnerExit::Reload) => {
                         info!("owner mappings changed; renegotiating with the server");
@@ -1666,13 +1701,46 @@ async fn owner_link_changed(link: Option<&mut OwnerLink>) {
     }
 }
 
+/// Closes an owner session politely and waits briefly for the close to reach
+/// the server, so it releases the claims before the next session asks again.
+async fn close_owner_session(session: &ClientSession, reason: &[u8]) {
+    session.connection.close(0_u32.into(), reason);
+    timeout(Duration::from_secs(1), session.endpoint.wait_idle())
+        .await
+        .ok();
+}
+
 async fn run_owner_session(
     config: &OwnerConfig,
     mut session: ClientSession,
     mut link: Option<&mut OwnerLink>,
+    reserved: Arc<ReservedSockets>,
 ) -> Result<OwnerExit> {
-    let cancel = CancellationToken::new();
     let activity = Activity::new();
+    // Start the inhibitor API before any worker: if it cannot bind, the
+    // session fails here without leaving forwarding tasks behind.
+    let power = match config.poweroff_after {
+        Some(threshold) => {
+            match PowerRuntime::start(
+                threshold,
+                config.inhibit_api,
+                activity.clone(),
+                session.control.clone(),
+            )
+            .await
+            {
+                Ok(power) => Some(power),
+                Err(error) => {
+                    close_owner_session(&session, b"owner power setup failed").await;
+                    return Err(error);
+                }
+            }
+        }
+        None => None,
+    };
+    let power_events = power.as_ref().map(|power| power.events.clone());
+
+    let cancel = CancellationToken::new();
     let tcp_cancel = cancel.clone();
     let connection = session.connection.clone();
     let crypto = session.crypto.clone();
@@ -1680,7 +1748,8 @@ async fn run_owner_session(
     let allowed_ports = config.ports.clone();
     let allowed_domains = config.domains.clone();
     let tcp_activity = activity.clone();
-    let tcp_task = tokio::spawn(async move {
+    // Both workers are aborted when these handles drop, on every exit path.
+    let tcp_task = AbortOnDropHandle::new(tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = tcp_cancel.cancelled() => return Ok::<(), Error>(()),
@@ -1690,14 +1759,18 @@ async fn run_owner_session(
                     let allowed_ports = allowed_ports.clone();
                     let allowed_domains = allowed_domains.clone();
                     let activity = tcp_activity.clone();
+                    let reserved = reserved.clone();
                     tokio::spawn(async move {
                         if let Err(error) = handle_owner_tcp(
                             send,
                             recv,
                             crypto,
-                            target_ip,
-                            &allowed_ports,
-                            &allowed_domains,
+                            OwnerTargets {
+                                ip: target_ip,
+                                ports: &allowed_ports,
+                                domains: &allowed_domains,
+                                reserved: &reserved,
+                            },
                             activity,
                         ).await {
                             debug!(%error, "TCP flow ended");
@@ -1706,30 +1779,17 @@ async fn run_owner_session(
                 }
             }
         }
-    });
+    }));
 
-    let udp_task = tokio::spawn(run_owner_datagram_receiver(
+    let udp_task = AbortOnDropHandle::new(tokio::spawn(run_owner_datagram_receiver(
         session.connection.clone(),
         session.crypto.clone(),
         config.target_ip,
         config.ports.clone(),
         cancel.clone(),
         activity.clone(),
-    ));
-
-    let power = match config.poweroff_after {
-        Some(threshold) => Some(
-            PowerRuntime::start(
-                threshold,
-                config.inhibit_api,
-                activity,
-                session.control.clone(),
-            )
-            .await?,
-        ),
-        None => None,
-    };
-    let power_events = power.as_ref().map(|power| power.events.clone());
+    )));
+    let _cancel_on_exit = cancel.clone().drop_guard();
 
     let result = loop {
         tokio::select! {
@@ -1754,10 +1814,12 @@ async fn run_owner_session(
         }
     };
     cancel.cancel();
-    tcp_task.abort();
-    udp_task.abort();
+    drop(tcp_task);
+    drop(udp_task);
     if let Some(power) = power {
-        power.stop();
+        // Waits until the inhibitor API released its socket, so the next
+        // session can bind it again right away.
+        power.stop().await;
     }
     let close_reason: Option<&[u8]> = match result {
         OwnerExit::Shutdown => Some(b"client shutdown"),
@@ -1767,12 +1829,18 @@ async fn run_owner_session(
         OwnerExit::Disconnected => None,
     };
     if let Some(reason) = close_reason {
-        session.connection.close(0_u32.into(), reason);
-        timeout(Duration::from_secs(1), session.endpoint.wait_idle())
-            .await
-            .ok();
+        close_owner_session(&session, reason).await;
     }
     Ok(result)
+}
+
+/// What an owner may connect to for the server: the registered routes on
+/// `ip`, never one of its own `reserved` management sockets.
+struct OwnerTargets<'a> {
+    ip: IpAddr,
+    ports: &'a [PortSpec],
+    domains: &'a [DomainSpec],
+    reserved: &'a ReservedSockets,
 }
 
 /// Accepts public TCP connections for one slot. The listener is owned by this
@@ -1909,11 +1977,15 @@ async fn handle_owner_tcp(
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     crypto: SessionCrypto,
-    target_ip: IpAddr,
-    allowed_ports: &[PortSpec],
-    allowed_domains: &[DomainSpec],
+    targets: OwnerTargets<'_>,
     activity: Arc<Activity>,
 ) -> Result<()> {
+    let OwnerTargets {
+        ip: target_ip,
+        ports: allowed_ports,
+        domains: allowed_domains,
+        reserved,
+    } = targets;
     let _activity_guard = activity.tcp();
     let mut flow = [0_u8; 8];
     recv.read_exact(&mut flow).await?;
@@ -1966,6 +2038,23 @@ async fn handle_owner_tcp(
         }
     };
     let target = SocketAddr::new(target_ip, port);
+    // Mappings that reach a reserved socket are refused on load and on every
+    // edit; this last check holds even if one slipped through (for example
+    // a mapping saved before the dashboard moved to its port).
+    if let Some((reserved_addr, what)) = reserved.blocking(target) {
+        warn!(%target, reserved = %reserved_addr, "refusing to forward a tunnel connection to {what}");
+        write_encrypted_record(
+            &mut send,
+            &crypto,
+            KIND_TCP_OPEN_RESULT,
+            flow_id,
+            b"\x01target port is reserved on the owner",
+        )
+        .await?;
+        return Err(Error::Protocol(format!(
+            "refused to forward to {target}: it is {what}"
+        )));
+    }
     let stream = match timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(target)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
@@ -3198,5 +3287,136 @@ mod tests {
             .unwrap();
         assert!(reassembler.assemblies.is_empty());
         assert_eq!(reassembler.reserved_bytes, 0);
+    }
+
+    /// Sends one TCP open request from a stand-in server to
+    /// `handle_owner_tcp` over a real loopback QUIC connection and returns the
+    /// owner's open result and how the owner flow ended.
+    async fn owner_open_result(
+        target_port: u16,
+        reserved: ReservedSockets,
+        open: TcpOpen,
+    ) -> (Vec<u8>, Result<()>) {
+        let server = transport::server_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = server.local_addr().unwrap();
+        let accepting = server.clone();
+        let accepted =
+            tokio::spawn(async move { accepting.accept().await.unwrap().await.unwrap() });
+        let client = transport::client_endpoint(address.ip()).unwrap();
+        let owner_connection = client
+            .connect(address, "careless-tunnel")
+            .unwrap()
+            .await
+            .unwrap();
+        let server_connection = accepted.await.unwrap();
+        let derive = |side| {
+            SessionCrypto::derive(&token(), &[1; 32], &[2; 12], &[3; 12], &[4; 32], side).unwrap()
+        };
+        let server_crypto = derive(Side::Server);
+        let owner_crypto = derive(Side::Client);
+
+        let ports = [tcp(target_port)];
+        let domains = [DomainSpec {
+            kind: DomainRouteKind::Http,
+            host: "app.example.com".into(),
+            local_port: target_port,
+        }];
+        // Keep a handle so the owner's connection outlives its flow task;
+        // dropping the last one would discard the unsent open result.
+        let owner_side = owner_connection.clone();
+        let owner = tokio::spawn(async move {
+            let (send, recv) = owner_side.accept_bi().await.unwrap();
+            handle_owner_tcp(
+                send,
+                recv,
+                owner_crypto,
+                OwnerTargets {
+                    ip: IpAddr::from([127, 0, 0, 1]),
+                    ports: &ports,
+                    domains: &domains,
+                    reserved: &reserved,
+                },
+                Activity::new(),
+            )
+            .await
+        });
+
+        let flow_id = 7_u64;
+        let (mut send, mut recv) = server_connection.open_bi().await.unwrap();
+        send.write_all(&flow_id.to_be_bytes()).await.unwrap();
+        let open = encode_tcp_open(&open).unwrap();
+        write_encrypted_record(&mut send, &server_crypto, KIND_TCP_OPEN, flow_id, &open)
+            .await
+            .unwrap();
+        let result = timeout(
+            Duration::from_secs(5),
+            read_encrypted_record(&mut recv, &server_crypto, KIND_TCP_OPEN_RESULT, flow_id),
+        )
+        .await
+        .expect("the owner must answer the open request")
+        .unwrap();
+        let outcome = if result.first() == Some(&0) {
+            // An accepted flow keeps pumping until both sides close.
+            owner.abort();
+            Ok(())
+        } else {
+            timeout(Duration::from_secs(5), owner)
+                .await
+                .expect("a refused owner flow must end")
+                .unwrap()
+        };
+        drop((send, recv, owner_connection, client, server));
+        (result, outcome)
+    }
+
+    /// Even if a mapping to a reserved port reached the owner (for example
+    /// one saved before the dashboard moved there), the owner refuses to
+    /// connect forwarded traffic to its own dashboard or inhibitor API.
+    #[tokio::test]
+    async fn owner_refuses_tcp_flows_to_reserved_sockets() {
+        let dashboard = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dashboard_addr = dashboard.local_addr().unwrap();
+        let port = dashboard_addr.port();
+        let reserved =
+            ReservedSockets::default().with(dashboard_addr, crate::client_ui::RESERVED_DASHBOARD);
+        let peer: SocketAddr = "203.0.113.7:50000".parse().unwrap();
+
+        for open in [
+            TcpOpen::Port { port, peer },
+            TcpOpen::Domain {
+                kind: DomainRouteKind::Http,
+                host: "app.example.com".into(),
+                local_port: port,
+                peer,
+            },
+        ] {
+            let (result, outcome) = owner_open_result(port, reserved.clone(), open).await;
+            assert_eq!(result.first(), Some(&1), "the open must be refused");
+            assert!(
+                String::from_utf8_lossy(&result[1..]).contains("reserved"),
+                "{result:?}"
+            );
+            assert!(outcome.is_err());
+            assert!(
+                timeout(Duration::from_millis(100), dashboard.accept())
+                    .await
+                    .is_err(),
+                "the reserved socket must never see a connection"
+            );
+        }
+
+        // The same flow to an unreserved port is connected normally.
+        let (result, outcome) = owner_open_result(
+            port,
+            ReservedSockets::default(),
+            TcpOpen::Port { port, peer },
+        )
+        .await;
+        assert_eq!(result, [0]);
+        assert!(outcome.is_ok());
+        timeout(Duration::from_secs(1), dashboard.accept())
+            .await
+            .expect("an unreserved target is connected")
+            .unwrap();
     }
 }

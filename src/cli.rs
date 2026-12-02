@@ -48,16 +48,17 @@ pub struct Cli {
     #[arg(long, value_parser = parse_duration)]
     pub poweroff_after: Option<Duration>,
 
-    /// Loopback address for the local shutdown-inhibitor API.
-    #[arg(long, default_value = "127.0.0.1:9909")]
-    pub inhibit_api: SocketAddr,
+    /// Loopback address for the local shutdown-inhibitor API [default: 127.0.0.1:9909].
+    #[arg(long, value_name = "IP:PORT")]
+    pub inhibit_api: Option<SocketAddr>,
 
-    /// Loopback address for the local client dashboard (owner mode).
-    #[arg(long, value_name = "IP:PORT", default_value = client_ui::DEFAULT_UI_BIND)]
-    pub ui_bind: SocketAddr,
+    /// Loopback address for the local client dashboard (owner mode)
+    /// [default: 127.0.0.1:24532].
+    #[arg(long, value_name = "IP:PORT")]
+    pub ui_bind: Option<SocketAddr>,
 
     /// Do not start the local client dashboard (owner mode).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "ui_bind")]
     pub no_ui: bool,
 
     /// JSON file that loads and saves the mappings edited in the dashboard (owner mode).
@@ -97,14 +98,17 @@ pub struct ServeArgs {
     pub tls_bind: Option<SocketAddr>,
 
     /// Loopback address for the status and invite admin API (`/status`,
-    /// `/admin/invites`), for example `127.0.0.1:9001`. Admin requests must carry
-    /// `Authorization: Bearer <tunnel token>`.
+    /// `/admin/invites`), for example `127.0.0.1:9001`. Admin requests are
+    /// authenticated with the tunnel token (`careless-tunnel invite` signs them
+    /// with a key derived from it; `Authorization: Bearer <token>` also works).
     #[arg(long, value_name = "ADDR")]
     pub status_bind: Option<SocketAddr>,
 
-    /// Address that serves ONLY one-time install scripts
-    /// (`GET /_ct/install/{token}` and `/_ct/install/{token}.ps1`), for example
-    /// `127.0.0.1:9002` behind an HTTPS reverse proxy. Requires --status-bind.
+    /// Address that serves ONLY the invite endpoints: the static installer
+    /// bootstraps (`GET /_ct/bootstrap.sh`, `/_ct/bootstrap.ps1`) and the one-time
+    /// code redemption (`POST /_ct/redeem`). Must be loopback (for example
+    /// `127.0.0.1:9002` behind an HTTPS reverse proxy) unless
+    /// --allow-insecure-http-invite is set. Requires --status-bind.
     #[arg(long, value_name = "ADDR")]
     pub invite_bind: Option<SocketAddr>,
 
@@ -113,8 +117,9 @@ pub struct ServeArgs {
     #[arg(long, value_name = "URL")]
     pub invite_public_url: Option<String>,
 
-    /// Allow a plaintext `http://` --invite-public-url on a non-loopback host
-    /// (invite links and scripts would then travel unencrypted).
+    /// Allow a plaintext `http://` --invite-public-url on a non-loopback host and
+    /// a non-loopback --invite-bind (invite codes and the tunnel token would then
+    /// travel unencrypted).
     #[arg(long)]
     pub allow_insecure_http_invite: bool,
 }
@@ -319,6 +324,7 @@ pub enum ParsedCommand {
 
 impl Cli {
     pub fn into_command(self) -> Result<ParsedCommand> {
+        self.reject_owner_flags_on_subcommands()?;
         match self.command {
             Some(Command::GenerateToken) => Ok(ParsedCommand::GenerateToken),
             Some(Command::Serve(args)) => {
@@ -380,14 +386,24 @@ impl Cli {
                 let server = self.server.as_deref().ok_or_else(|| {
                     Error::Cli("owner mode requires --server <host[:port]>".into())
                 })?;
-                if self.poweroff_after.is_some() && !self.inhibit_api.ip().is_loopback() {
+                let inhibit_api = self.inhibit_api.unwrap_or_else(default_inhibit_api);
+                if self.poweroff_after.is_some() && !inhibit_api.ip().is_loopback() {
                     return Err(Error::Cli(
                         "--inhibit-api must bind to a loopback address".into(),
                     ));
                 }
-                let ui_bind = (!self.no_ui).then_some(self.ui_bind);
+                let ui_bind = match (self.no_ui, self.ui_bind) {
+                    (true, _) => None,
+                    (false, bind) => Some(bind.unwrap_or_else(default_ui_bind)),
+                };
                 if let Some(bind) = ui_bind {
                     client_ui::ensure_loopback(bind)?;
+                    if self.poweroff_after.is_some() && bind == inhibit_api {
+                        return Err(Error::Cli(format!(
+                            "--ui-bind and --inhibit-api cannot both use {bind}; pick another \
+                             address for one of them"
+                        )));
+                    }
                 }
                 // Saved mappings may come from --config, so the command line may omit them.
                 let parsed = parse_spec_list(&self.specs, true, self.config.is_none())?;
@@ -399,7 +415,7 @@ impl Cli {
                         token: resolve_token(parsed.token.as_deref())?,
                         server: normalize_server(server)?,
                         poweroff_after: self.poweroff_after,
-                        inhibit_api: self.inhibit_api,
+                        inhibit_api,
                     },
                     ClientUiOptions {
                         bind: ui_bind,
@@ -408,6 +424,57 @@ impl Cli {
                 ))
             }
         }
+    }
+}
+
+/// Default `--inhibit-api` address.
+pub const DEFAULT_INHIBIT_API: &str = "127.0.0.1:9909";
+
+fn default_inhibit_api() -> SocketAddr {
+    DEFAULT_INHIBIT_API
+        .parse()
+        .expect("DEFAULT_INHIBIT_API is a socket address")
+}
+
+fn default_ui_bind() -> SocketAddr {
+    client_ui::DEFAULT_UI_BIND
+        .parse()
+        .expect("DEFAULT_UI_BIND is a socket address")
+}
+
+impl Cli {
+    /// The dashboard and power flags only configure owner mode. Silently
+    /// ignoring them on a subcommand would hide mistakes such as
+    /// `careless-tunnel --no-ui serve`.
+    fn reject_owner_flags_on_subcommands(&self) -> Result<()> {
+        let name = match &self.command {
+            None => return Ok(()),
+            Some(Command::Serve(_)) => "serve",
+            Some(Command::Monitor(_)) => "monitor",
+            Some(Command::GenerateToken) => "generate-token",
+            Some(Command::Invite(_)) => "invite",
+        };
+        let flag = [
+            (self.no_ui, "--no-ui"),
+            (self.ui_bind.is_some(), "--ui-bind"),
+            (self.config.is_some(), "--config"),
+            (self.inhibit_api.is_some(), "--inhibit-api"),
+        ]
+        .into_iter()
+        .find_map(|(present, flag)| present.then_some(flag));
+        if let Some(flag) = flag {
+            return Err(Error::Cli(format!(
+                "{flag} only applies to owner mode and cannot be used with `{name}`"
+            )));
+        }
+        if matches!(self.command, Some(Command::GenerateToken))
+            && (!self.specs.is_empty() || self.server.is_some() || self.poweroff_after.is_some())
+        {
+            return Err(Error::Cli(
+                "owner options cannot be used with `generate-token`".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -430,6 +497,16 @@ fn parse_admin_config(args: &ServeArgs) -> Result<AdminConfig> {
             "--invite-bind requires --status-bind (invites are created through the loopback admin API)"
                 .into(),
         ));
+    }
+    if let Some(invite_bind) = args.invite_bind {
+        if !invite_bind.ip().is_loopback() && !args.allow_insecure_http_invite {
+            return Err(Error::Cli(
+                "--invite-bind serves plaintext HTTP and redeems invite codes for the tunnel token: \
+                 bind it to loopback behind an HTTPS reverse proxy (for example 127.0.0.1:9002), or \
+                 pass --allow-insecure-http-invite to expose it on purpose"
+                    .into(),
+            ));
+        }
     }
     if args.invite_public_url.is_some() && args.invite_bind.is_none() {
         return Err(Error::Cli(
@@ -469,6 +546,7 @@ fn parse_admin_config(args: &ServeArgs) -> Result<AdminConfig> {
         status_bind: args.status_bind,
         invite_bind: args.invite_bind,
         invite_public_url,
+        allow_insecure_http: args.allow_insecure_http_invite,
     })
 }
 
@@ -495,10 +573,11 @@ impl InviteArgs {
             Some(InviteAction::List(admin)) => Ok(InviteCommand::List(admin.into_access()?)),
             Some(InviteAction::Revoke(args)) => {
                 if !is_invite_id(&args.id) {
-                    return Err(Error::Cli(format!(
-                        "invalid invite id `{}`: expected 32 lower-case hex characters",
-                        args.id
-                    )));
+                    // Never echo the value: a pasted invite code must not land in logs.
+                    return Err(Error::Cli(
+                        "invalid invite id: expected 32 lower-case hex characters (see `careless-tunnel invite list`)"
+                            .into(),
+                    ));
                 }
                 Ok(InviteCommand::Revoke {
                     access: args.admin.into_access()?,

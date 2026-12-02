@@ -98,10 +98,21 @@ struct PowerState {
     standby_covered: AtomicBool,
 }
 
+/// How long a stopping inhibitor API may take to finish in-flight requests
+/// before its connections are dropped.
+const API_STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// The poweroff manager and its loopback inhibitor API for one owner session.
+///
+/// Call [`PowerRuntime::stop`] when the session ends: it waits until the API
+/// has released its socket, so the next session (for example after a dashboard
+/// edit) can bind `--inhibit-api` again. Dropping the runtime instead only
+/// signals the tasks to stop.
 pub struct PowerRuntime {
     pub events: mpsc::Sender<ControlMessage>,
     cancel: CancellationToken,
-    task: JoinHandle<Result<()>>,
+    api: Option<JoinHandle<()>>,
+    manager: Option<JoinHandle<Result<()>>>,
 }
 
 impl PowerRuntime {
@@ -117,7 +128,8 @@ impl PowerRuntime {
             ));
         }
         validate_poweroff_command()?;
-        let listener = TcpListener::bind(bind).await.map_err(|error| {
+        // Exclusive on Windows: no other local process may bind it too.
+        let listener = crate::socket::bind_tcp_addr(bind).map_err(|error| {
             Error::Other(format!("cannot bind inhibitor API at {bind}: {error}"))
         })?;
         let state = Arc::new(PowerState {
@@ -128,40 +140,71 @@ impl PowerRuntime {
             standby_covered: AtomicBool::new(false),
         });
         let cancel = CancellationToken::new();
-        let api_cancel = cancel.clone();
-        let api_state = state.clone();
-        tokio::spawn(async move {
-            let router = Router::new()
-                .route("/v1/power", get(power_status))
-                .route("/v1/power/inhibitors", post(create_inhibitor))
-                .route(
-                    "/v1/power/inhibitors/{id}",
-                    put(renew_inhibitor).delete(delete_inhibitor),
-                )
-                .with_state(api_state);
-            if let Err(error) = axum::serve(listener, router)
-                .with_graceful_shutdown(api_cancel.cancelled_owned())
-                .await
-            {
-                warn!(%error, "inhibitor API stopped");
-            }
-        });
+        let api = spawn_api(listener, state.clone(), cancel.clone());
         info!(%bind, idle = ?threshold, "automatic poweroff enabled");
 
         let (events, receiver) = mpsc::channel(16);
-        let task_cancel = cancel.clone();
-        let task = tokio::spawn(run_power_manager(state, control, receiver, task_cancel));
+        let manager = tokio::spawn(run_power_manager(state, control, receiver, cancel.clone()));
         Ok(Self {
             events,
             cancel,
-            task,
+            api: Some(api),
+            manager: Some(manager),
         })
     }
 
-    pub fn stop(self) {
+    /// Stops the manager and the inhibitor API and waits until the API's
+    /// listener is closed. In-flight API requests get [`API_STOP_GRACE`] to
+    /// finish before their connections are dropped.
+    pub async fn stop(mut self) {
         self.cancel.cancel();
-        self.task.abort();
+        if let Some(manager) = self.manager.take() {
+            manager.abort();
+            let _ = manager.await;
+        }
+        if let Some(mut api) = self.api.take() {
+            if timeout(API_STOP_GRACE, &mut api).await.is_err() {
+                api.abort();
+                let _ = api.await;
+            }
+        }
     }
+}
+
+impl Drop for PowerRuntime {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(manager) = &self.manager {
+            manager.abort();
+        }
+        if let Some(api) = &self.api {
+            api.abort();
+        }
+    }
+}
+
+/// Serves the inhibitor API on `listener` until `cancel` fires.
+fn spawn_api(
+    listener: TcpListener,
+    state: Arc<PowerState>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let router = Router::new()
+            .route("/v1/power", get(power_status))
+            .route("/v1/power/inhibitors", post(create_inhibitor))
+            .route(
+                "/v1/power/inhibitors/{id}",
+                put(renew_inhibitor).delete(delete_inhibitor),
+            )
+            .with_state(state);
+        if let Err(error) = axum::serve(listener, router)
+            .with_graceful_shutdown(cancel.cancelled_owned())
+            .await
+        {
+            warn!(%error, "inhibitor API stopped");
+        }
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -598,5 +641,74 @@ mod tests {
             },
         );
         assert!(!poweroff_eligible(&state).await);
+    }
+
+    fn test_state() -> Arc<PowerState> {
+        Arc::new(PowerState {
+            activity: Activity::new(),
+            threshold: Duration::from_secs(60),
+            inhibitors: AsyncMutex::new(HashMap::new()),
+            powering_off: AtomicBool::new(false),
+            standby_covered: AtomicBool::new(false),
+        })
+    }
+
+    /// Starts the real inhibitor API with a stand-in manager task.
+    fn test_runtime(listener: TcpListener) -> PowerRuntime {
+        let cancel = CancellationToken::new();
+        let api = spawn_api(listener, test_state(), cancel.clone());
+        let manager_cancel = cancel.clone();
+        let manager = tokio::spawn(async move {
+            manager_cancel.cancelled().await;
+            Ok(())
+        });
+        let (events, _receiver) = mpsc::channel(1);
+        PowerRuntime {
+            events,
+            cancel,
+            api: Some(api),
+            manager: Some(manager),
+        }
+    }
+
+    async fn keep_alive_request(addr: SocketAddr) -> tokio::net::TcpStream {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /v1/power HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buffer = [0_u8; 1024];
+        let read = stream.read(&mut buffer).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&buffer[..read]).starts_with("HTTP/1.1 200"),
+            "the inhibitor API must answer before it is stopped"
+        );
+        stream
+    }
+
+    /// A dashboard edit ends the owner session and starts a new one right
+    /// away; the new session must be able to bind the same --inhibit-api
+    /// address even while a client still holds a keep-alive connection.
+    #[tokio::test]
+    async fn stop_releases_the_inhibitor_api_socket_for_the_next_session() {
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = first.local_addr().unwrap();
+        let mut first = Some(first);
+        for round in 0..3 {
+            // Every round after the first proves the previous stop() released
+            // the address.
+            let listener = match first.take() {
+                Some(listener) => listener,
+                None => TcpListener::bind(addr).await.unwrap_or_else(|error| {
+                    panic!("round {round}: cannot rebind {addr} after stop(): {error}")
+                }),
+            };
+            let runtime = test_runtime(listener);
+            let _client = keep_alive_request(addr).await;
+            timeout(Duration::from_secs(5), runtime.stop())
+                .await
+                .expect("stop must finish within its grace period");
+        }
     }
 }

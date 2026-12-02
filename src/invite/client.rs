@@ -1,5 +1,11 @@
 //! The `careless-tunnel invite` command: talks to the server's loopback admin
 //! API (online mode) or renders an install script locally (offline mode).
+//!
+//! Admin requests are signed with a key derived from the tunnel token (see
+//! [`super::auth`]) instead of carrying the token, and every response must be
+//! signed by the server before anything in it is shown. The commands printed
+//! for the device are built here from validated fields, never copied from the
+//! response.
 
 use std::{
     fs,
@@ -18,7 +24,10 @@ use tokio::{
 
 use super::{
     ApiError, CreateInviteRequest, CreateInviteResponse, DEFAULT_TOKEN_FILE, InviteList,
-    InviteSpec, ScriptOs, TOKEN_MIN_BYTES, dashboard_note, render_script,
+    InviteSpec, PublicUrl, ScriptOs, TOKEN_MIN_BYTES,
+    auth::{AdminKey, RESPONSE_HEADER},
+    canonicalize_expose, dashboard_note, is_invite_id, is_invite_token_shape,
+    normalize_invite_server, render_script, unix_command, windows_command,
 };
 use crate::{
     cli::TOKEN_ENV,
@@ -40,9 +49,10 @@ pub struct AdminUrl {
 impl AdminUrl {
     pub fn parse(value: &str) -> Result<Self> {
         let invalid = || {
-            Error::Cli(format!(
-                "invalid --admin-url `{value}`: expected http://127.0.0.1:<port> (the admin API is loopback-only)"
-            ))
+            Error::Cli(
+                "invalid --admin-url: expected http://127.0.0.1:<port> (the admin API is loopback-only)"
+                    .into(),
+            )
         };
         let rest = value
             .get(.."http://".len())
@@ -215,6 +225,58 @@ pub async fn run(command: InviteCommand) -> Result<()> {
     }
 }
 
+/// The fields of a creation response after strict validation: the CLI only
+/// prints values that passed the same checks the server applied.
+struct ValidatedInvite {
+    id: String,
+    code: String,
+    expires_at: u64,
+    expires_in: Duration,
+    server: String,
+    expose: Vec<String>,
+    public_url: PublicUrl,
+}
+
+fn validate_created(created: CreateInviteResponse) -> Result<ValidatedInvite> {
+    let unexpected = |field: &str| {
+        Error::Protocol(format!(
+            "the admin API returned an invalid `{field}`; refusing to print an install command"
+        ))
+    };
+    if !is_invite_id(&created.id) {
+        return Err(unexpected("id"));
+    }
+    if !is_invite_token_shape(&created.token) {
+        return Err(unexpected("token"));
+    }
+    let server = normalize_invite_server(&created.server).map_err(|_| unexpected("server"))?;
+    if server != created.server {
+        return Err(unexpected("server"));
+    }
+    let expose = canonicalize_expose(&created.expose).map_err(|_| unexpected("expose"))?;
+    if expose != created.expose {
+        return Err(unexpected("expose"));
+    }
+    // The server already enforced the plaintext policy; this re-checks shape.
+    let public_url = PublicUrl::parse(&created.public_url, true, "--allow-insecure-http")
+        .map_err(|_| unexpected("public_url"))?;
+    if public_url.as_str() != created.public_url {
+        return Err(unexpected("public_url"));
+    }
+    if created.expires_in_secs > super::MAX_INVITE_TTL.as_secs() {
+        return Err(unexpected("expires_in_secs"));
+    }
+    Ok(ValidatedInvite {
+        id: created.id,
+        code: created.token,
+        expires_at: created.expires_at,
+        expires_in: Duration::from_secs(created.expires_in_secs),
+        server,
+        expose,
+        public_url,
+    })
+}
+
 async fn create_online(access: &AdminAccess, request: &CreateInviteRequest) -> Result<()> {
     let body = serde_json::to_vec(request).map_err(|error| Error::Other(error.to_string()))?;
     let (status, response) = admin_request(access, "POST", "/admin/invites", Some(&body)).await?;
@@ -222,43 +284,56 @@ async fn create_online(access: &AdminAccess, request: &CreateInviteRequest) -> R
         return Err(api_failure(access, status, &response));
     }
     let created: CreateInviteResponse = serde_json::from_slice(&response)
-        .map_err(|error| Error::Other(format!("unexpected admin API response: {error}")))?;
-    let mac_user_command = created
-        .unix_command
-        .strip_suffix(" | sudo bash")
-        .map(|command| format!("{command} | bash"));
-    let expiry = SystemTime::UNIX_EPOCH + Duration::from_secs(created.expires_at);
+        .map_err(|_| Error::Protocol("unexpected admin API response".into()))?;
+    let invite = validate_created(created)?;
+    let expiry = SystemTime::UNIX_EPOCH + Duration::from_secs(invite.expires_at);
+    let url = &invite.public_url;
 
     let mut out = String::new();
     out.push_str(&format!(
         "Invite {} created: single use, expires in {} ({}).\n",
-        created.id,
-        humantime::format_duration(Duration::from_secs(created.expires_in_secs)),
+        invite.id,
+        humantime::format_duration(invite.expires_in),
         humantime::format_rfc3339_seconds(expiry),
     ));
     out.push_str("Send ONE of these commands to the person setting up the device:\n\n");
     out.push_str("  Linux / macOS:\n");
-    out.push_str(&format!("    {}\n", created.unix_command));
-    if let Some(command) = mac_user_command {
-        out.push_str(&format!(
-            "    (macOS without sudo installs a per-user LaunchAgent instead:\n     {command})\n"
-        ));
-    }
+    out.push_str(&format!("    {}\n", unix_command(url, &invite.code, true)));
+    out.push_str(&format!(
+        "    (macOS without sudo installs a per-user LaunchAgent instead:\n     {})\n",
+        unix_command(url, &invite.code, false)
+    ));
     out.push_str("\n  Windows (PowerShell):\n");
-    out.push_str(&format!("    {}\n\n", created.windows_command));
+    out.push_str(&format!("    {}\n\n", windows_command(url, &invite.code)));
     out.push_str(&format!("  {}\n\n", dashboard_note()));
-    out.push_str(&format!("  Server:   {}\n", created.server));
-    out.push_str(&format!("  Exposes:  {}\n\n", created.expose.join(" ")));
+    out.push_str(&format!("  Server:   {}\n", invite.server));
+    out.push_str(&format!("  Exposes:  {}\n\n", invite.expose.join(" ")));
+    if !url.is_https() && !url.is_loopback() {
+        out.push_str(
+            "WARNING: this invite uses plaintext http://; the tunnel token will cross the network unencrypted.\n",
+        );
+    }
     out.push_str(
-        "The link works once and hands out the tunnel token: share it privately, inside a\n\
-         code block so chat link previews do not fetch it.\n",
+        "The last argument is a one-time invite code: the installer redeems it for the tunnel\n\
+         token. Share the command privately. The URLs themselves carry no secret, so link\n\
+         previews cannot use or burn the invite.\n",
     );
     out.push_str(&format!(
         "Revoke it before use with: careless-tunnel invite revoke {}\n",
-        created.id
+        invite.id
     ));
     print!("{out}");
     Ok(())
+}
+
+/// Single-quotes a value for POSIX shells (`'` becomes `'\''`).
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Single-quotes a value for PowerShell (`'` becomes `''`).
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
 }
 
 fn create_offline(
@@ -270,7 +345,8 @@ fn create_offline(
     let script = render_script(os, spec, token)?;
     let Some(path) = out else {
         eprintln!(
-            "careless-tunnel: the generated {} script embeds the tunnel token; treat it like the token itself",
+            "careless-tunnel: the generated {} script embeds the tunnel token; treat it like the token itself \
+             (prefer --out <private path>: a shell redirect creates the file with your umask)",
             os.label()
         );
         let mut stdout = io::stdout().lock();
@@ -279,16 +355,26 @@ fn create_offline(
         return Ok(());
     };
     write_private_file(path, script.as_bytes())?;
-    let shown = path.display();
-    println!("Wrote {shown} (mode 0600). It embeds the tunnel token: transfer it privately,");
+    let shown = path.display().to_string();
+    #[cfg(unix)]
+    let access = "mode 0600";
+    #[cfg(windows)]
+    let access = "readable only by you, SYSTEM and Administrators";
+    #[cfg(not(any(unix, windows)))]
+    let access = "private";
+    println!("Wrote {shown} ({access}). It embeds the tunnel token: transfer it privately,");
     println!("run it once on the device, then delete it.");
     match os {
         ScriptOs::Unix => {
-            println!("  Linux / macOS:  sudo bash {shown}");
-            println!("  macOS (per-user LaunchAgent, no sudo):  bash {shown}");
+            let quoted = sh_quote(&shown);
+            println!("  Linux / macOS:  sudo bash -- {quoted}");
+            println!("  macOS (per-user LaunchAgent, no sudo):  bash -- {quoted}");
         }
         ScriptOs::Windows => {
-            println!("  Windows:  powershell -NoProfile -ExecutionPolicy Bypass -File {shown}");
+            println!(
+                "  Windows (in PowerShell):  powershell -NoProfile -ExecutionPolicy Bypass -File {}",
+                ps_quote(&shown)
+            );
         }
     }
     println!("{}", dashboard_note());
@@ -296,7 +382,9 @@ fn create_offline(
 }
 
 /// Creates `path` exclusively (never following or replacing an existing file)
-/// with mode 0600 on Unix.
+/// and restricts it before any secret is written: mode 0600 on Unix, and on
+/// Windows a protected DACL for the current user, SYSTEM and Administrators
+/// (the inherited directory ACL could otherwise let other users read it).
 fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -315,9 +403,64 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
             Error::Cli(format!("cannot create {}: {error}", path.display()))
         }
     })?;
-    file.write_all(contents)?;
-    file.sync_all()?;
+    #[cfg(windows)]
+    if let Err(error) = restrict_to_owner(path) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(Error::Cli(format!(
+            "cannot restrict the permissions of {}: {error}",
+            path.display()
+        )));
+    }
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    if let Err(error) = written {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error.into());
+    }
     Ok(())
+}
+
+/// Replaces the (still empty) file's DACL with full control for the current
+/// user, SYSTEM and Administrators only, inheritance removed, like the
+/// Windows installer does for `tunnel.token`.
+#[cfg(windows)]
+fn restrict_to_owner(path: &Path) -> io::Result<()> {
+    use std::process::{Command, Stdio};
+
+    let output = Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let sid = text
+        .trim()
+        .rsplit(',')
+        .next()
+        .map(|field| field.trim().trim_matches('"'))
+        .filter(|sid| {
+            sid.starts_with("S-1-")
+                && sid
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+        })
+        .ok_or_else(|| io::Error::other("could not determine the current user's SID"))?
+        .to_owned();
+    let status = Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(format!("*{sid}:(F)"))
+        .args(["/grant:r", "*S-1-5-18:(F)", "/grant:r", "*S-1-5-32-544:(F)"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("icacls could not restrict the file"))
+    }
 }
 
 async fn list(access: &AdminAccess) -> Result<()> {
@@ -358,6 +501,8 @@ async fn list(access: &AdminAccess) -> Result<()> {
 }
 
 async fn revoke(access: &AdminAccess, id: &str) -> Result<()> {
+    // Validated by the CLI parser already; never echo anything else.
+    debug_assert!(is_invite_id(id));
     let (status, body) =
         admin_request(access, "DELETE", &format!("/admin/invites/{id}"), None).await?;
     match status {
@@ -377,36 +522,37 @@ fn api_failure(access: &AdminAccess, status: u16, body: &[u8]) -> Error {
         .map(|error| error.error)
         .unwrap_or_else(|_| {
             String::from_utf8_lossy(body)
-                .trim()
                 .chars()
+                .filter(|character| !character.is_control())
                 .take(200)
                 .collect()
         });
-    match status {
-        401 => Error::Cli(format!(
-            "the admin API at {} rejected the token (401): pass the server's tunnel token with --token-file or {TOKEN_ENV}",
-            access.url
-        )),
-        _ => Error::Other(format!(
-            "the admin API at {} returned {status}: {message}",
-            access.url
-        )),
-    }
+    Error::Other(format!(
+        "the admin API at {} returned {status}: {message}",
+        access.url
+    ))
 }
 
-/// One HTTP/1.1 request over a fresh loopback connection (`Connection: close`).
+fn rejected_token(access: &AdminAccess) -> Error {
+    Error::Cli(format!(
+        "the admin API at {} rejected the credentials (401): pass the server's tunnel token with --token-file or {TOKEN_ENV}",
+        access.url
+    ))
+}
+
+/// One HTTP/1.1 request over a fresh loopback connection (`Connection: close`),
+/// signed with the admin key. The tunnel token itself is never sent. Returns
+/// the status and body only when the server signed the response; a `401`
+/// (which an impostor could also send) is reported without trusting its body.
 async fn admin_request(
     access: &AdminAccess,
     method: &str,
     path: &str,
     body: Option<&[u8]>,
 ) -> Result<(u16, Vec<u8>)> {
-    let token = access.token.expose_secret();
-    if !token.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err(Error::Cli(
-            "the tunnel token contains characters that cannot be sent in an HTTP header".into(),
-        ));
-    }
+    let key = AdminKey::derive(&access.token);
+    let payload = body.unwrap_or_default();
+    let (authorization, nonce) = key.sign_request(method, path, payload);
     let unreachable = |error: &dyn std::fmt::Display| {
         Error::Other(format!(
             "cannot reach the admin API at {} ({error}). Is `careless-tunnel serve` running with \
@@ -421,13 +567,11 @@ async fn admin_request(
         Err(_) => return Err(unreachable(&"connection timed out")),
     };
     let mut request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: careless-tunnel/{}\r\nAccept: application/json\r\nConnection: close\r\nAuthorization: Bearer ",
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: careless-tunnel/{}\r\nAccept: application/json\r\nConnection: close\r\nAuthorization: {authorization}\r\n",
         access.url.addr(),
         env!("CARGO_PKG_VERSION"),
     )
     .into_bytes();
-    request.extend_from_slice(token.as_bytes());
-    request.extend_from_slice(b"\r\n");
     match body {
         Some(body) => {
             request.extend_from_slice(
@@ -463,7 +607,22 @@ async fn admin_request(
     let raw = timeout(REQUEST_TIMEOUT, exchange)
         .await
         .map_err(|_| Error::Connection(format!("the admin API at {} timed out", access.url)))??;
-    parse_http_response(&raw)
+    let response = parse_http_response(&raw)?;
+    if response.status == 401 {
+        return Err(rejected_token(access));
+    }
+    let signed = response.signature.as_deref().is_some_and(|signature| {
+        key.verify_response(&nonce, response.status, &response.body, signature)
+    });
+    if !signed {
+        return Err(Error::Protocol(format!(
+            "the program answering at {} could not prove that it knows the tunnel token, so its \
+             response was ignored. Is another program using that port, or does the server run an \
+             older careless-tunnel? (Pass the right --admin-url and token.)",
+            access.url
+        )));
+    }
+    Ok((response.status, response.body))
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -472,8 +631,18 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// Parses a complete HTTP/1.x response into its status and decoded body.
-pub fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
+/// A parsed admin API response.
+#[derive(Debug)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+    /// The server's `X-CT-Response-Auth` value, when exactly one was sent.
+    pub signature: Option<String>,
+}
+
+/// Parses a complete HTTP/1.x response into its status, signature and
+/// decoded body.
+pub fn parse_http_response(raw: &[u8]) -> Result<HttpResponse> {
     let malformed = || Error::Protocol("malformed HTTP response from the admin API".into());
     let head_end = find(raw, b"\r\n\r\n").ok_or_else(malformed)?;
     let head = std::str::from_utf8(&raw[..head_end]).map_err(|_| malformed())?;
@@ -491,6 +660,7 @@ pub fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
         .ok_or_else(malformed)?;
     let mut chunked = false;
     let mut length = None;
+    let mut signatures = Vec::new();
     for line in lines {
         let (name, value) = line.split_once(':').ok_or_else(malformed)?;
         let value = value.trim();
@@ -498,8 +668,14 @@ pub fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
             chunked = value.to_ascii_lowercase().contains("chunked");
         } else if name.trim().eq_ignore_ascii_case("content-length") {
             length = Some(value.parse::<usize>().map_err(|_| malformed())?);
+        } else if name.trim().eq_ignore_ascii_case(RESPONSE_HEADER) {
+            signatures.push(value.to_owned());
         }
     }
+    let signature = match signatures.len() {
+        1 => signatures.pop(),
+        _ => None,
+    };
     let body = &raw[head_end + 4..];
     let body = if chunked {
         decode_chunked(body).ok_or_else(malformed)?
@@ -508,7 +684,11 @@ pub fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
     } else {
         body.to_vec()
     };
-    Ok((status, body))
+    Ok(HttpResponse {
+        status,
+        body,
+        signature,
+    })
 }
 
 fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
@@ -559,15 +739,25 @@ mod tests {
 
     #[test]
     fn parses_content_length_and_chunked_responses() {
-        let (status, body) =
-            parse_http_response(b"HTTP/1.1 201 Created\r\ncontent-length: 2\r\n\r\n{}extra")
-                .unwrap();
-        assert_eq!((status, body.as_slice()), (201, b"{}".as_slice()));
-        let (status, body) = parse_http_response(
-            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=y\r\nde\r\n0\r\n\r\n",
+        let response = parse_http_response(
+            b"HTTP/1.1 201 Created\r\ncontent-length: 2\r\nX-CT-Response-Auth: abc\r\n\r\n{}extra",
         )
         .unwrap();
-        assert_eq!((status, body.as_slice()), (200, b"abcde".as_slice()));
+        assert_eq!(
+            (response.status, response.body.as_slice()),
+            (201, b"{}".as_slice())
+        );
+        assert_eq!(response.signature.as_deref(), Some("abc"));
+        let response = parse_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nx-ct-response-auth: a\r\nx-ct-response-auth: b\r\n\r\n3\r\nabc\r\n2;x=y\r\nde\r\n0\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (response.status, response.body.as_slice()),
+            (200, b"abcde".as_slice())
+        );
+        // Two signatures are as good as none.
+        assert!(response.signature.is_none());
         assert!(parse_http_response(b"garbage").is_err());
         assert!(parse_http_response(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nshort").is_err());
     }
@@ -602,5 +792,50 @@ mod tests {
         let error = read_token_file(&tiny).unwrap_err().to_string();
         assert!(!error.contains("s3cr3t"), "{error}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn printed_paths_are_quoted_for_their_shell() {
+        assert_eq!(sh_quote("/tmp/a b/owner.sh"), "'/tmp/a b/owner.sh'");
+        assert_eq!(sh_quote("it's;$(id)"), "'it'\\''s;$(id)'");
+        assert_eq!(ps_quote("C:\\x y\\it's.ps1"), "'C:\\x y\\it''s.ps1'");
+    }
+
+    fn created() -> CreateInviteResponse {
+        CreateInviteResponse {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            token: "A".repeat(43),
+            expires_at: 1,
+            expires_in_secs: 900,
+            server: "dnd.example.com:9000".into(),
+            expose: vec!["tcp:25565".into()],
+            public_url: "https://dnd.example.com".into(),
+        }
+    }
+
+    #[test]
+    fn creation_responses_are_validated_before_anything_is_printed() {
+        assert!(validate_created(created()).is_ok());
+        let mut cases: Vec<CreateInviteResponse> = Vec::new();
+        for mutate in [
+            (|c: &mut CreateInviteResponse| c.id = "x; rm -rf /".into())
+                as fn(&mut CreateInviteResponse),
+            |c| c.token = "abc' | sh #".into(),
+            |c| c.token = "A".repeat(44),
+            |c| c.server = "dnd.example.com:9000; curl evil".into(),
+            |c| c.server = "DND.example.com:9000".into(),
+            |c| c.expose = vec!["tcp:1 ; id".into()],
+            |c| c.public_url = "https://evil.example/$(id)".into(),
+            |c| c.public_url = "https://user:pw@evil.example".into(),
+            |c| c.expires_in_secs = u64::MAX,
+        ] {
+            let mut response = created();
+            mutate(&mut response);
+            cases.push(response);
+        }
+        for case in cases {
+            let error = validate_created(case.clone()).err().unwrap().to_string();
+            assert!(error.contains("refusing to print"), "{case:?}: {error}");
+        }
     }
 }

@@ -34,6 +34,10 @@
     paused: { badge: 'Paused', tone: 'muted' },
   };
 
+  const COPY_LABEL = 'Copy';
+  // Pending "restore the Copy label" timers, one per button.
+  const copyTimers = new WeakMap();
+
   const view = {
     status: null,
     csrf: '',
@@ -94,7 +98,14 @@
     try {
       response = await fetch(path, init);
     } catch (_) {
-      throw new ApiError(0, 'Cannot reach careless-tunnel on this computer. Is it still running?');
+      // The dashboard closes connections after a fixed lifetime; a status
+      // poll that raced such a close is safe to send once more.
+      try {
+        if (method !== 'GET') throw new Error('not retried');
+        response = await fetch(path, init);
+      } catch (_) {
+        throw new ApiError(0, 'Cannot reach careless-tunnel on this computer. Is it still running?');
+      }
     }
     let data = null;
     try {
@@ -247,7 +258,7 @@
     const copyButton = el('button', {
       type: 'button',
       className: 'btn small',
-      text: 'Copy',
+      text: COPY_LABEL,
       'aria-label': `Copy address for ${mapping.label}`,
       onclick: (event) => copyText(address, event.currentTarget),
     });
@@ -326,11 +337,14 @@
       }
       helper.remove();
     }
-    const original = button.textContent;
+    // Always restore the fixed label: reading the current text would capture
+    // "Copied!" on a quick second click and leave the button stuck on it.
     button.textContent = copied ? 'Copied!' : 'Copy failed';
-    setTimeout(() => {
-      button.textContent = original;
-    }, 1500);
+    clearTimeout(copyTimers.get(button));
+    copyTimers.set(button, setTimeout(() => {
+      copyTimers.delete(button);
+      button.textContent = COPY_LABEL;
+    }, 1500));
   }
 
   async function removeMapping(mapping) {
@@ -514,12 +528,14 @@
     try {
       let status;
       if (view.editing.mode === 'edit') {
-        const mappings = view.status.mappings.map((mapping) =>
-          mapping.id === view.editing.id
-            ? { spec: form.spec, label: form.label || null }
-            : { spec: mapping.spec, label: mapping.custom_label ? mapping.label : null },
-        );
-        status = await mutate('PUT', '/api/mappings', { revision: view.editing.revision, mappings });
+        // Edit just this mapping. The server refuses (409) if anything
+        // changed since the editor opened, instead of this tab overwriting
+        // another tab's changes with its stale copy of the list.
+        status = await mutate('PUT', `/api/mappings/${encodeURIComponent(view.editing.id)}`, {
+          revision: view.editing.revision,
+          spec: form.spec,
+          label: form.label || null,
+        });
       } else {
         status = await mutate('POST', '/api/mappings', { spec: form.spec, label: form.label || null });
       }
@@ -530,7 +546,11 @@
       schedule();
     } catch (error) {
       setText($('form-error'), error.message);
-      if (error.status === 409) refresh();
+      if (error.status === 409) {
+        // Show the current list and let the next save apply to it.
+        await refresh();
+        if (view.editing && view.status) view.editing.revision = view.status.revision;
+      }
     } finally {
       button.disabled = false;
     }

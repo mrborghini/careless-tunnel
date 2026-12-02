@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # Hermetic tests for install.sh. Every system tool the installer may touch
-# (systemctl, useradd, userdel, ufw, caddy, nginx, certbot, id) is mocked, and
-# all writes happen below CARELESS_INSTALL_ROOT inside a temporary directory.
-# Runs with macOS /bin/bash 3.2 and Linux bash 5, bsdtar and GNU tar.
+# (systemctl, useradd, userdel, ufw, caddy, nginx, certbot, id, chown) is
+# mocked, and all writes happen below CARELESS_INSTALL_ROOT inside a temporary
+# directory. Runs with macOS /bin/bash 3.2 and Linux bash 5, bsdtar and GNU tar.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALLER="${REPO_ROOT}/install.sh"
@@ -107,13 +107,25 @@ MOCK_SRC="${WORK_DIR}/mock-src"
 MOCK_LOG="${WORK_DIR}/mock-calls.log"
 mkdir -p "${MOCK_SRC}"
 
-for tool in systemctl useradd userdel ufw; do
+for tool in useradd userdel ufw chown; do
   cat > "${MOCK_SRC}/${tool}" <<EOF
 #!/usr/bin/env bash
 printf '${tool} %s\n' "\$*" >> "\${CARELESS_TEST_LOG}"
 exit 0
 EOF
 done
+
+# Restarting the owner reports the dashboard like the real owner does, when a
+# test asks for it with CARELESS_TEST_DASHBOARD_URL (a URL or `headless`).
+cat > "${MOCK_SRC}/systemctl" <<'EOF'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >> "${CARELESS_TEST_LOG}"
+if [[ "$*" == "restart careless-tunnel-owner" && -n "${CARELESS_TEST_DASHBOARD_URL:-}" ]]; then
+  mkdir -p "${CARELESS_INSTALL_ROOT}/var/lib/careless-tunnel"
+  printf '%s\n' "${CARELESS_TEST_DASHBOARD_URL}" > "${CARELESS_INSTALL_ROOT}/var/lib/careless-tunnel/dashboard.url"
+fi
+exit 0
+EOF
 
 cat > "${MOCK_SRC}/caddy" <<'EOF'
 #!/usr/bin/env bash
@@ -124,16 +136,38 @@ fi
 exit 0
 EOF
 
+# `nginx -t` snapshots the managed config it validates (one file per call).
 cat > "${MOCK_SRC}/nginx" <<'EOF'
 #!/usr/bin/env bash
 printf 'nginx %s\n' "$*" >> "${CARELESS_TEST_LOG}"
+conf="${CARELESS_INSTALL_ROOT}/etc/nginx/conf.d/careless-tunnel.conf"
+if [[ "$*" == "-t" && -n "${CARELESS_TEST_NGINX_SNAPSHOTS:-}" && -f "${conf}" ]]; then
+  mkdir -p "${CARELESS_TEST_NGINX_SNAPSHOTS}"
+  count="$(find "${CARELESS_TEST_NGINX_SNAPSHOTS}" -type f | wc -l | tr -d ' ')"
+  cp "${conf}" "${CARELESS_TEST_NGINX_SNAPSHOTS}/$((count + 1)).conf"
+fi
 exit "${CARELESS_TEST_NGINX_RC:-0}"
 EOF
 
+# `certbot certonly --cert-name <host>` issues a fake certificate unless the
+# test makes it fail (CARELESS_TEST_CERTBOT_RC) or lie (..._NO_CERT).
 cat > "${MOCK_SRC}/certbot" <<'EOF'
 #!/usr/bin/env bash
 printf 'certbot %s\n' "$*" >> "${CARELESS_TEST_LOG}"
-exit "${CARELESS_TEST_CERTBOT_RC:-0}"
+rc="${CARELESS_TEST_CERTBOT_RC:-0}"
+if [[ "${rc}" == "0" && "${CARELESS_TEST_CERTBOT_NO_CERT:-0}" != "1" ]]; then
+  prev=""
+  for arg in "$@"; do
+    if [[ "${prev}" == "--cert-name" ]]; then
+      live="${CARELESS_INSTALL_ROOT}/etc/letsencrypt/live/${arg}"
+      mkdir -p "${live}"
+      printf 'cert\n' > "${live}/fullchain.pem"
+      printf 'key\n' > "${live}/privkey.pem"
+    fi
+    prev="${arg}"
+  done
+fi
+exit "${rc}"
 EOF
 
 # `id careless-tunnel` reports the service user as present only when asked to;
@@ -166,10 +200,12 @@ make_mock_dir "${MOCK_BASE}" systemctl useradd userdel ufw id
 make_mock_dir "${MOCK_CADDY}" systemctl useradd userdel ufw id caddy
 make_mock_dir "${MOCK_NGINX}" systemctl useradd userdel ufw id nginx certbot
 make_mock_dir "${MOCK_NGINX_NO_CERTBOT}" systemctl useradd userdel ufw id nginx
+MOCK_CHOWN="${WORK_DIR}/mock-chown"
+make_mock_dir "${MOCK_CHOWN}" systemctl useradd userdel ufw id chown
 
 # ---------------------------------------------------------------------------
 # Release fixtures
-TAG="v0.2.1"
+TAG="v0.3.0"
 TARGET="x86_64-unknown-linux-gnu"
 PKG_NAME="careless-tunnel-${TAG}-${TARGET}"
 ARCHIVE_NAME="${PKG_NAME}.tar.gz"
@@ -186,26 +222,29 @@ if [[ "${1:-}" == "generate-token" ]]; then
   printf '\n'
   exit 0
 fi
-printf 'careless-tunnel 0.2.1\n'
+printf 'careless-tunnel 0.3.0\n'
 EOF
   chmod 0755 "${stage_root}/${pkg}/careless-tunnel"
   printf 'readme\n' > "${stage_root}/${pkg}/README.md"
   printf 'license\n' > "${stage_root}/${pkg}/LICENSE"
+  printf 'notices\n' > "${stage_root}/${pkg}/THIRD_PARTY_NOTICES.txt"
 }
 
-# publish_release <release-dir> <archive> [extra SHA256SUMS lines file]
+# publish_release <release-dir> <archive> [extra SHA256SUMS lines file] [tag]
 # Creates both latest/download/ and download/<tag>/ trees.
 publish_release() {
   local dir="$1"
   local archive="$2"
   local extra="${3:-}"
+  local tag="${4:-${TAG}}"
+  local archive_name="careless-tunnel-${tag}-${TARGET}.tar.gz"
   local sha
   sha="$(compute_sha256 "${archive}")"
   local sub
-  for sub in "latest/download" "download/${TAG}"; do
+  for sub in "latest/download" "download/${tag}"; do
     mkdir -p "${dir}/${sub}"
-    cp "${archive}" "${dir}/${sub}/${ARCHIVE_NAME}"
-    printf '%s  ./%s\n' "${sha}" "${ARCHIVE_NAME}" > "${dir}/${sub}/SHA256SUMS"
+    cp "${archive}" "${dir}/${sub}/${archive_name}"
+    printf '%s  ./%s\n' "${sha}" "${archive_name}" > "${dir}/${sub}/SHA256SUMS"
     if [[ -n "${extra}" ]]; then
       cat "${extra}" >> "${dir}/${sub}/SHA256SUMS"
     fi
@@ -239,7 +278,7 @@ printf '%s\n' "${DUP_LINE}" >> "${DUP_DIR}/download/${TAG}/SHA256SUMS"
 
 # Latest manifest listing two versions for the same target.
 TWO_VERSIONS_EXTRA="${WORK_DIR}/two-versions.txt"
-printf '%s  ./careless-tunnel-v0.2.2-%s.tar.gz\n' "$(printf '%064d' 0)" "${TARGET}" > "${TWO_VERSIONS_EXTRA}"
+printf '%s  ./careless-tunnel-v0.3.1-%s.tar.gz\n' "$(printf '%064d' 0)" "${TARGET}" > "${TWO_VERSIONS_EXTRA}"
 TWO_DIR="${WORK_DIR}/two-version-releases"
 publish_release "${TWO_DIR}" "${GOOD_ARCHIVE}" "${TWO_VERSIONS_EXTRA}"
 
@@ -270,7 +309,39 @@ tar -C "${EXTRA_STAGE}" -czf "${EXTRA_ARCHIVE}" "${PKG_NAME}"
 EXTRA_DIR="${WORK_DIR}/extra-releases"
 publish_release "${EXTRA_DIR}" "${EXTRA_ARCHIVE}"
 
+# A hard link member (LICENSE linked to README.md).
+HARDLINK_STAGE="${WORK_DIR}/stage-hardlink"
+make_stage "${HARDLINK_STAGE}" "${PKG_NAME}"
+rm -f "${HARDLINK_STAGE}/${PKG_NAME}/LICENSE"
+ln "${HARDLINK_STAGE}/${PKG_NAME}/README.md" "${HARDLINK_STAGE}/${PKG_NAME}/LICENSE"
+HARDLINK_ARCHIVE="${WORK_DIR}/hardlink.tar.gz"
+tar -C "${HARDLINK_STAGE}" -czf "${HARDLINK_ARCHIVE}" "${PKG_NAME}"
+HARDLINK_DIR="${WORK_DIR}/hardlink-releases"
+publish_release "${HARDLINK_DIR}" "${HARDLINK_ARCHIVE}"
+
+# More members than the installer is willing to list.
+MANY_STAGE="${WORK_DIR}/stage-many"
+make_stage "${MANY_STAGE}" "${PKG_NAME}"
+for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+  printf 'x\n' > "${MANY_STAGE}/${PKG_NAME}/extra-${n}.txt"
+done
+MANY_ARCHIVE="${WORK_DIR}/many.tar.gz"
+tar -C "${MANY_STAGE}" -czf "${MANY_ARCHIVE}" "${PKG_NAME}"
+MANY_DIR="${WORK_DIR}/many-releases"
+publish_release "${MANY_DIR}" "${MANY_ARCHIVE}"
+
+# A release older than the owner role's --config support (v0.3.0).
+OLD_TAG="v0.2.1"
+OLD_PKG="careless-tunnel-${OLD_TAG}-${TARGET}"
+OLD_STAGE="${WORK_DIR}/stage-old"
+make_stage "${OLD_STAGE}" "${OLD_PKG}"
+OLD_ARCHIVE="${WORK_DIR}/old.tar.gz"
+tar -C "${OLD_STAGE}" -czf "${OLD_ARCHIVE}" "${OLD_PKG}"
+OLD_DIR="${WORK_DIR}/old-releases"
+publish_release "${OLD_DIR}" "${OLD_ARCHIVE}" "" "${OLD_TAG}"
+
 export CARELESS_SKIP_CHOWN=1
+export CARELESS_DASHBOARD_WAIT_SECS=0
 export CARELESS_ARCH="x86_64"
 export CARELESS_TEST_LOG="${MOCK_LOG}"
 unset CARELESS_TUNNEL_TOKEN GITHUB_TOKEN CARELESS_OS || true
@@ -348,8 +419,9 @@ expect_success "fresh server install succeeds"
 if [[ -x "${ROOT1}/usr/local/bin/careless-tunnel" ]]; then pass "binary installed and executable"; else fail "binary missing"; fi
 assert_eq "$(file_mode "${ROOT1}/usr/local/bin/careless-tunnel")" "755" "binary mode is 755"
 assert_eq "$(file_mode "${ROOT1}/etc/careless-tunnel")" "750" "config dir mode is 750"
-assert_eq "$(file_mode "${ROOT1}/etc/careless-tunnel/tunnel.env")" "640" "tunnel.env mode is 640"
+assert_eq "$(file_mode "${ROOT1}/etc/careless-tunnel/tunnel.env")" "600" "tunnel.env mode is 600 (root-only)"
 assert_absent "${ROOT1}/usr/local/bin/README.md" "only the binary member was extracted"
+assert_absent "${ROOT1}/usr/local/bin/THIRD_PARTY_NOTICES.txt" "notices member is accepted but not extracted"
 
 ENV1="$(cat "${ROOT1}/etc/careless-tunnel/tunnel.env")"
 TOKEN1="$(token_of "${ROOT1}/etc/careless-tunnel/tunnel.env")"
@@ -381,6 +453,7 @@ assert_contains "${OUT}" "domain:dnd.example.com:30000 tcp:25565" "owner command
 assert_contains "${OUT}" "--version ${TAG}" "owner command pins the resolved release tag"
 assert_contains "${OUT}" "releases/download/${TAG}/install.sh" "owner command uses the pinned installer URL"
 assert_contains "${OUT}" "NOT a" "notes that --domain is not an allowlist"
+assert_contains "${OUT}" "/etc/careless-tunnel/tunnel.env (0600 root:root)" "summary states the root-only token file mode"
 assert_not_contains "${OUT}" "--repo" "default repo is not repeated"
 assert_not_contains "${OUT}" "sudo CARELESS_TUNNEL_TOKEN=" "no inline token assignment in owner command"
 assert_token_hidden "${TOKEN1}" "fresh install" "${SERVER_UNIT1}"
@@ -412,9 +485,12 @@ assert_absent "${ROOT3}/etc/systemd/system/careless-tunnel-server.service" "tamp
 
 # ---------------------------------------------------------------------------
 printf 'Test 4: Upgrade preserves token and restarts; --rotate-token rotates and restarts\n'
+# An older installer left the token file group-readable (0640).
+chmod 0640 "${ROOT1}/etc/careless-tunnel/tunnel.env"
 run_install "${ROOT1}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server --domain dnd.example.com
 expect_success "upgrade succeeds"
 assert_eq "$(cat "${ROOT1}/etc/careless-tunnel/tunnel.env")" "${ENV1}" "upgrade preserves existing token"
+assert_eq "$(file_mode "${ROOT1}/etc/careless-tunnel/tunnel.env")" "600" "upgrade tightens a preserved 0640 token file to 0600"
 assert_contains "$(cat "${MOCK_LOG}")" "systemctl restart careless-tunnel-server" "upgrade restarts the running server"
 assert_contains "${OUT}" "existing token preserved" "upgrade reports preserved token"
 assert_token_hidden "${TOKEN1}" "upgrade" "${SERVER_UNIT1}"
@@ -441,12 +517,13 @@ run_install "${ROOT5}" "${RELEASE_DIR}" "${MOCK_BASE}" \
   --role owner --server dnd.example.com:9000 --expose "domain:dnd.example.com:30000 tcp:25565"
 expect_success "owner install succeeds"
 if [[ -x "${ROOT5}/usr/local/bin/careless-tunnel" ]]; then pass "owner binary installed"; else fail "owner binary missing"; fi
-assert_eq "$(file_mode "${ROOT5}/etc/careless-tunnel/tunnel.env")" "640" "owner tunnel.env mode is 640"
+assert_eq "$(file_mode "${ROOT5}/etc/careless-tunnel/tunnel.env")" "600" "owner tunnel.env mode is 600 (root-only)"
 assert_eq "$(cat "${ROOT5}/etc/careless-tunnel/tunnel.env")" "CARELESS_TUNNEL_TOKEN=${OWNER_TOKEN}" "owner token written accurately"
 OWNER_UNIT5="${ROOT5}/etc/systemd/system/careless-tunnel-owner.service"
 UNIT5="$(cat "${OWNER_UNIT5}")"
 assert_contains "${UNIT5}" "User=careless-tunnel" "owner unit runs as careless-tunnel user"
-assert_contains "${UNIT5}" "ExecStart=/usr/local/bin/careless-tunnel --server dnd.example.com:9000 --config /var/lib/careless-tunnel/mappings.json" "owner ExecStart includes domain and tcp specs"
+assert_contains "${UNIT5}" "ExecStart=/usr/local/bin/careless-tunnel --server dnd.example.com:9000 --config /var/lib/careless-tunnel/mappings.json" "owner ExecStart loads its mappings with --config (no specs on the command line)"
+assert_not_contains "${UNIT5}" "tcp:25565" "owner ExecStart carries no --expose specs"
 assert_contains "${UNIT5}" "StateDirectory=careless-tunnel" "owner unit declares StateDirectory"
 assert_contains "${UNIT5}" "--config /var/lib/careless-tunnel/mappings.json" "owner ExecStart passes --config mappings path"
 MAPPINGS5="$(cat "${ROOT5}/var/lib/careless-tunnel/mappings.json")"
@@ -459,9 +536,122 @@ assert_contains "${LOG5}" "systemctl enable careless-tunnel-owner" "owner servic
 assert_contains "${LOG5}" "systemctl restart careless-tunnel-owner" "owner service restarted"
 assert_contains "${LOG5}" "systemctl is-active --quiet careless-tunnel-owner" "owner service verified active"
 assert_contains "${OUT}" "careless-tunnel is installed and running" "owner completion message printed"
+assert_contains "${OUT}" "the dashboard has not confirmed it is up yet; if the page does not load, check: sudo journalctl -u careless-tunnel-owner -n 50" \
+  "an unconfirmed dashboard is called out"
 assert_token_hidden "${OWNER_TOKEN}" "owner install" "${OWNER_UNIT5}"
 
-printf 'Test 5b: Owner install with --token-file\n'
+printf 'Test 5a: Owner re-run keeps dashboard mappings; dashboard readiness banners\n'
+EDITED_MAPPINGS=$'{\n  "version": 1,\n  "mappings": [\n    {\n      "spec": "tcp:4000"\n    }\n  ]\n}'
+printf '%s\n' "${EDITED_MAPPINGS}" > "${ROOT5}/var/lib/careless-tunnel/mappings.json"
+RUN_ENV=(CARELESS_TUNNEL_TOKEN="${OWNER_TOKEN}" CARELESS_TEST_DASHBOARD_URL="http://127.0.0.1:24532")
+run_install "${ROOT5}" "${RELEASE_DIR}" "${MOCK_BASE}" \
+  --role owner --server dnd.example.com:9000 --expose "tcp:25565 udp:25565"
+expect_success "owner re-run succeeds"
+assert_eq "$(cat "${ROOT5}/var/lib/careless-tunnel/mappings.json")" "${EDITED_MAPPINGS}" "owner re-run keeps the dashboard-edited mappings"
+assert_contains "${OUT}" "kept your saved mappings" "owner re-run explains that --expose was not re-applied"
+EXPECTED_BANNER=$'================================================================\n  careless-tunnel is installed and running!\n\n  Open this URL in your browser to view & manage domains/ports:\n    http://127.0.0.1:24532\n================================================================'
+if [[ "${OUT}" == *"${EXPECTED_BANNER}" ]]; then
+  pass "confirmed default dashboard URL prints the unchanged banner last"
+else
+  printf '%s\n' "${OUT}" >&2
+  fail "confirmed default dashboard URL must end with the standard banner"
+fi
+assert_not_contains "${OUT}" "has not confirmed" "a confirmed dashboard prints no warning"
+
+RUN_ENV=(CARELESS_TEST_DASHBOARD_URL="http://127.0.0.1:24600")
+run_install "${ROOT5}" "${RELEASE_DIR}" "${MOCK_BASE}" \
+  --role owner --server dnd.example.com:9000 --expose "tcp:25565"
+expect_success "owner re-run with a reported dashboard port"
+assert_contains "${OUT}" $'Open this URL in your browser to view & manage domains/ports:\n    http://127.0.0.1:24600' "banner shows the URL the owner reported"
+assert_contains "${OUT}" "ssh -L 24600:127.0.0.1:24600" "SSH hint follows the reported port"
+assert_not_contains "${OUT}" "24532" "the default port is not shown when another one was reported"
+
+RUN_ENV=(CARELESS_TEST_DASHBOARD_URL="headless")
+run_install "${ROOT5}" "${RELEASE_DIR}" "${MOCK_BASE}" \
+  --role owner --server dnd.example.com:9000 --expose "tcp:25565"
+expect_success "owner re-run in headless mode"
+assert_contains "${OUT}" "runs headless" "headless owner gets the headless banner"
+assert_contains "${OUT}" "sudo journalctl -u careless-tunnel-owner -n 50" "headless banner points at the journal"
+assert_not_contains "${OUT}" "Open this URL" "headless owner is not sent to a dashboard URL"
+assert_not_contains "${OUT}" "ssh -L" "headless owner gets no SSH tunnel hint"
+
+# A stale report from an earlier start is removed before the restart.
+printf 'headless\n' > "${ROOT5}/var/lib/careless-tunnel/dashboard.url"
+run_install "${ROOT5}" "${RELEASE_DIR}" "${MOCK_BASE}" \
+  --role owner --server dnd.example.com:9000 --expose "tcp:25565"
+expect_success "owner re-run without a dashboard report"
+assert_not_contains "${OUT}" "runs headless" "a stale dashboard report is ignored"
+assert_contains "${OUT}" "has not confirmed it is up yet" "missing report prints the note"
+assert_contains "${OUT}" "    http://127.0.0.1:24532" "missing report falls back to the default URL"
+
+for bad_url in "http://203.0.113.5:24532" "https://127.0.0.1:24532" "http://127.0.0.1:24532/x?token=abc"; do
+  RUN_ENV=(CARELESS_TEST_DASHBOARD_URL="${bad_url}")
+  run_install "${ROOT5}" "${RELEASE_DIR}" "${MOCK_BASE}" \
+    --role owner --server dnd.example.com:9000 --expose "tcp:25565"
+  expect_success "owner re-run with a non-loopback dashboard report (${bad_url})"
+  assert_not_contains "${OUT}" "${bad_url}" "a non-loopback dashboard report is never printed (${bad_url})"
+  assert_contains "${OUT}" "has not confirmed it is up yet" "a rejected dashboard report counts as unconfirmed (${bad_url})"
+done
+
+printf 'Test 5b: Owner uninstall keeps the mappings; --purge removes them\n'
+run_install "${ROOT5}" "${RELEASE_DIR}" "${MOCK_BASE}" --role owner --uninstall
+expect_success "owner uninstall succeeds"
+assert_absent "${OWNER_UNIT5}" "owner uninstall removed the unit"
+assert_exists "${ROOT5}/var/lib/careless-tunnel/mappings.json" "plain --uninstall keeps /var/lib/careless-tunnel"
+assert_contains "${OUT}" "pass --purge to remove them" "uninstall explains how to remove the mappings"
+run_install "${ROOT5}" "${RELEASE_DIR}" "${MOCK_BASE}" --role owner --purge
+expect_success "owner purge succeeds"
+assert_absent "${ROOT5}/var/lib/careless-tunnel" "--role owner --purge removes /var/lib/careless-tunnel"
+assert_absent "${ROOT5}/etc/careless-tunnel" "--role owner --purge removes the token as the last role"
+
+printf 'Test 5c: Ownership handover of the owner state (any systemd version)\n'
+ROOT5D="${WORK_DIR}/root5d"
+RUN_ENV=(CARELESS_TUNNEL_TOKEN="${OWNER_TOKEN}" CARELESS_SKIP_CHOWN=0 CARELESS_TEST_USER_EXISTS=1)
+run_install "${ROOT5D}" "${RELEASE_DIR}" "${MOCK_CHOWN}" \
+  --role owner --server dnd.example.com:9000 --expose "tcp:25565"
+expect_success "owner install with chown succeeds"
+STATE5D="${ROOT5D}/var/lib/careless-tunnel"
+assert_eq "$(file_mode "${STATE5D}/mappings.json")" "600" "mappings.json is 0600"
+assert_eq "$(file_mode "${STATE5D}")" "700" "state dir is 0700"
+assert_eq "$(file_mode "${ROOT5D}/etc/careless-tunnel/tunnel.env")" "600" "token file is 0600"
+CHOWN_ROOT_STATE="$(line_of "chown -h root:root ${STATE5D}" "${MOCK_LOG}")"
+CHOWN_TMP_MAPPINGS="$(line_of "chown -h careless-tunnel:careless-tunnel ${STATE5D}/.mappings.json.tmp." "${MOCK_LOG}")"
+CHOWN_USER_STATE="$(grep -nxF -- "chown -h careless-tunnel:careless-tunnel ${STATE5D}" "${MOCK_LOG}" | head -n 1 | cut -d: -f1)"
+if (( CHOWN_ROOT_STATE > 0 && CHOWN_TMP_MAPPINGS > CHOWN_ROOT_STATE && ${CHOWN_USER_STATE:-0} > CHOWN_TMP_MAPPINGS )); then
+  pass "state dir reclaimed by root, staged mappings handed over, then the dir handed over"
+else
+  cat "${MOCK_LOG}" >&2
+  fail "unexpected chown order (${CHOWN_ROOT_STATE}, ${CHOWN_TMP_MAPPINGS}, ${CHOWN_USER_STATE:-0})"
+fi
+assert_contains "$(cat "${MOCK_LOG}")" "chown -h root:root ${ROOT5D}/etc/careless-tunnel/.tunnel.env.tmp." "token file is owned by root:root"
+assert_not_contains "$(cat "${MOCK_LOG}")" "chown root" "chown is never run without -h"
+
+ROOT5E="${WORK_DIR}/root5e"
+mkdir -p "${ROOT5E}/var/lib" "${WORK_DIR}/elsewhere"
+ln -s "${WORK_DIR}/elsewhere" "${ROOT5E}/var/lib/careless-tunnel"
+RUN_ENV=(CARELESS_TUNNEL_TOKEN="${OWNER_TOKEN}")
+run_install "${ROOT5E}" "${RELEASE_DIR}" "${MOCK_BASE}" \
+  --role owner --server dnd.example.com:9000 --expose "tcp:25565"
+expect_failure "symlinked owner state dir is refused"
+assert_contains "${ERR}" "is a symbolic link" "symlinked state dir is explained"
+assert_absent "${WORK_DIR}/elsewhere/mappings.json" "nothing written through the symlink"
+
+printf 'Test 5d: The owner role refuses releases older than v0.3.0\n'
+ROOT5F="${WORK_DIR}/root5f"
+RUN_ENV=(CARELESS_TUNNEL_TOKEN="${OWNER_TOKEN}")
+run_install "${ROOT5F}" "${OLD_DIR}" "${MOCK_BASE}" \
+  --role owner --server dnd.example.com:9000 --expose "tcp:25565"
+expect_failure "owner refuses latest = v0.2.1"
+assert_contains "${ERR}" "needs careless-tunnel v0.3.0 or newer" "old owner release refusal is explained"
+assert_absent "${ROOT5F}/usr/local/bin/careless-tunnel" "old owner release installed nothing"
+RUN_ENV=(CARELESS_TUNNEL_TOKEN="${OWNER_TOKEN}")
+run_install "${ROOT5F}" "${OLD_DIR}" "${MOCK_BASE}" \
+  --role owner --server dnd.example.com:9000 --expose "tcp:25565" --version v0.2.1 --dry-run
+expect_failure "owner dry-run refuses a pinned v0.2.1"
+run_install "${ROOT5F}" "${OLD_DIR}" "${MOCK_BASE}" --role server
+expect_success "the server role still installs v0.2.1"
+
+printf 'Test 5e: Owner install with --token-file\n'
 ROOT5B="${WORK_DIR}/root5b"
 TOKEN_FILE_5B="${WORK_DIR}/owner.token"
 FILE_TOKEN="zyxwvutsrqponmlkjihgfedcba9876543210-_.~+/="
@@ -636,12 +826,12 @@ assert_not_contains "${OUT}" "domain:" "HTTP-only server does not print domain:"
 # ---------------------------------------------------------------------------
 printf 'Test 9: Exact release resolution and archive inspection\n'
 ROOT9="${WORK_DIR}/root9"
-run_install "${ROOT9}" "${PINNED_DIR}" "${MOCK_BASE}" --role server --version v0.2.1
-expect_success "pinned --version v0.2.1 installs from the tag URL"
+run_install "${ROOT9}" "${PINNED_DIR}" "${MOCK_BASE}" --role server --version "${TAG}"
+expect_success "pinned --version ${TAG} installs from the tag URL"
 assert_exists "${ROOT9}/usr/local/bin/careless-tunnel" "pinned install placed the binary"
-run_install "${ROOT9}" "${PINNED_DIR}" "${MOCK_BASE}" --role server --version 0.2.1
-expect_success "pinned --version without v prefix resolves to v0.2.1"
-run_install "${ROOT9}" "${PINNED_DIR}" "${MOCK_BASE}" --role server --version v0.2.2
+run_install "${ROOT9}" "${PINNED_DIR}" "${MOCK_BASE}" --role server --version "${TAG#v}"
+expect_success "pinned --version without v prefix resolves to ${TAG}"
+run_install "${ROOT9}" "${PINNED_DIR}" "${MOCK_BASE}" --role server --version v0.3.1
 expect_failure "missing pinned release fails"
 
 check_rejected_release() {
@@ -655,11 +845,13 @@ check_rejected_release() {
   assert_contains "${ERR}" "${needle}" "${label} explains the refusal"
   assert_absent "${root}/usr/local/bin/careless-tunnel" "${label} installed nothing"
 }
-check_rejected_release "duplicate manifest entry" "${DUP_DIR}" "exactly one SHA256SUMS entry" --version v0.2.1
+check_rejected_release "duplicate manifest entry" "${DUP_DIR}" "exactly one SHA256SUMS entry" --version "${TAG}"
 check_rejected_release "two latest versions" "${TWO_DIR}" "Expected exactly one"
 check_rejected_release "symlink binary member" "${SYMLINK_DIR}" "Refusing to install"
 check_rejected_release "dotdot member" "${DOTDOT_DIR}" "Refusing to install"
 check_rejected_release "unexpected extra member" "${EXTRA_DIR}" "unexpected member"
+check_rejected_release "hard link member" "${HARDLINK_DIR}" "has an unsupported type"
+check_rejected_release "too many members" "${MANY_DIR}" "too many members"
 
 # ---------------------------------------------------------------------------
 printf 'Test 10: --https-proxy with Caddy\n'
@@ -682,10 +874,11 @@ assert_contains "${OUT}" "--expose \"tcp:30000\"" "owner command exposes the pro
 assert_not_contains "${OUT}" "tcp:25565" "owner command has no hardcoded tcp:25565 in proxy mode"
 assert_contains "${OUT}" "--server dnd.example.com:9000" "proxy owner command targets the proxy host"
 CADDY10="$(cat "${SNIPPET10}")"
-assert_contains "${CADDY10}" "handle /_ct/install/* {" "Caddy routes /_ct/install/ separately"
+assert_contains "${CADDY10}" "handle /_ct/* {" "Caddy routes /_ct/ (bootstrap scripts and redeem) separately"
+assert_not_contains "${CADDY10}" "/_ct/install/" "Caddy no longer routes the removed /_ct/install/ path"
 assert_contains "${CADDY10}" "reverse_proxy 127.0.0.1:9002 {" "Caddy invite route targets --invite-bind"
 assert_contains "${CADDY10}" "flush_interval -1" "Caddy invite route disables response buffering"
-INVITE_ROUTE10="$(line_of "handle /_ct/install/*" "${SNIPPET10}")"
+INVITE_ROUTE10="$(line_of "handle /_ct/*" "${SNIPPET10}")"
 DEFAULT_ROUTE10="$(line_of "reverse_proxy 127.0.0.1:30000" "${SNIPPET10}")"
 if (( INVITE_ROUTE10 > 0 && INVITE_ROUTE10 < DEFAULT_ROUTE10 )); then
   pass "Caddy invite route precedes the default upstream"
@@ -694,8 +887,9 @@ else
 fi
 UNIT10="$(cat "${ROOT10}/etc/systemd/system/careless-tunnel-server.service")"
 assert_contains "${UNIT10}" "--status-bind 127.0.0.1:9001 --invite-bind 127.0.0.1:9002 --invite-public-url https://dnd.example.com" "proxy mode enables the admin API and invite endpoint"
-assert_contains "${OUT}" 'sudo careless-tunnel invite --expose "tcp:30000"' "summary prints the invite one-liner"
+assert_contains "${OUT}" "sudo careless-tunnel invite --expose \"tcp:30000\" --version ${TAG}" "summary prints the invite one-liner pinned to this release"
 assert_not_contains "${OUT}" "--admin-url" "default admin URL is not repeated"
+assert_contains "${OUT}" "Each invite works once and expires after 15m (--ttl)." "summary explains invite lifetime"
 assert_not_contains "${LOG10}" "ufw allow 9001" "loopback admin API gets no UFW rule"
 assert_not_contains "${LOG10}" "ufw allow 9002" "loopback invite endpoint gets no UFW rule"
 
@@ -715,31 +909,60 @@ assert_absent "${ROOT10B}/etc/caddy/conf.d/careless-tunnel.caddy" "Caddy snippet
 # ---------------------------------------------------------------------------
 printf 'Test 11: --https-proxy with Nginx + Certbot\n'
 ROOT11="${WORK_DIR}/root11"
+SNAP11="${WORK_DIR}/nginx-snapshots-11"
+RUN_ENV=(CARELESS_TEST_NGINX_SNAPSHOTS="${SNAP11}")
 run_install "${ROOT11}" "${RELEASE_DIR}" "${MOCK_NGINX}" --role server --https-proxy dnd.example.com:30000 --ufw
 expect_success "Nginx proxy install succeeds"
 assert_contains "$(cat "${ROOT11}/etc/nginx/conf.d/careless-tunnel.conf")" "proxy_pass http://127.0.0.1:30000;" "Nginx config proxies to the configured port"
 UFW_LINE="$(line_of "ufw allow 80/tcp" "${MOCK_LOG}")"
-CERTBOT_LINE="$(line_of "certbot --nginx" "${MOCK_LOG}")"
+CERTBOT_LINE="$(line_of "certbot certonly --nginx" "${MOCK_LOG}")"
 if (( UFW_LINE > 0 && CERTBOT_LINE > UFW_LINE )); then
   pass "UFW rules applied before certbot"
 else
   fail "UFW rules must precede certbot (ufw line ${UFW_LINE}, certbot line ${CERTBOT_LINE})"
 fi
-assert_contains "$(cat "${MOCK_LOG}")" "nginx -t" "nginx -t validates the config"
+LOG11="$(cat "${MOCK_LOG}")"
+assert_contains "${LOG11}" "certbot certonly --nginx --non-interactive --agree-tos --register-unsafely-without-email --cert-name dnd.example.com -d dnd.example.com" \
+  "certbot only obtains the certificate (certonly, one cert per host)"
+assert_not_contains "${LOG11}" "--redirect" "certbot never rewrites the managed config"
+assert_eq "$(grep -c '^nginx -t$' "${MOCK_LOG}")" "2" "nginx -t validates the bootstrap and the final config"
+BOOT11="$(cat "${SNAP11}/1.conf")"
+assert_contains "${BOOT11}" "return 404;" "bootstrap config answers 404 for a host without a certificate"
+assert_not_contains "${BOOT11}" "proxy_pass" "bootstrap config proxies nothing in plaintext"
+assert_not_contains "${BOOT11}" "listen 443" "bootstrap config has no TLS server yet"
 NGINX11="${ROOT11}/etc/nginx/conf.d/careless-tunnel.conf"
 NGINX11_TEXT="$(cat "${NGINX11}")"
-assert_contains "${NGINX11_TEXT}" "location ^~ /_ct/install/ {" "Nginx routes /_ct/install/ separately"
+assert_eq "${NGINX11_TEXT}" "$(cat "${SNAP11}/2.conf")" "the final config is the one nginx -t validated last"
+assert_contains "${NGINX11_TEXT}" $'    location / {\n        return 301 https://dnd.example.com$request_uri;\n    }' "port 80 redirects to HTTPS inside location / (ACME locations still win)"
+assert_contains "${NGINX11_TEXT}" "listen 443 ssl;" "port 443 terminates TLS"
+assert_contains "${NGINX11_TEXT}" "ssl_certificate /etc/letsencrypt/live/dnd.example.com/fullchain.pem;" "TLS uses the Let's Encrypt chain"
+assert_contains "${NGINX11_TEXT}" "ssl_certificate_key /etc/letsencrypt/live/dnd.example.com/privkey.pem;" "TLS uses the Let's Encrypt key"
+assert_contains "${NGINX11_TEXT}" "ssl_protocols TLSv1.2 TLSv1.3;" "TLS 1.2+ only"
+assert_contains "${NGINX11_TEXT}" "location ^~ /_ct/ {" "Nginx routes /_ct/ (bootstrap scripts and redeem) separately"
+assert_not_contains "${NGINX11_TEXT}" "/_ct/install/" "Nginx no longer routes the removed /_ct/install/ path"
 assert_contains "${NGINX11_TEXT}" "proxy_pass http://127.0.0.1:9002;" "Nginx invite route targets --invite-bind"
 assert_contains "${NGINX11_TEXT}" "proxy_buffering off;" "Nginx invite route disables buffering"
+assert_contains "${NGINX11_TEXT}" "proxy_request_buffering off;" "Nginx invite route disables request buffering"
+assert_contains "${NGINX11_TEXT}" "client_max_body_size 4k;" "Nginx invite route caps the redeem body"
 assert_contains "${NGINX11_TEXT}" "proxy_cache off;" "Nginx invite route disables caching"
-assert_contains "${NGINX11_TEXT}" "access_log off;" "Nginx never logs invite URLs"
-INVITE_ROUTE11="$(line_of "location ^~ /_ct/install/" "${NGINX11}")"
-DEFAULT_ROUTE11="$(line_of "location / {" "${NGINX11}")"
-if (( INVITE_ROUTE11 > 0 && INVITE_ROUTE11 < DEFAULT_ROUTE11 )); then
-  pass "Nginx invite location precedes the default location"
+assert_contains "${NGINX11_TEXT}" "access_log off;" "Nginx never logs invite requests"
+TLS_SERVER11="$(line_of "listen 443 ssl;" "${NGINX11}")"
+INVITE_ROUTE11="$(line_of "location ^~ /_ct/" "${NGINX11}")"
+UPSTREAM11="$(line_of "proxy_pass http://127.0.0.1:30000;" "${NGINX11}")"
+FIRST_PROXY11="$(line_of "proxy_pass" "${NGINX11}")"
+if (( TLS_SERVER11 > 0 && INVITE_ROUTE11 > TLS_SERVER11 && UPSTREAM11 > INVITE_ROUTE11 && FIRST_PROXY11 > TLS_SERVER11 )); then
+  pass "everything is proxied from the TLS server only, invites before location /"
 else
-  fail "Nginx invite location must precede location / (${INVITE_ROUTE11} vs ${DEFAULT_ROUTE11})"
+  fail "unexpected Nginx layout (443 at ${TLS_SERVER11}, invite ${INVITE_ROUTE11}, upstream ${UPSTREAM11}, first proxy_pass ${FIRST_PROXY11})"
 fi
+
+# A re-run with certificates in place goes straight to the final config.
+SNAP11R="${WORK_DIR}/nginx-snapshots-11r"
+RUN_ENV=(CARELESS_TEST_NGINX_SNAPSHOTS="${SNAP11R}")
+run_install "${ROOT11}" "${RELEASE_DIR}" "${MOCK_NGINX}" --role server --https-proxy dnd.example.com:30000
+expect_success "Nginx proxy re-run succeeds"
+assert_not_contains "$(cat "${SNAP11R}/1.conf")" "return 404;" "a re-run keeps serving HTTPS while certbot runs"
+assert_eq "$(cat "${SNAP11R}/1.conf")" "$(cat "${NGINX11}")" "a re-run applies the final config directly"
 assert_contains "$(cat "${ROOT11}/etc/systemd/system/careless-tunnel-server.service")" \
   "--status-bind 127.0.0.1:9001 --invite-bind 127.0.0.1:9002 --invite-public-url https://dnd.example.com" \
   "Nginx proxy mode enables the invite endpoints"
@@ -757,8 +980,24 @@ RUN_ENV=(CARELESS_TEST_CERTBOT_RC=1)
 run_install "${ROOT11C}" "${RELEASE_DIR}" "${MOCK_NGINX}" --role server --https-proxy dnd.example.com:30000
 expect_failure "certbot failure fails loudly"
 assert_contains "${ERR}" "HTTPS is NOT configured" "certbot failure never claims HTTPS success"
+assert_contains "${ERR}" "certbot failed for dnd.example.com" "certbot failure names the host"
 assert_not_contains "${OUT}" "installed and running" "no success banner after certbot failure"
 assert_absent "${ROOT11C}/etc/nginx/conf.d/careless-tunnel.conf" "Nginx config restored after certbot failure"
+
+PREVIOUS_NGINX="# previous working config"
+mkdir -p "${ROOT11C}/etc/nginx/conf.d"
+printf '%s\n' "${PREVIOUS_NGINX}" > "${ROOT11C}/etc/nginx/conf.d/careless-tunnel.conf"
+RUN_ENV=(CARELESS_TEST_CERTBOT_NO_CERT=1)
+run_install "${ROOT11C}" "${RELEASE_DIR}" "${MOCK_NGINX}" --role server --https-proxy dnd.example.com:30000
+expect_failure "certbot success without a certificate fails loudly"
+assert_contains "${ERR}" "has no certificate" "missing certificate files are detected"
+assert_eq "$(cat "${ROOT11C}/etc/nginx/conf.d/careless-tunnel.conf")" "${PREVIOUS_NGINX}" "the previous Nginx config is restored"
+
+RUN_ENV=(CARELESS_TEST_NGINX_RC=1)
+run_install "${ROOT11C}" "${RELEASE_DIR}" "${MOCK_NGINX}" --role server --https-proxy dnd.example.com:30000
+expect_failure "nginx -t failure fails loudly"
+assert_not_contains "$(cat "${MOCK_LOG}")" "certbot" "certbot never runs against a rejected config"
+assert_eq "$(cat "${ROOT11C}/etc/nginx/conf.d/careless-tunnel.conf")" "${PREVIOUS_NGINX}" "the previous Nginx config is restored after nginx -t fails"
 
 # ---------------------------------------------------------------------------
 printf 'Test 11b: Invite endpoint flags\n'
@@ -769,7 +1008,8 @@ expect_success "explicit invite flags without a managed proxy"
 UNIT11D="$(cat "${ROOT11D}/etc/systemd/system/careless-tunnel-server.service")"
 assert_contains "${UNIT11D}" "--status-bind 127.0.0.1:9101 --invite-bind 127.0.0.1:9102 --invite-public-url https://tunnel.example.com" "explicit invite flags reach the unit (URL normalized)"
 assert_contains "${OUT}" "--admin-url http://127.0.0.1:9101" "non-default admin URL is printed"
-assert_contains "${OUT}" "Route https://tunnel.example.com/_ct/install/* to http://127.0.0.1:9102" "explains routing for an unmanaged proxy"
+assert_contains "${OUT}" "Route https://tunnel.example.com/_ct/* (bootstrap scripts and POST /_ct/redeem) to http://127.0.0.1:9102" "explains routing for an unmanaged proxy"
+assert_contains "${OUT}" "(no caching, no buffering, no access log)" "unmanaged proxy guidance covers buffering"
 
 ROOT11E="${WORK_DIR}/root11e"
 run_install "${ROOT11E}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server --invite-public-url https://tunnel.example.com:8443 --ufw
@@ -782,9 +1022,10 @@ assert_not_contains "$(cat "${MOCK_LOG}")" "ufw allow 9002" "loopback invite bin
 ROOT11F="${WORK_DIR}/root11f"
 run_install "${ROOT11F}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server --status-bind 127.0.0.1:9001 \
   --invite-bind 0.0.0.0:9002 --invite-public-url https://tunnel.example.com --ufw
-expect_success "public invite bind"
-assert_contains "$(cat "${MOCK_LOG}")" "ufw allow 9002/tcp" "non-loopback invite bind is opened in UFW"
-assert_contains "${OUT}" "to http://127.0.0.1:9002" "wildcard invite bind is reached over loopback"
+expect_failure "public invite bind is refused"
+assert_contains "${ERR}" "--invite-bind must be a loopback address" "public invite bind refusal is explained"
+assert_not_contains "$(cat "${MOCK_LOG}")" "ufw allow 9002" "the invite port is never opened in UFW"
+assert_absent "${ROOT11F}/usr/local/bin/careless-tunnel" "public invite bind installed nothing"
 
 ROOT11G="${WORK_DIR}/root11g"
 mkdir -p "${ROOT11G}/etc/caddy"
@@ -793,7 +1034,7 @@ run_install "${ROOT11G}" "${RELEASE_DIR}" "${MOCK_CADDY}" --role server --https-
 expect_success "--no-invites with --https-proxy"
 assert_not_contains "$(cat "${ROOT11G}/etc/systemd/system/careless-tunnel-server.service")" "--invite-bind" "--no-invites leaves the invite endpoint off"
 assert_not_contains "$(cat "${ROOT11G}/etc/systemd/system/careless-tunnel-server.service")" "--status-bind" "--no-invites leaves the admin API off"
-assert_not_contains "$(cat "${ROOT11G}/etc/caddy/conf.d/careless-tunnel.caddy")" "/_ct/install/" "--no-invites adds no proxy route"
+assert_not_contains "$(cat "${ROOT11G}/etc/caddy/conf.d/careless-tunnel.caddy")" "/_ct/" "--no-invites adds no proxy route"
 assert_not_contains "${OUT}" "careless-tunnel invite" "--no-invites prints no invite one-liner"
 
 ROOT11H="${WORK_DIR}/root11h"
@@ -803,8 +1044,8 @@ run_install "${ROOT11H}" "${RELEASE_DIR}" "${MOCK_CADDY}" --role server \
   --https-proxy dnd.example.com:30000 --https-proxy app.example.com:8080 --invite-public-url https://app.example.com
 expect_success "invite route follows --invite-public-url"
 CADDY11H="$(cat "${ROOT11H}/etc/caddy/conf.d/careless-tunnel.caddy")"
-assert_eq "$(grep -c '/_ct/install/' "${ROOT11H}/etc/caddy/conf.d/careless-tunnel.caddy")" "1" "only one host routes /_ct/install/"
-if [[ "${CADDY11H}" == *$'app.example.com {\n    handle /_ct/install/* {'* ]]; then
+assert_eq "$(grep -c '/_ct/' "${ROOT11H}/etc/caddy/conf.d/careless-tunnel.caddy")" "1" "only one host routes /_ct/"
+if [[ "${CADDY11H}" == *$'app.example.com {\n    handle /_ct/* {'* ]]; then
   pass "the invite route sits on the --invite-public-url host"
 else
   fail "the invite route must sit on app.example.com:\n${CADDY11H}"
@@ -821,6 +1062,100 @@ reject_case "--no-invites with --invite-bind" --role server --no-invites --invit
 reject_case "shared status/invite bind" --role server --status-bind 127.0.0.1:9002 --invite-bind 127.0.0.1:9002
 assert_contains "${ERR}" "distinct addresses" "shared bind is explained"
 reject_case "loopback check after validation" --role server --status-bind '[::]:9001'
+
+# A proxy upstream on the admin API or invite port would publish it.
+reject_case "--https-proxy onto the admin API port" --role server --https-proxy dnd.example.com:9001 --dry-run
+assert_contains "${ERR}" "would publish the status listener" "admin API upstream collision is explained"
+reject_case "--https-proxy onto the invite port" --role server --https-proxy dnd.example.com:9102 \
+  --invite-bind 127.0.0.1:9102 --dry-run
+assert_contains "${ERR}" "would publish the invite listener" "invite upstream collision is explained"
+run_install "${ROOT6}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server --https-proxy dnd.example.com:9001 --no-invites --dry-run
+expect_success "port 9001 is a normal upstream when invites are off"
+
+# Caddy/Nginx need *:80 and *:443, whatever address a listener binds.
+reject_case "loopback --http-bind on :80 with --https-proxy" --role server --https-proxy dnd.example.com:30000 \
+  --http-bind 127.0.0.1:80 --dry-run
+reject_case "--status-bind on :443 with --https-proxy" --role server --https-proxy dnd.example.com:30000 \
+  --status-bind 127.0.0.1:443 --dry-run
+assert_contains "${ERR}" "needs ports 80/443" "proxy port conflict is explained"
+reject_case "--invite-bind on :80 with --https-proxy" --role server --https-proxy dnd.example.com:30000 \
+  --invite-bind 127.0.0.1:80 --dry-run
+
+ROOT11I="${WORK_DIR}/root11i"
+run_install "${ROOT11I}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server \
+  --status-bind 127.0.0.1:901 --invite-bind 127.0.0.1:9002 --invite-public-url https://tunnel.example.com
+expect_success "admin API on a privileged loopback port"
+assert_contains "$(cat "${ROOT11I}/etc/systemd/system/careless-tunnel-server.service")" "AmbientCapabilities=CAP_NET_BIND_SERVICE" \
+  "a privileged --status-bind port gets CAP_NET_BIND_SERVICE"
+ROOT11J="${WORK_DIR}/root11j"
+run_install "${ROOT11J}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server \
+  --invite-bind 127.0.0.1:902 --invite-public-url https://tunnel.example.com
+expect_success "invite endpoint on a privileged loopback port"
+assert_contains "$(cat "${ROOT11J}/etc/systemd/system/careless-tunnel-server.service")" "AmbientCapabilities=CAP_NET_BIND_SERVICE" \
+  "a privileged --invite-bind port gets CAP_NET_BIND_SERVICE"
+
+# The invite one-liner installs the same repository and release as this server.
+ROOT11K="${WORK_DIR}/root11k"
+run_install "${ROOT11K}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server --repo example-owner/example-fork \
+  --invite-public-url https://tunnel.example.com
+expect_success "server install from a fork with invites"
+assert_contains "${OUT}" "sudo careless-tunnel invite --expose \"tcp:25565\" --repo example-owner/example-fork --version ${TAG}" \
+  "invite one-liner carries --repo and --version"
+assert_contains "${OUT}" "--repo example-owner/example-fork" "owner command carries --repo"
+
+printf 'Test 11c: Whole --expose list validation\n'
+reject_case "duplicate tcp: port" --role owner --server dnd.example.com:9000 --expose 'tcp:25565 tcp:25565'
+assert_contains "${ERR}" "duplicate or overlapping" "duplicate spec is explained"
+reject_case "duplicate port with leading zero" --role owner --server dnd.example.com:9000 --expose 'udp:25565 udp:025565'
+reject_case "domain: overlapping http:" --role owner --server dnd.example.com:9000 \
+  --expose 'domain:a.example.com:3000 http:a.example.com:3001'
+reject_case "domain: overlapping tls:" --role owner --server dnd.example.com:9000 \
+  --expose 'tls:a.example.com:3000 domain:a.example.com:3001'
+reject_case "same host modulo case and trailing dot" --role owner --server dnd.example.com:9000 \
+  --expose 'http:A.Example.com:3000 http:a.example.com.:3001'
+RUN_ENV=(CARELESS_TUNNEL_TOKEN="${OWNER_TOKEN}")
+run_install "${ROOT6}" "${RELEASE_DIR}" "${MOCK_BASE}" --role owner --server dnd.example.com:9000 \
+  --expose 'tcp:80 udp:80 http:a.example.com:3000 tls:a.example.com:3000 domain:b.example.com:3000' --dry-run
+expect_success "distinct protocols and route kinds are not duplicates"
+MANY_PORTS=""
+for ((n = 1; n <= 129; n++)); do MANY_PORTS+="tcp:${n} "; done
+reject_case "129 ports" --role owner --server dnd.example.com:9000 --expose "${MANY_PORTS}"
+assert_contains "${ERR}" "at most 128" "port limit is explained"
+RUN_ENV=(CARELESS_TUNNEL_TOKEN="${OWNER_TOKEN}")
+run_install "${ROOT6}" "${RELEASE_DIR}" "${MOCK_BASE}" --role owner --server dnd.example.com:9000 \
+  --expose "${MANY_PORTS% tcp:129 }" --dry-run
+expect_success "128 ports are accepted"
+MANY_DOMAINS=""
+for ((n = 1; n <= 33; n++)); do MANY_DOMAINS+="domain:d${n}.example.com:3000 "; done
+reject_case "33 domain: specs (66 routes)" --role owner --server dnd.example.com:9000 --expose "${MANY_DOMAINS}"
+assert_contains "${ERR}" "at most 64 domain routes" "route limit is explained"
+RUN_ENV=(CARELESS_TUNNEL_TOKEN="${OWNER_TOKEN}")
+run_install "${ROOT6}" "${RELEASE_DIR}" "${MOCK_BASE}" --role owner --server dnd.example.com:9000 \
+  --expose "${MANY_DOMAINS% domain:d33.example.com:3000 }" --dry-run
+expect_success "32 domain: specs (64 routes) are accepted"
+
+printf 'Test 11d: Repository names and URL values\n'
+reject_case "--repo owner ." --role server --repo ./careless-tunnel
+reject_case "--repo name .." --role server --repo example-owner/..
+reject_case "--repo owner .." --role server --repo ../careless-tunnel
+run_install "${ROOT6}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server --repo example.owner/.hidden-name --dry-run
+expect_success "dots inside --repo parts are still allowed"
+
+reject_case "--invite-public-url with a password" --role server \
+  --invite-public-url 'https://user:url-secret-1@tunnel.example.com'
+assert_not_contains "${OUT}${ERR}" "url-secret-1" "a rejected --invite-public-url is never echoed"
+reject_case "--invite-public-url with a query" --role server \
+  --invite-public-url 'https://tunnel.example.com/?sig=url-secret-2'
+assert_not_contains "${OUT}${ERR}" "url-secret-2" "a rejected --invite-public-url query is never echoed"
+RC=0
+CARELESS_INSTALL_ROOT="${ROOT6}" \
+  CARELESS_RELEASE_BASE_URL="https://mirror.example.com/releases?sig=url-secret-3" \
+  CARELESS_MOCK_BIN="${MOCK_BASE}" \
+  bash "${INSTALLER}" --role server > "${OUT_FILE}" 2> "${ERR_FILE}" || RC=$?
+OUT="$(cat "${OUT_FILE}")"
+ERR="$(cat "${ERR_FILE}")"
+expect_failure "a query string in CARELESS_RELEASE_BASE_URL is rejected"
+assert_not_contains "${OUT}${ERR}" "url-secret-3" "a signed mirror URL is never echoed"
 
 # ---------------------------------------------------------------------------
 printf 'Test 12: GITHUB_TOKEN is only sent to GitHub, via a 0600 curl config\n'
@@ -887,9 +1222,22 @@ assert_contains "$(cat "${MOCK_LOG}")" "systemctl reload nginx" "Nginx reloaded 
 ROOT13="${WORK_DIR}/root13"
 run_install "${ROOT13}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server
 expect_success "multi-role: server installed"
+SERVER_TOKEN13="$(token_of "${ROOT13}/etc/careless-tunnel/tunnel.env")"
+# The roles share tunnel.env: a different owner token would replace the server's.
 RUN_ENV=(CARELESS_TUNNEL_TOKEN="${OWNER_TOKEN}")
 run_install "${ROOT13}" "${RELEASE_DIR}" "${MOCK_BASE}" --role owner --server dnd.example.com:9000 --expose 'tcp:25565'
-expect_success "multi-role: owner installed"
+expect_failure "multi-role: an owner token that differs from the server's is refused"
+assert_contains "${ERR}" "holds the token of the careless-tunnel server" "shared token conflict is explained"
+assert_eq "$(token_of "${ROOT13}/etc/careless-tunnel/tunnel.env")" "${SERVER_TOKEN13}" "the server token was not replaced"
+assert_absent "${ROOT13}/etc/systemd/system/careless-tunnel-owner.service" "the conflicting owner was not installed"
+assert_token_hidden "${OWNER_TOKEN}" "shared token conflict"
+assert_token_hidden "${SERVER_TOKEN13}" "shared token conflict (server token)"
+RUN_ENV=(CARELESS_TUNNEL_TOKEN="${SERVER_TOKEN13}")
+run_install "${ROOT13}" "${RELEASE_DIR}" "${MOCK_BASE}" --role owner --server dnd.example.com:9000 --expose 'tcp:25565'
+expect_success "multi-role: owner installed with the server's token"
+run_install "${ROOT13}" "${RELEASE_DIR}" "${MOCK_BASE}" --role owner --server dnd.example.com:9000 --expose 'tcp:25565'
+expect_success "multi-role: owner re-run keeps the shared token"
+assert_eq "$(token_of "${ROOT13}/etc/careless-tunnel/tunnel.env")" "${SERVER_TOKEN13}" "the shared token is unchanged"
 RUN_ENV=(CARELESS_TEST_USER_EXISTS=1)
 run_install "${ROOT13}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server --purge
 expect_success "purging server while owner remains succeeds"

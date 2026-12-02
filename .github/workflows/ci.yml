@@ -47,6 +47,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
 
+  # THIRD_PARTY_NOTICES.txt ships in every release archive; it must match the
+  # locked dependency graph (regenerate with the script when Cargo.lock changes).
+  notices:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fetch --locked
+      - run: python3 scripts/third_party_notices.py --check
+
   installer:
     runs-on: ubuntu-latest
     steps:

@@ -8,9 +8,12 @@
 //! [`OwnerLink`], which renegotiates the session with the server.
 //!
 //! The dashboard never sees the tunnel token. Requests must carry a loopback
-//! `Host` (DNS-rebinding protection), and every state change needs a
-//! same-origin `Origin` (when present) plus a per-process CSRF token.
+//! `Host` with the dashboard's exact port (DNS-rebinding protection), and
+//! every state change needs an `Origin` naming that same host and port plus a
+//! per-process CSRF token. Mappings can never forward traffic to the
+//! dashboard itself or to the shutdown-inhibitor API ([`ReservedSockets`]).
 
+mod bounded;
 mod security;
 mod spec;
 mod store;
@@ -19,24 +22,24 @@ use std::{
     collections::{HashMap, HashSet},
     io::Write,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path as FsPath, PathBuf},
     sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{get, post, put},
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    net::{TcpListener, TcpStream},
-    sync::{Mutex as AsyncMutex, watch},
+    net::TcpStream,
+    sync::{Mutex as AsyncMutex, Semaphore, watch},
     task::JoinHandle,
     time::timeout,
 };
@@ -44,7 +47,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 pub use security::{CONTENT_SECURITY_POLICY, CSRF_HEADER};
-pub use spec::{MAX_LABEL_CHARS, OwnerSpec};
+pub use spec::{
+    MAX_LABEL_CHARS, OwnerSpec, RESERVED_DASHBOARD, RESERVED_INHIBIT_API, ReservedSockets,
+};
 
 use crate::{
     cli::OwnerConfig,
@@ -53,6 +58,7 @@ use crate::{
     protocol::PortSpec,
     tunnel,
 };
+use bounded::BoundedListener;
 use security::LocalOrigin;
 use store::{LabeledSpec, MappingStore};
 
@@ -62,6 +68,15 @@ pub const DEFAULT_UI_BIND: &str = "127.0.0.1:24532";
 pub const DEFAULT_UI_URL: &str = "http://127.0.0.1:24532";
 /// How long the local port health probe waits for a TCP connect.
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Probe results are reused for this long, so frequent status polls (or
+/// several open tabs) do not turn into a stream of local connects.
+pub const PROBE_CACHE_TTL: Duration = Duration::from_secs(1);
+/// File written next to `--config` once owner mode knows whether the
+/// dashboard runs: the dashboard URL plus a newline, or `headless\n`.
+pub const READY_FILE_NAME: &str = "dashboard.url";
+/// [`READY_FILE_NAME`] content when no dashboard is running.
+pub const READY_HEADLESS: &str = "headless\n";
+const MAX_CONCURRENT_PROBES: usize = 64;
 const MAX_BODY_BYTES: usize = 16 * 1024;
 const MAX_REPLACE_MAPPINGS: usize = 256;
 const MAX_ERROR_CHARS: usize = 300;
@@ -156,6 +171,11 @@ struct Shared {
     server: String,
     public_host: String,
     target_ip: IpAddr,
+    /// The dashboard's own socket and the inhibitor API (with poweroff).
+    reserved: ReservedSockets,
+    /// Mappings from the command line, which come back after a restart.
+    command_line: Vec<OwnerSpec>,
+    prober: Prober,
 }
 
 impl Shared {
@@ -186,11 +206,22 @@ impl OwnerLink {
         self.reload.borrow_and_update().clone()
     }
 
-    /// Resolves when mappings change or a reconnect is requested.
+    /// Resolves when mappings change or a reconnect is requested. Label-only
+    /// edits do not count: they never need a new session.
     pub async fn changed(&mut self) {
         if self.reload.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+
+    /// Whether a change is waiting that [`Self::mappings`] has not seen yet.
+    pub fn has_pending_change(&self) -> bool {
+        self.reload.has_changed().unwrap_or(false)
+    }
+
+    /// Loopback sockets that forwarded traffic must never reach.
+    pub fn reserved(&self) -> &ReservedSockets {
+        &self.shared.reserved
     }
 
     /// A snapshot of the shared dashboard state.
@@ -264,7 +295,12 @@ pub struct ClientUiSettings {
     pub server: String,
     pub target_ip: IpAddr,
     pub mappings: Vec<Mapping>,
+    /// The mappings given on the command line (they return after a restart).
+    pub command_line: Vec<OwnerSpec>,
     pub config_path: Option<PathBuf>,
+    /// Other loopback sockets mappings must not forward to (the inhibitor
+    /// API with `--poweroff-after`). The dashboard adds its own socket.
+    pub reserved: ReservedSockets,
 }
 
 /// A running dashboard server. Dropping it stops the server.
@@ -280,13 +316,23 @@ impl ClientUi {
         ensure_loopback(settings.bind)?;
         let specs: Vec<OwnerSpec> = settings.mappings.iter().map(|m| m.spec.clone()).collect();
         spec::validate(&specs)?;
-        let listener = TcpListener::bind(settings.bind).await.map_err(|error| {
+        // Check against the requested address before binding (an explicit
+        // port) and again against the bound one (port 0 picks a port).
+        let planned = settings
+            .reserved
+            .clone()
+            .with(settings.bind, RESERVED_DASHBOARD);
+        planned.check(settings.target_ip, &specs)?;
+        // Exclusive on Windows: no other local process may bind it too.
+        let listener = crate::socket::bind_tcp_addr(settings.bind).map_err(|error| {
             Error::Other(format!(
                 "cannot start the client dashboard on {}: {error}",
                 settings.bind
             ))
         })?;
         let addr = listener.local_addr()?;
+        let reserved = settings.reserved.with(addr, RESERVED_DASHBOARD);
+        reserved.check(settings.target_ip, &specs)?;
 
         let (reload, receiver) = watch::channel(specs);
         let shared = Arc::new(Shared {
@@ -304,6 +350,9 @@ impl ClientUi {
             public_host: public_host(&settings.server),
             server: settings.server,
             target_ip: settings.target_ip,
+            reserved,
+            command_line: settings.command_line,
+            prober: Prober::new(PROBE_CACHE_TTL),
         });
         let mut csrf = [0_u8; 32];
         rand::rng().fill_bytes(&mut csrf);
@@ -315,6 +364,11 @@ impl ClientUi {
 
         let cancel = CancellationToken::new();
         let shutdown = cancel.clone();
+        let listener = BoundedListener::new(
+            listener,
+            bounded::MAX_CONNECTIONS,
+            bounded::CONNECTION_LIFETIME,
+        );
         let task = tokio::spawn(async move {
             if let Err(error) = axum::serve(listener, router(app))
                 .with_graceful_shutdown(shutdown.cancelled_owned())
@@ -350,6 +404,7 @@ impl ClientUi {
         if let Some(mut task) = self.task.take() {
             if timeout(SHUTDOWN_GRACE, &mut task).await.is_err() {
                 task.abort();
+                let _ = task.await;
             }
         }
     }
@@ -365,11 +420,39 @@ impl Drop for ClientUi {
 /// disabled), and runs the owner loop linked to it.
 pub async fn run_owner(mut config: OwnerConfig, options: ClientUiOptions) -> Result<()> {
     let store = options.config_path.clone().map(MappingStore::new);
+    let ready_file = options.config_path.as_deref().map(ReadyFile::for_config);
+    if let Some(file) = &ready_file {
+        // A file left by a previous run that was killed must not be mistaken
+        // for this run's answer.
+        file.remove();
+    }
     let saved = match &store {
         Some(store) => store.load()?,
         None => None,
     };
     let command_line = spec::from_routes(&config.ports, &config.domains);
+
+    // The inhibitor API and the planned dashboard socket must never be
+    // mapping targets; refuse before anything is bound.
+    let mut reserved = ReservedSockets::default();
+    if config.poweroff_after.is_some() {
+        reserved.insert(config.inhibit_api, RESERVED_INHIBIT_API);
+    }
+    let mut planned = reserved.clone();
+    if let Some(bind) = options.bind {
+        planned.insert(bind, RESERVED_DASHBOARD);
+    }
+    planned.check(config.target_ip, &command_line)?;
+    if let (Some(store), Some(saved)) = (&store, &saved) {
+        let specs: Vec<OwnerSpec> = saved.iter().map(|(spec, _)| spec.clone()).collect();
+        planned.check(config.target_ip, &specs).map_err(|error| {
+            Error::Cli(format!(
+                "saved mapping in {} is not allowed: {error}",
+                store.path().display()
+            ))
+        })?;
+    }
+
     let mappings = merge_mappings(saved, &command_line);
     let specs: Vec<OwnerSpec> = mappings.iter().map(|m| m.spec.clone()).collect();
     (config.ports, config.domains) = spec::validate(&specs).map_err(|error| match &store {
@@ -380,32 +463,43 @@ pub async fn run_owner(mut config: OwnerConfig, options: ClientUiOptions) -> Res
         None => error,
     })?;
 
-    if let Some(bind) = options.bind {
-        let settings = ClientUiSettings {
-            bind,
-            server: config.server.clone(),
-            target_ip: config.target_ip,
-            mappings,
-            config_path: options.config_path.clone(),
-        };
-        match ClientUi::start(settings).await {
-            Ok((ui, link)) => {
-                print_banner(&ui.url());
-                info!(
-                    url = %ui.url(),
-                    config = ?options.config_path,
-                    "client dashboard ready"
-                );
-                let result = tunnel::run_owner_linked(config, Some(link)).await;
-                ui.shutdown().await;
-                return result;
+    let headless_reason = match options.bind {
+        None => "--no-ui was given".to_owned(),
+        Some(bind) => {
+            let settings = ClientUiSettings {
+                bind,
+                server: config.server.clone(),
+                target_ip: config.target_ip,
+                mappings,
+                command_line,
+                config_path: options.config_path.clone(),
+                reserved,
+            };
+            match ClientUi::start(settings).await {
+                Ok((ui, link)) => {
+                    let url = ui.url();
+                    if let Some(file) = &ready_file {
+                        file.write(&format!("{url}\n"));
+                    }
+                    print_banner(&url);
+                    info!(url = %url, config = ?options.config_path, "client dashboard ready");
+                    let result = tunnel::run_owner_linked(config, Some(link)).await;
+                    ui.shutdown().await;
+                    if let Some(file) = &ready_file {
+                        file.remove();
+                    }
+                    return result;
+                }
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "client dashboard disabled; pick another port with --ui-bind or pass --no-ui"
+                    );
+                    error.to_string()
+                }
             }
-            Err(error) => warn!(
-                %error,
-                "client dashboard disabled; pick another port with --ui-bind or pass --no-ui"
-            ),
         }
-    }
+    };
 
     if config.ports.is_empty() && config.domains.is_empty() {
         return Err(Error::Cli(match &store {
@@ -416,11 +510,61 @@ pub async fn run_owner(mut config: OwnerConfig, options: ClientUiOptions) -> Res
             None => "at least one port or domain specification is required".into(),
         }));
     }
-    tunnel::run_owner(config).await
+    if let Some(file) = &ready_file {
+        file.write(READY_HEADLESS);
+    }
+    print_headless_banner(&headless_reason);
+    let result = tunnel::run_owner(config).await;
+    if let Some(file) = &ready_file {
+        file.remove();
+    }
+    result
+}
+
+/// `dashboard.url` next to the `--config` file. It tells installers and
+/// scripts where the dashboard really runs (or that it does not), instead of
+/// them assuming the default address.
+struct ReadyFile {
+    path: PathBuf,
+}
+
+impl ReadyFile {
+    fn for_config(config: &FsPath) -> Self {
+        let dir = config
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| FsPath::new("."));
+        Self {
+            path: dir.join(READY_FILE_NAME),
+        }
+    }
+
+    /// Best effort: the tunnel works without it, so failures only warn.
+    fn write(&self, content: &str) {
+        if let Err(error) = store::write_atomic(&self.path, content.as_bytes()) {
+            warn!(path = %self.path.display(), %error, "cannot write the dashboard address file");
+        }
+    }
+
+    fn remove(&self) {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                warn!(path = %self.path.display(), %error, "cannot remove the dashboard address file");
+            }
+        }
+    }
 }
 
 /// Saved mappings first (with their names), then command-line mappings that
-/// are not saved yet. Command-line mappings are flagged because removing them
+/// no saved mapping covers yet.
+///
+/// The saved file is authoritative for a route it already has: when the
+/// dashboard changed `domain:dnd.example.com:30000` (from the command line)
+/// to local port 30001, the restart keeps 30001 instead of adding the
+/// command-line version back next to it (which would be a conflict).
+/// Mappings that match a command-line route are flagged because removing them
 /// in the dashboard only lasts until the next restart.
 fn merge_mappings(saved: Option<Vec<LabeledSpec>>, command_line: &[OwnerSpec]) -> Vec<Mapping> {
     let mut mappings: Vec<Mapping> = saved
@@ -432,14 +576,21 @@ fn merge_mappings(saved: Option<Vec<LabeledSpec>>, command_line: &[OwnerSpec]) -
             from_command_line: false,
         })
         .collect();
+    let saved_count = mappings.len();
     for spec in command_line {
-        match mappings.iter_mut().find(|mapping| &mapping.spec == spec) {
-            Some(existing) => existing.from_command_line = true,
-            None => mappings.push(Mapping {
+        let mut covered = false;
+        for existing in &mut mappings[..saved_count] {
+            if spec::same_route(&existing.spec, spec) {
+                existing.from_command_line = true;
+                covered = true;
+            }
+        }
+        if !covered {
+            mappings.push(Mapping {
                 spec: spec.clone(),
                 label: None,
                 from_command_line: true,
-            }),
+            });
         }
     }
     mappings
@@ -451,6 +602,18 @@ fn print_banner(url: &str) {
     let _ = writeln!(
         stdout,
         "\n{rule}\n  careless-tunnel client dashboard:\n    {url}\n{rule}\n"
+    );
+    let _ = stdout.flush();
+}
+
+/// Says plainly that no dashboard is running, so nobody waits for one.
+fn print_headless_banner(reason: &str) {
+    let rule = "=".repeat(64);
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(
+        stdout,
+        "\n{rule}\n  careless-tunnel client dashboard: NOT running\n    reason: {reason}\n    \
+         The tunnel still runs with the mappings it was started with.\n{rule}\n"
     );
     let _ = stdout.flush();
 }
@@ -478,6 +641,56 @@ pub async fn probe_local_port(address: SocketAddr) -> bool {
     )
 }
 
+/// Local port probes shared by all dashboard requests: results are cached for
+/// a short time, concurrent requests wait for one round of probes instead of
+/// starting their own, and at most [`MAX_CONCURRENT_PROBES`] connects run at
+/// once.
+struct Prober {
+    ttl: Duration,
+    cache: AsyncMutex<HashMap<SocketAddr, (Instant, bool)>>,
+    limit: Arc<Semaphore>,
+}
+
+impl Prober {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            cache: AsyncMutex::new(HashMap::new()),
+            limit: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
+        }
+    }
+
+    async fn probe(&self, addresses: HashSet<SocketAddr>) -> HashMap<SocketAddr, bool> {
+        let mut cache = self.cache.lock().await;
+        let now = Instant::now();
+        let ttl = self.ttl;
+        cache.retain(|_, (checked, _)| now.duration_since(*checked) < ttl);
+        let probes: Vec<_> = addresses
+            .iter()
+            .filter(|address| !cache.contains_key(address))
+            .map(|&address| {
+                let limit = self.limit.clone();
+                let probe = tokio::spawn(async move {
+                    let _permit = limit.acquire_owned().await.ok();
+                    probe_local_port(address).await
+                });
+                (address, probe)
+            })
+            .collect();
+        for (address, probe) in probes {
+            let reachable = probe.await.unwrap_or(false);
+            cache.insert(address, (Instant::now(), reachable));
+        }
+        addresses
+            .into_iter()
+            .map(|address| {
+                let reachable = cache.get(&address).is_some_and(|(_, reachable)| *reachable);
+                (address, reachable)
+            })
+            .collect()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HTTP layer
 
@@ -494,7 +707,10 @@ fn router(app: Arc<App>) -> Router {
         .route("/styles.css", get(styles_css))
         .route("/api/status", get(status))
         .route("/api/mappings", post(add_mapping).put(replace_mappings))
-        .route("/api/mappings/{target}", delete(remove_mapping))
+        .route(
+            "/api/mappings/{target}",
+            put(update_mapping).delete(remove_mapping),
+        )
         .route("/api/reconnect", post(reconnect))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -563,6 +779,17 @@ impl ApiError {
 
     fn bad_request(error: Error) -> Self {
         Self::new(StatusCode::BAD_REQUEST, error.to_string())
+    }
+
+    fn conflict() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "the services changed in the meantime; review them and try again",
+        )
+    }
+
+    fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "no such mapping")
     }
 }
 
@@ -638,18 +865,37 @@ struct ReplaceInput {
     mappings: Vec<MappingInput>,
 }
 
+/// `PUT /api/mappings/{id}`: replaces one mapping if nothing changed since
+/// `revision`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateInput {
+    revision: u64,
+    spec: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
 impl App {
     async fn snapshot(&self) -> StatusBody {
         let shared = &self.shared;
         let state = shared.read().clone();
-        let probes = probe_ports(shared.target_ip, &state.mappings).await;
-        let target_ip = shared.target_ip.to_string();
+        let target_ip = shared.target_ip;
+        let addresses: HashSet<SocketAddr> = state
+            .mappings
+            .iter()
+            .filter(|mapping| !mapping.spec.is_udp())
+            .map(|mapping| SocketAddr::new(target_ip, mapping.spec.local_port()))
+            .collect();
+        let probes = shared.prober.probe(addresses).await;
+        let target_text = target_ip.to_string();
         let mappings = state
             .mappings
             .iter()
             .map(|mapping| {
                 let spec = &mapping.spec;
                 let canonical = spec.to_string();
+                let address = SocketAddr::new(target_ip, spec.local_port());
                 MappingView {
                     id: canonical.clone(),
                     spec: canonical,
@@ -657,7 +903,7 @@ impl App {
                     domain: spec.host().map(str::to_owned),
                     public_port: spec.public_port(),
                     local_port: spec.local_port(),
-                    target_ip: target_ip.clone(),
+                    target_ip: target_text.clone(),
                     label: mapping
                         .label
                         .clone()
@@ -666,7 +912,7 @@ impl App {
                     from_command_line: mapping.from_command_line,
                     public_address: spec.public_address(&shared.public_host),
                     local_reachable: (!spec.is_udp())
-                        .then(|| probes.get(&spec.local_port()).copied().unwrap_or(false)),
+                        .then(|| probes.get(&address).copied().unwrap_or(false)),
                 }
             })
             .collect();
@@ -676,7 +922,7 @@ impl App {
             state: state.connection.as_str(),
             server: shared.server.clone(),
             public_host: shared.public_host.clone(),
-            target_ip,
+            target_ip: target_text,
             connected_since: state.connected_since.map(unix_seconds),
             persisted: shared.store.is_some(),
             config_path: shared
@@ -691,38 +937,24 @@ impl App {
     }
 
     /// Validates, persists, publishes, and hot-reloads a mapping edit.
+    ///
+    /// The edit runs in its own task. If the browser disconnects mid-request,
+    /// axum drops this handler, but the edit still finishes (or fails) as a
+    /// whole, so the saved file, the dashboard state, and the owner never
+    /// disagree.
     async fn edit<F>(&self, change: F) -> Result<(), ApiError>
     where
-        F: FnOnce(&ClientUiState) -> Result<Vec<Mapping>, ApiError>,
+        F: FnOnce(&ClientUiState) -> Result<Vec<Mapping>, ApiError> + Send + 'static,
     {
-        let shared = &self.shared;
-        let _edit = shared.edits.lock().await;
-        let current = shared.read().clone();
-        let next = change(&current)?;
-        let specs: Vec<OwnerSpec> = next.iter().map(|mapping| mapping.spec.clone()).collect();
-        spec::validate(&specs).map_err(ApiError::bad_request)?;
-        if let Some(store) = shared.store.clone() {
-            let labeled: Vec<LabeledSpec> = next
-                .iter()
-                .map(|mapping| (mapping.spec.clone(), mapping.label.clone()))
-                .collect();
-            tokio::task::spawn_blocking(move || store.save(&labeled))
-                .await
-                .map_err(|error| Error::Other(format!("config save task failed: {error}")))
-                .and_then(|saved| saved)
-                .map_err(|error| {
-                    warn!(%error, "could not save dashboard mappings");
-                    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
-                })?;
-        }
-        {
-            let mut state = shared.write();
-            state.mappings = next;
-            state.revision += 1;
-        }
-        info!(mappings = ?specs.iter().map(ToString::to_string).collect::<Vec<_>>(), "dashboard updated owner mappings");
-        shared.reload.send_replace(specs);
-        Ok(())
+        let shared = self.shared.clone();
+        tokio::spawn(async move { apply_edit(&shared, change).await })
+            .await
+            .unwrap_or_else(|error| {
+                Err(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("mapping edit failed: {error}"),
+                ))
+            })
     }
 
     async fn respond(&self, status: StatusCode) -> Response {
@@ -730,32 +962,114 @@ impl App {
     }
 }
 
-async fn probe_ports(target_ip: IpAddr, mappings: &[Mapping]) -> HashMap<u16, bool> {
-    let ports: HashSet<u16> = mappings
-        .iter()
-        .filter(|mapping| !mapping.spec.is_udp())
-        .map(|mapping| mapping.spec.local_port())
-        .collect();
-    let probes: Vec<_> = ports
-        .into_iter()
-        .map(|port| {
-            (
-                port,
-                tokio::spawn(probe_local_port(SocketAddr::new(target_ip, port))),
-            )
-        })
-        .collect();
-    let mut results = HashMap::new();
-    for (port, probe) in probes {
-        results.insert(port, probe.await.unwrap_or(false));
+async fn apply_edit<F>(shared: &Shared, change: F) -> Result<(), ApiError>
+where
+    F: FnOnce(&ClientUiState) -> Result<Vec<Mapping>, ApiError>,
+{
+    let _edit = shared.edits.lock().await;
+    let current = shared.read().clone();
+    let mut next = change(&current)?;
+    for mapping in &mut next {
+        mapping.from_command_line = shared
+            .command_line
+            .iter()
+            .any(|spec| spec::same_route(spec, &mapping.spec));
     }
-    results
+    let specs: Vec<OwnerSpec> = next.iter().map(|mapping| mapping.spec.clone()).collect();
+    spec::validate(&specs).map_err(ApiError::bad_request)?;
+    shared
+        .reserved
+        .check(shared.target_ip, &specs)
+        .map_err(ApiError::bad_request)?;
+    if let Some(store) = shared.store.clone() {
+        let labeled: Vec<LabeledSpec> = next
+            .iter()
+            .map(|mapping| (mapping.spec.clone(), mapping.label.clone()))
+            .collect();
+        tokio::task::spawn_blocking(move || store.save(&labeled))
+            .await
+            .map_err(|error| Error::Other(format!("config save task failed: {error}")))
+            .and_then(|saved| saved)
+            .map_err(|error| {
+                warn!(%error, "could not save dashboard mappings");
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+            })?;
+    }
+    {
+        let mut state = shared.write();
+        state.mappings = next;
+        state.revision += 1;
+    }
+    // Only a different mapping list needs a new session; renaming a mapping
+    // must not drop players or visitors.
+    let published = shared.reload.send_if_modified(|current| {
+        if *current == specs {
+            return false;
+        }
+        current.clone_from(&specs);
+        true
+    });
+    if published {
+        info!(
+            mappings = ?specs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "dashboard updated owner mappings"
+        );
+    } else {
+        debug!("dashboard updated mapping names only; the tunnel stays connected");
+    }
+    Ok(())
 }
 
 fn parse_input(input: MappingInput) -> Result<(OwnerSpec, Option<String>), ApiError> {
     let spec = OwnerSpec::parse(&input.spec).map_err(ApiError::bad_request)?;
     let label = spec::normalize_label(input.label.as_deref()).map_err(ApiError::bad_request)?;
     Ok((spec, label))
+}
+
+/// Refuses a request body on routes that take none. Bodies are never read
+/// there, so this only makes misuse visible instead of silently ignoring it.
+fn reject_body(headers: &HeaderMap) -> Result<(), ApiError> {
+    let declared_length = headers
+        .get_all(header::CONTENT_LENGTH)
+        .iter()
+        .any(|value| value.to_str().ok().map(str::trim) != Some("0"));
+    if declared_length || headers.contains_key(header::TRANSFER_ENCODING) {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "this request does not take a body",
+        ));
+    }
+    Ok(())
+}
+
+/// Selects one mapping by list index (`0`) or by its spec (`tcp:25565`,
+/// matched canonically).
+#[derive(Debug, Clone)]
+enum Locator {
+    Index(usize),
+    Spec(OwnerSpec),
+}
+
+impl Locator {
+    fn parse(target: &str) -> Result<Self, ApiError> {
+        if !target.is_empty() && target.bytes().all(|byte| byte.is_ascii_digit()) {
+            return target
+                .parse()
+                .map(Self::Index)
+                .map_err(|_| ApiError::not_found());
+        }
+        OwnerSpec::parse(target)
+            .map(Self::Spec)
+            .map_err(ApiError::bad_request)
+    }
+
+    fn find(&self, mappings: &[Mapping]) -> Result<usize, ApiError> {
+        match self {
+            Self::Index(index) => Some(*index).filter(|index| *index < mappings.len()),
+            Self::Spec(spec) => mappings.iter().position(|mapping| &mapping.spec == spec),
+        }
+        .ok_or_else(ApiError::not_found)
+    }
 }
 
 async fn status(State(app): State<Arc<App>>) -> Response {
@@ -768,7 +1082,7 @@ async fn add_mapping(
 ) -> Result<Response, ApiError> {
     let Json(input) = payload?;
     let (spec, label) = parse_input(input)?;
-    app.edit(|state| {
+    app.edit(move |state| {
         if state.mappings.iter().any(|mapping| mapping.spec == spec) {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -800,30 +1114,62 @@ async fn replace_mappings(
         .into_iter()
         .map(parse_input)
         .collect::<Result<Vec<_>, _>>()?;
-    app.edit(|state| {
-        if input
-            .revision
-            .is_some_and(|revision| revision != state.revision)
-        {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "the services changed in the meantime; review them and try again",
-            ));
+    let revision = input.revision;
+    app.edit(move |state| {
+        if revision.is_some_and(|revision| revision != state.revision) {
+            return Err(ApiError::conflict());
         }
         Ok(parsed
             .into_iter()
-            .map(|(spec, label)| {
-                let from_command_line = state
-                    .mappings
-                    .iter()
-                    .any(|mapping| mapping.spec == spec && mapping.from_command_line);
-                Mapping {
-                    spec,
-                    label,
-                    from_command_line,
-                }
+            .map(|(spec, label)| Mapping {
+                spec,
+                label,
+                from_command_line: false,
             })
             .collect())
+    })
+    .await?;
+    Ok(app.respond(StatusCode::OK).await)
+}
+
+/// Edits one mapping. Unlike replacing the whole list, a concurrent change to
+/// another mapping is still detected (by `revision`) instead of being
+/// overwritten by a stale copy of the list.
+async fn update_mapping(
+    State(app): State<Arc<App>>,
+    Path(target): Path<String>,
+    payload: Result<Json<UpdateInput>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let locator = Locator::parse(&target)?;
+    let Json(input) = payload?;
+    let revision = input.revision;
+    let (spec, label) = parse_input(MappingInput {
+        spec: input.spec,
+        label: input.label,
+    })?;
+    app.edit(move |state| {
+        if state.revision != revision {
+            return Err(ApiError::conflict());
+        }
+        let index = locator.find(&state.mappings)?;
+        let duplicate = state
+            .mappings
+            .iter()
+            .enumerate()
+            .any(|(other, mapping)| other != index && mapping.spec == spec);
+        if duplicate {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("duplicate tunnel specification `{spec}`: it is already shared"),
+            ));
+        }
+        let mut next = state.mappings.clone();
+        next[index] = Mapping {
+            spec,
+            label,
+            from_command_line: false,
+        };
+        Ok(next)
     })
     .await?;
     Ok(app.respond(StatusCode::OK).await)
@@ -832,25 +1178,12 @@ async fn replace_mappings(
 async fn remove_mapping(
     State(app): State<Arc<App>>,
     Path(target): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let by_index = target
-        .parse::<usize>()
-        .ok()
-        .filter(|_| target.bytes().all(|byte| byte.is_ascii_digit()));
-    let by_spec = match by_index {
-        Some(_) => None,
-        None => Some(OwnerSpec::parse(&target).map_err(ApiError::bad_request)?),
-    };
-    app.edit(|state| {
-        let position = match &by_spec {
-            Some(spec) => state
-                .mappings
-                .iter()
-                .position(|mapping| &mapping.spec == spec),
-            None => by_index.filter(|index| *index < state.mappings.len()),
-        };
-        let index =
-            position.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such mapping"))?;
+    reject_body(&headers)?;
+    let locator = Locator::parse(&target)?;
+    app.edit(move |state| {
+        let index = locator.find(&state.mappings)?;
         let mut next = state.mappings.clone();
         next.remove(index);
         Ok(next)
@@ -859,18 +1192,33 @@ async fn remove_mapping(
     Ok(app.respond(StatusCode::OK).await)
 }
 
-async fn reconnect(State(app): State<Arc<App>>) -> Response {
+async fn reconnect(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response, ApiError> {
+    reject_body(&headers)?;
     info!("dashboard requested a reconnect");
     app.shared.reload.send_modify(|_| {});
-    app.respond(StatusCode::ACCEPTED).await
+    Ok(app.respond(StatusCode::ACCEPTED).await)
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::net::TcpListener;
+
     use super::*;
 
     fn parse(value: &str) -> OwnerSpec {
         OwnerSpec::parse(value).unwrap()
+    }
+
+    fn settings(bind: &str, mappings: Vec<Mapping>) -> ClientUiSettings {
+        ClientUiSettings {
+            bind: bind.parse().unwrap(),
+            server: "tunnel.example.com:9000".into(),
+            target_ip: IpAddr::from([127, 0, 0, 1]),
+            mappings,
+            command_line: vec![],
+            config_path: None,
+            reserved: ReservedSockets::default(),
+        }
     }
 
     #[test]
@@ -892,15 +1240,43 @@ mod tests {
 
     #[tokio::test]
     async fn start_refuses_non_loopback_bind() {
-        let result = ClientUi::start(ClientUiSettings {
-            bind: "0.0.0.0:0".parse().unwrap(),
-            server: "tunnel.example.com:9000".into(),
-            target_ip: IpAddr::from([127, 0, 0, 1]),
-            mappings: vec![],
-            config_path: None,
-        })
-        .await;
-        assert!(result.is_err());
+        assert!(
+            ClientUi::start(settings("0.0.0.0:0", vec![]))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn start_refuses_mappings_to_reserved_sockets() {
+        // The requested dashboard port itself.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let bind = format!("127.0.0.1:{port}");
+        let error = ClientUi::start(settings(
+            &bind,
+            vec![Mapping::new(parse(&format!("tcp:{port}")))],
+        ))
+        .await
+        .err()
+        .expect("a mapping to the dashboard port must be refused");
+        assert!(error.to_string().contains(RESERVED_DASHBOARD), "{error}");
+
+        // The inhibitor API passed in by the owner.
+        let mut with_inhibit = settings(
+            "127.0.0.1:0",
+            vec![Mapping::new(parse("domain:app.example.com:9909"))],
+        );
+        with_inhibit.reserved = ReservedSockets::default()
+            .with("127.0.0.1:9909".parse().unwrap(), RESERVED_INHIBIT_API);
+        let error = ClientUi::start(with_inhibit)
+            .await
+            .err()
+            .expect("a mapping to the inhibitor API must be refused");
+        assert!(error.to_string().contains("inhibit"), "{error}");
     }
 
     #[test]
@@ -944,6 +1320,74 @@ mod tests {
         assert_eq!(merge_mappings(None, &[]), vec![]);
     }
 
+    /// A command-line mapping edited in the dashboard (new local port, or
+    /// narrowed to `tls:`) must not come back next to the saved version
+    /// after a restart; that combination would not even validate.
+    #[test]
+    fn merge_lets_saved_mappings_override_the_same_route() {
+        let saved = vec![
+            (
+                parse("domain:dnd.example.com:30001"),
+                Some("D&D".to_owned()),
+            ),
+            (parse("tls:app.example.com:8443"), None),
+        ];
+        let command_line = [
+            parse("domain:dnd.example.com:30000"),
+            parse("domain:app.example.com:8080"),
+            parse("tcp:25565"),
+        ];
+        let merged = merge_mappings(Some(saved), &command_line);
+        let specs: Vec<String> = merged.iter().map(|m| m.spec.to_string()).collect();
+        assert_eq!(
+            specs,
+            [
+                "domain:dnd.example.com:30001",
+                "tls:app.example.com:8443",
+                "tcp:25565"
+            ]
+        );
+        assert!(merged.iter().all(|mapping| mapping.from_command_line));
+        assert_eq!(merged[0].label.as_deref(), Some("D&D"));
+        let specs: Vec<OwnerSpec> = merged.into_iter().map(|m| m.spec).collect();
+        assert!(spec::validate(&specs).is_ok());
+    }
+
+    #[test]
+    fn ready_file_lives_next_to_the_config_file() {
+        assert_eq!(
+            ReadyFile::for_config(FsPath::new("/var/lib/careless-tunnel/mappings.json")).path,
+            FsPath::new("/var/lib/careless-tunnel").join(READY_FILE_NAME)
+        );
+        assert_eq!(
+            ReadyFile::for_config(FsPath::new("mappings.json")).path,
+            FsPath::new(".").join(READY_FILE_NAME)
+        );
+    }
+
+    #[test]
+    fn bodies_are_refused_where_none_is_expected() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut map = HeaderMap::new();
+            for (name, value) in pairs {
+                map.append(*name, HeaderValue::from_static(value));
+            }
+            map
+        };
+        assert!(reject_body(&headers(&[])).is_ok());
+        assert!(reject_body(&headers(&[("content-length", "0")])).is_ok());
+        for refused in [
+            headers(&[("content-length", "1")]),
+            headers(&[("content-length", "abc")]),
+            headers(&[("transfer-encoding", "chunked")]),
+        ] {
+            assert_eq!(
+                reject_body(&refused).unwrap_err().status,
+                StatusCode::PAYLOAD_TOO_LARGE
+            );
+        }
+    }
+
     #[test]
     fn friendly_errors_explain_common_failures() {
         let auth = friendly_error("authentication failed");
@@ -956,17 +1400,16 @@ mod tests {
 
     #[tokio::test]
     async fn link_reports_state_transitions() {
-        let (ui, mut link) = ClientUi::start(ClientUiSettings {
-            bind: "127.0.0.1:0".parse().unwrap(),
-            server: "tunnel.example.com:9000".into(),
-            target_ip: IpAddr::from([127, 0, 0, 1]),
-            mappings: vec![Mapping::new(parse("tcp:25565"))],
-            config_path: None,
-        })
+        let (ui, mut link) = ClientUi::start(settings(
+            "127.0.0.1:0",
+            vec![Mapping::new(parse("tcp:25565"))],
+        ))
         .await
         .unwrap();
         let (ports, domains) = link.mappings();
         assert_eq!((ports.len(), domains.len()), (1, 0));
+        assert!(!link.has_pending_change());
+        assert!(link.reserved().blocking(ui.local_addr()).is_some());
         assert_eq!(link.state().connection, ConnectionState::Connecting);
         link.report_error("authentication failed");
         assert_eq!(link.state().connection, ConnectionState::Error);
@@ -989,6 +1432,61 @@ mod tests {
         assert!(probe_local_port(address).await);
         drop(listener);
         assert!(!probe_local_port(address).await);
+    }
+
+    #[tokio::test]
+    async fn prober_caches_results_for_its_ttl() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let prober = Prober::new(Duration::from_millis(300));
+        let once = || prober.probe(HashSet::from([address]));
+        assert!(once().await[&address]);
+        drop(listener);
+        // Still cached: no new connect within the TTL.
+        assert!(once().await[&address]);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(!once().await[&address]);
+    }
+
+    /// axum drops a handler when its client disconnects. An edit that has
+    /// started must still finish as a whole (validate, save, update state,
+    /// publish) instead of stopping halfway, for example after saving the
+    /// file but before the owner hears about it.
+    #[tokio::test]
+    async fn edits_finish_even_when_the_request_is_dropped() {
+        let (ui, mut link) = ClientUi::start(settings(
+            "127.0.0.1:0",
+            vec![Mapping::new(parse("tcp:25565"))],
+        ))
+        .await
+        .unwrap();
+        link.specs();
+        let app = App {
+            shared: link.shared.clone(),
+            csrf_token: String::new(),
+            origin: LocalOrigin::new(ui.local_addr()),
+        };
+        // Hold the edit lock so the edit is still pending when dropped.
+        let blocker = link.shared.edits.lock().await;
+        let mut request = Box::pin(app.edit(|state| {
+            let mut next = state.mappings.clone();
+            next.push(Mapping::new(parse("tcp:7777")));
+            Ok(next)
+        }));
+        assert!(
+            timeout(Duration::from_millis(50), &mut request)
+                .await
+                .is_err()
+        );
+        drop(request);
+        drop(blocker);
+
+        timeout(Duration::from_secs(1), link.changed())
+            .await
+            .expect("the edit must still be published");
+        assert_eq!(link.specs(), [parse("tcp:25565"), parse("tcp:7777")]);
+        assert_eq!(link.state().revision, 2);
+        ui.shutdown().await;
     }
 
     #[test]

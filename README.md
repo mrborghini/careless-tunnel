@@ -37,7 +37,8 @@ What this does automatically:
   (`x86_64` or `aarch64`), verifies its SHA-256, inspects every archive member,
   and extracts only the `careless-tunnel` binary.
 - Creates a restricted `careless-tunnel` system user and generates a 256-bit
-  token in `/etc/careless-tunnel/tunnel.env` (`0640 root:careless-tunnel`). The
+  token in `/etc/careless-tunnel/tunnel.env` (`0600 root:root`; systemd reads
+  it before dropping privileges). The
   token is **never printed**.
 - Installs a hardened `careless-tunnel-server.service` with
   `--http-bind 0.0.0.0:80`, `--tls-bind 0.0.0.0:443`, and
@@ -69,8 +70,9 @@ and restores the previous proxy configuration, rather than leaving an HTTP-only
 proxy behind. With `--https-proxy` the server also enables
 [one-command client onboarding](#adding-client-devices-in-one-command-careless-tunnel-invite):
 `--status-bind 127.0.0.1:9001`, `--invite-bind 127.0.0.1:9002` and
-`--invite-public-url https://dnd.example.com`, with `/_ct/install/` routed to
-the invite endpoint ahead of the default upstream. Pass `--no-invites` to opt
+`--invite-public-url https://dnd.example.com`, with `/_ct/` routed to the
+invite endpoint ahead of the default upstream (buffering, caching and access
+logging off for that path). Pass `--no-invites` to opt
 out, or `--status-bind` / `--invite-bind` / `--invite-public-url` to choose
 your own addresses.)*
 
@@ -132,46 +134,57 @@ modifying disk. `install.sh` targets Linux with systemd; `--bind`,
 ## Adding Client Devices in One Command (`careless-tunnel invite`)
 
 Instead of copying the token and an install command by hand, the server can
-mint a **one-time, expiring install link** for each new device. On the server
-(installed with `--https-proxy`, see above):
+mint a **one-time, expiring invite** for each new device. On the server
+(installed with `--https-proxy dnd.example.com:30000`, see above, so the proxy
+forwards `https://dnd.example.com` to tunnel port `30000`):
 
 ```bash
-sudo careless-tunnel invite --expose "domain:dnd.example.com:30000 tcp:25565"
+sudo careless-tunnel invite --expose "tcp:30000 tcp:25565"
 ```
 
 It prints commands like these; send **one** of them to whoever sets up the
-device (inside a code block, so chat link previews do not fetch it):
+device:
 
 ```text
 Linux / macOS:
-  curl -fsSL https://dnd.example.com/_ct/install/<one-time-token> | sudo bash
+  curl -fsSL --proto '=https' --proto-redir '=https' https://dnd.example.com/_ct/bootstrap.sh | sudo bash -s -- https://dnd.example.com <one-time-code>
 Windows (PowerShell):
-  irm https://dnd.example.com/_ct/install/<one-time-token>.ps1 | iex
+  & ([scriptblock]::Create((irm -MaximumRedirection 0 'https://dnd.example.com/_ct/bootstrap.ps1'))) 'https://dnd.example.com' '<one-time-code>'
 ```
+
+The URLs carry no secret: they fetch the same static installer for every
+invite, so chat link previews cannot use up or leak an invite. The installer
+first checks the platform and privileges, then redeems the one-time code (sent
+in a request header, never in a URL) for the tunnel token and settings. Treat
+the whole command as a secret until the device has run it.
 
 What the device gets:
 
 | Platform | Installs | Token storage | Service |
 | --- | --- | --- | --- |
-| Linux (root) | `/usr/local/bin/careless-tunnel` | `/etc/careless-tunnel/tunnel.env` (`0600`) | hardened `careless-tunnel-owner.service` (systemd), restarted on every run |
-| macOS with `sudo` | `/usr/local/bin/careless-tunnel` | `/Library/Application Support/careless-tunnel/tunnel.env` (`0600`) | `com.careless-tunnel.owner` LaunchDaemon (starts at boot, runs as root) |
-| macOS without `sudo` (`curl ... \| bash`) | `~/.local/bin/careless-tunnel` | `~/.config/careless-tunnel/tunnel.env` (`0600`) | `com.careless-tunnel.owner` LaunchAgent (runs while you are logged in) |
+| Linux (root) | `/usr/local/bin/careless-tunnel` | `/etc/careless-tunnel/tunnel.env` (`0600 root:root`) | hardened `careless-tunnel-owner.service` (systemd), restarted on every run |
+| macOS with `sudo` | `/Library/Application Support/careless-tunnel/bin/careless-tunnel` (root-only directory) | `/Library/Application Support/careless-tunnel/tunnel.env` (`0600`) | `com.careless-tunnel.owner` LaunchDaemon (starts at boot, runs as root) |
+| macOS without `sudo` (same command without `sudo`) | `~/.local/bin/careless-tunnel` | `~/.config/careless-tunnel/tunnel.env` (`0600`) | `com.careless-tunnel.owner` LaunchAgent (runs while you are logged in) |
 | Windows | `%LOCALAPPDATA%\careless-tunnel` (`%ProgramFiles%` as Administrator) | `tunnel.token`, ACL limited to the user, SYSTEM and Administrators | `CarelessTunnelOwner` scheduled task (at logon; at startup as SYSTEM for Administrators) |
 
-Every script resolves one exact release tag, verifies the archive against that
-release's `SHA256SUMS` (`sha256sum`, `shasum -a 256` or `Get-FileHash`), inspects
-every archive member before extracting only the binary, and never puts the
-token on a command line, in a unit, plist or task argument: a small launcher
+Every installer refuses releases older than v0.3.0, resolves one exact release
+tag, downloads over HTTPS only, verifies the archive against that release's
+`SHA256SUMS` (`sha256sum`, `shasum -a 256` or `Get-FileHash`), inspects every
+archive member before extracting only the binary, and never puts the token on a
+command line, in a unit, plist or task argument: a small launcher
 (`run-owner.sh` / `run-owner.ps1`) reads the token file into
-`CARELESS_TUNNEL_TOKEN` and starts the owner.
+`CARELESS_TUNNEL_TOKEN` and starts the owner. On Windows a re-install stages and
+verifies everything first and restores the previous installation if the switch
+fails. The final banner shows the dashboard URL only once the owner has
+reported that its dashboard is up.
 
-Each link works **once** (the first `GET` atomically burns it, for either OS),
-expires after `--ttl` (default `15m`, `1m` to `24h`), and every miss returns the
-same `404`. Manage pending links with:
+Each code works **once** (the first redemption atomically uses it up), expires
+after `--ttl` (default `15m`, `1m` to `24h`), and every miss returns the same
+`404`. Manage pending invites with:
 
 ```bash
-sudo careless-tunnel invite list                # ids, specs and expiry; never tokens
-sudo careless-tunnel invite revoke <id>         # burn an unused link
+sudo careless-tunnel invite list                # ids, specs and expiry; never codes
+sudo careless-tunnel invite revoke <id>         # cancel an unused invite
 ```
 
 Useful options: `--target-ip <ip>` (forward to another machine on the device's
@@ -180,21 +193,39 @@ server's QUIC port), `--version vX.Y.Z` (default `latest`), `--repo
 <owner/name>`, `--public-url <url>` and `--admin-url <url>` (default
 `CARELESS_TUNNEL_ADMIN_URL`, then `http://127.0.0.1:9001`). `invite` reads the
 server token from `--token-file`, `CARELESS_TUNNEL_TOKEN`, or
-`/etc/careless-tunnel/tunnel.env` (hence `sudo`). Plaintext `http://` links to
-non-loopback hosts are refused unless you pass `--allow-insecure-http`.
+`/etc/careless-tunnel/tunnel.env` (hence `sudo`), signs its admin requests with
+a key derived from it (the token itself is never sent) and prints nothing the
+server did not sign. Plaintext `http://` invites to non-loopback hosts are
+refused unless you pass `--allow-insecure-http`.
 
-**Offline**, without the HTTP endpoint, render the script directly and move it
-to the device yourself (it embeds the token, so treat it like the token):
+On a server with native domain routing (`--http-bind` / `--tls-bind`, no
+`--https-proxy`), devices can claim hostnames directly:
 
 ```bash
-sudo careless-tunnel invite --stdout --server dnd.example.com --expose "tcp:25565" > owner.sh
-sudo careless-tunnel invite --out owner.ps1 --os windows --server dnd.example.com --expose "tcp:25565"
+sudo careless-tunnel invite --public-url https://dnd.example.com \
+  --expose "domain:dnd.example.com:30000 tcp:25565"
 ```
 
-Run them with `sudo bash owner.sh` (Linux/macOS, or plain `bash owner.sh` for a
+(The invite endpoint still needs an HTTPS front end; see below.) With
+`--https-proxy`, native `domain:` routes are disabled and the server rejects an
+owner that asks for one, so expose the proxy's upstream `tcp:` port instead.
+
+**Offline**, without the HTTP endpoint, render the script directly and move it
+to the device yourself. It embeds the token, so treat it like the token and
+write it into a private directory with `--out` (which creates a new file that
+only you can read and never overwrites one):
+
+```bash
+sudo careless-tunnel invite --out /root/owner.sh --server dnd.example.com --expose "tcp:25565"
+sudo careless-tunnel invite --out /root/owner.ps1 --os windows --server dnd.example.com --expose "tcp:25565"
+```
+
+The CLI prints the exact run command with the path quoted, for example
+`sudo bash -- '/path/owner.sh'` (Linux/macOS, or plain `bash -- ...` for a
 macOS LaunchAgent) or `powershell -NoProfile -ExecutionPolicy Bypass -File
-owner.ps1`, then delete the file. `--out` creates a new `0600` file and never
-overwrites one.
+'C:\path\owner.ps1'`; delete the file afterwards. On Windows, script block
+logging (if enabled by policy) records the text of scripts that run, so prefer
+the online invite there.
 
 Without `install.sh`, enable the endpoints by hand:
 
@@ -205,14 +236,17 @@ careless-tunnel serve --bind 0.0.0.0:9000 \
   --invite-public-url https://dnd.example.com
 ```
 
-and route `https://dnd.example.com/_ct/install/*` to `http://127.0.0.1:9002` in
-your HTTPS reverse proxy with buffering, caching and access logging disabled for
-that path (the URL itself is the secret). `--status-bind` must be loopback and
-every `/admin/invites` request needs `Authorization: Bearer <tunnel token>`;
-`--invite-bind` serves nothing but the install scripts. An invite hands out
-the shared tunnel token, so anyone who completes one can claim any port or
-hostname on the server, exactly like a manually installed owner. See
-[docs/invites.md](docs/invites.md) for the design and threat model.
+and route `https://dnd.example.com/_ct/` to `http://127.0.0.1:9002` in your
+HTTPS reverse proxy with buffering, caching and access logging disabled for
+that path (the redemption response carries the tunnel token). `--status-bind`
+and `--invite-bind` must be loopback (`--allow-insecure-http-invite` overrides
+the latter on purpose). The admin API answers only loopback `Host` names, refuses
+browser requests and needs the tunnel token (`Authorization: Bearer <token>`
+works for scripts); `--invite-bind` serves nothing but the two static
+installers and `POST /_ct/redeem`. An invite hands out the shared tunnel token,
+so anyone who completes one can claim any port or hostname on the server,
+exactly like a manually installed owner. See [docs/invites.md](docs/invites.md)
+for the design and threat model.
 
 ## Documentation
 
@@ -338,8 +372,9 @@ read -rsp 'Tunnel token: ' CARELESS_TOKEN; echo
 printf 'CARELESS_TUNNEL_TOKEN=%s\n' "$CARELESS_TOKEN" \
   | sudo tee /etc/careless-tunnel/tunnel.env >/dev/null
 unset CARELESS_TOKEN
-sudo chown root:careless-tunnel /etc/careless-tunnel/tunnel.env
-sudo chmod 0640 /etc/careless-tunnel/tunnel.env
+# systemd reads EnvironmentFile= as root, before dropping privileges.
+sudo chown root:root /etc/careless-tunnel/tunnel.env
+sudo chmod 0600 /etc/careless-tunnel/tunnel.env
 ```
 
 ## Basic tunnel
@@ -772,7 +807,10 @@ push to `main`, the `Release` workflow automatically:
    and Windows (x86-64) binaries, then packages them on one Linux runner:
    `.tar.gz` for Linux and macOS, `.zip` for Windows
    (`careless-tunnel-vX.Y.Z-<target>.{tar.gz,zip}`). Every archive contains the
-   binary, `LICENSE` (GPL-3.0-or-later), and `README.md`.
+   binary, `LICENSE` (GPL-3.0-or-later), `THIRD_PARTY_NOTICES.txt` (the licenses
+   of every bundled dependency) and `README.md`. Tarballs are reproducible
+   (sorted members, fixed owner and mtime, `gzip -n`), and each binary is smoke
+   tested with `--version` before packaging where the runner can execute it.
 3. Commits the new version, creates an annotated `vX.Y.Z` tag, and pushes both
    atomically.
 4. Creates a **draft** GitHub Release, uploads all five archives, `install.sh`, and

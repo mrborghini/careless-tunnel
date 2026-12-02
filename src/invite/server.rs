@@ -1,10 +1,18 @@
 //! HTTP endpoints for invites.
 //!
-//! * `--status-bind` (loopback only) serves `GET /status` and the bearer-token
-//!   protected admin API: `POST/GET /admin/invites`, `DELETE /admin/invites/{id}`.
-//! * `--invite-bind` serves nothing but `GET /_ct/install/{token}` and
-//!   `GET /_ct/install/{token}.ps1`. Every miss (unknown, used, expired or
-//!   malformed token, other paths, other methods) gets the same 404.
+//! * `--status-bind` (loopback only) serves `GET /status` and the
+//!   authenticated admin API: `POST/GET /admin/invites`,
+//!   `DELETE /admin/invites/{id}`. Requests must name the listener in a
+//!   loopback `Host`, must not carry `Origin` (no browser can drive it), and
+//!   must carry exactly one `Authorization` header: the CLI's `CT-HMAC`
+//!   signature (see [`super::auth`]; the token itself never crosses the
+//!   socket and every response is signed) or, for manual use with curl,
+//!   `Bearer <tunnel token>`.
+//! * `--invite-bind` serves nothing but the static, secret-free bootstrap
+//!   installers (`GET /_ct/bootstrap.sh`, `GET /_ct/bootstrap.ps1`) and the
+//!   one-time redemption `POST /_ct/redeem`, whose code travels in the
+//!   `X-Careless-Invite` header. Every miss (unknown, used, expired or
+//!   malformed code, other paths, other methods) gets the same 404.
 //!
 //! Both listeners admit a bounded number of connections, cap every connection
 //! at a fixed lifetime, and stop with the server's cancellation token.
@@ -21,9 +29,10 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
-    middleware::map_response,
+    body::{Body, to_bytes},
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next, map_response},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
@@ -41,10 +50,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::{
-    AdminConfig, ApiError, CreateError, CreateInviteRequest, CreateInviteResponse,
-    DEFAULT_INVITE_TTL, DEFAULT_REPO, DEFAULT_VERSION, INSTALL_PATH, InviteList, InviteSpec,
-    InviteStore, MAX_PENDING_INVITES, PublicUrl, ScriptOs, render_script, unix_command,
-    validate_embeddable_token, validate_ttl, windows_command,
+    AdminConfig, ApiError, BOOTSTRAP_PS1_PATH, BOOTSTRAP_SH_PATH, CreateError, CreateInviteRequest,
+    CreateInviteResponse, DEFAULT_INVITE_TTL, DEFAULT_REPO, DEFAULT_VERSION, INVITE_HEADER,
+    InviteList, InviteSpec, InviteStore, MAX_PENDING_INVITES, PublicUrl, REDEEM_PATH,
+    RedeemResponse, ScriptOs,
+    auth::{self, AdminKey, Refusal, SignedRequest, Verifier},
+    render_bootstrap, render_script, validate_embeddable_token, validate_ttl,
 };
 use crate::{
     crypto::sha256,
@@ -56,42 +67,23 @@ const MAX_HTTP_CONNECTIONS: usize = 64;
 const HTTP_CONNECTION_LIFETIME: Duration = Duration::from_secs(30);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const MAX_ADMIN_BODY: usize = 16 * 1024;
+const MAX_ADMIN_RESPONSE: usize = 1024 * 1024;
+/// The redemption request carries no meaningful body.
+const MAX_REDEEM_BODY: usize = 1024;
 const NOT_FOUND_BODY: &str = "not found\n";
-
-/// User agents of chat/link-preview crawlers. They get the uniform 404 and
-/// never consume an invite, so pasting a link into a chat does not burn it.
-const PREVIEW_AGENTS: &[&str] = &[
-    "slackbot",
-    "discordbot",
-    "facebookexternalhit",
-    "facebookcatalog",
-    "twitterbot",
-    "telegrambot",
-    "whatsapp",
-    "linkedinbot",
-    "skypeuripreview",
-    "microsoftpreview",
-    "mattermost",
-    "rocket.chat",
-    "iframely",
-    "embedly",
-    "redditbot",
-    "pinterestbot",
-    "googlebot",
-    "bingbot",
-    "applebot",
-    "bitlybot",
-    "vkshare",
-    "zoominfobot",
-];
 
 struct InviteState {
     store: InviteStore,
     admin_digest: [u8; 32],
-    /// The tunnel token, present only when the install endpoint is enabled.
+    verifier: Verifier,
+    /// The tunnel token, present only when the invite endpoint is enabled.
     tunnel_token: Option<SecretString>,
     public_url: Option<PublicUrl>,
     quic_port: u16,
+    /// Port of the admin listener, for the `Host` check.
+    status_port: u16,
+    bootstrap_sh: String,
+    bootstrap_ps1: String,
 }
 
 /// Listeners bound during server startup, before anything is spawned, so a
@@ -131,6 +123,16 @@ pub(crate) fn bind(
             "--invite-public-url requires --invite-bind".into(),
         ));
     }
+    if let Some(invite_bind) = config.invite_bind {
+        if !invite_bind.ip().is_loopback() && !config.allow_insecure_http {
+            return Err(Error::Cli(
+                "--invite-bind serves plaintext HTTP and redeems invite codes for the tunnel token: \
+                 bind it to loopback behind an HTTPS reverse proxy (for example 127.0.0.1:9002), or \
+                 pass --allow-insecure-http-invite to expose it on purpose"
+                    .into(),
+            ));
+        }
+    }
     let tunnel_token = match config.invite_bind {
         Some(_) => {
             validate_embeddable_token(token.expose_secret())?;
@@ -138,6 +140,8 @@ pub(crate) fn bind(
         }
         None => None,
     };
+    let bootstrap_sh = render_bootstrap(ScriptOs::Unix)?;
+    let bootstrap_ps1 = render_bootstrap(ScriptOs::Windows)?;
     let status = bind_tcp_addr(status_bind).map_err(|error| {
         Error::Other(format!("cannot bind --status-bind {status_bind}: {error}"))
     })?;
@@ -153,9 +157,13 @@ pub(crate) fn bind(
     let state = Arc::new(InviteState {
         store: InviteStore::default(),
         admin_digest: sha256(token.expose_secret().as_bytes()),
+        verifier: Verifier::new(AdminKey::derive(token)),
         tunnel_token,
         public_url: config.invite_public_url.clone(),
         quic_port,
+        status_port: status_addr.port(),
+        bootstrap_sh,
+        bootstrap_ps1,
     });
     Ok(Some(BoundInviteServers {
         state,
@@ -184,7 +192,7 @@ impl BoundInviteServers {
                 if !addr.ip().is_loopback() {
                     warn!(
                         %addr,
-                        "--invite-bind serves plaintext HTTP on a non-loopback address; put it behind an HTTPS reverse proxy"
+                        "--invite-bind serves plaintext HTTP on a non-loopback address (--allow-insecure-http-invite)"
                     );
                 }
             }
@@ -227,25 +235,35 @@ fn spawn_http(
 }
 
 fn admin_router(state: Arc<InviteState>) -> Router {
-    Router::new()
-        .route("/status", get(status))
+    let admin = Router::new()
         .route("/admin/invites", post(create_invite).get(list_invites))
         .route("/admin/invites/{id}", delete(revoke_invite))
+        .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
+    Router::new()
+        .route("/status", get(status))
+        .merge(admin)
         .fallback(admin_not_found)
         .layer(DefaultBodyLimit::max(MAX_ADMIN_BODY))
+        .layer(middleware::from_fn_with_state(state.clone(), admin_guard))
         .layer(map_response(harden_headers))
         .with_state(state)
 }
 
-/// Mounts nothing but the install-script route: `/admin/*`, `/status` and
-/// every other path fall through to the uniform 404.
+/// Mounts nothing but the bootstrap installers and the redemption endpoint:
+/// `/admin/*`, `/status` and every other path fall through to the uniform 404.
 fn invite_router(state: Arc<InviteState>) -> Router {
     Router::new()
         .route(
-            "/_ct/install/{file}",
-            get(install_script).fallback(uniform_not_found),
+            BOOTSTRAP_SH_PATH,
+            get(bootstrap_sh).fallback(uniform_not_found),
         )
+        .route(
+            BOOTSTRAP_PS1_PATH,
+            get(bootstrap_ps1).fallback(uniform_not_found),
+        )
+        .route(REDEEM_PATH, post(redeem).fallback(uniform_not_found))
         .fallback(uniform_not_found)
+        .layer(DefaultBodyLimit::max(MAX_REDEEM_BODY))
         .layer(map_response(harden_headers))
         .with_state(state)
 }
@@ -277,7 +295,7 @@ fn api_error(status: StatusCode, message: impl Into<String>) -> Response {
 fn unauthorized() -> Response {
     let mut response = api_error(
         StatusCode::UNAUTHORIZED,
-        "missing or invalid bearer token (use the server's tunnel token)",
+        "missing or invalid credentials (sign with the server's tunnel token)",
     );
     response.headers_mut().insert(
         header::WWW_AUTHENTICATE,
@@ -286,31 +304,128 @@ fn unauthorized() -> Response {
     response
 }
 
-/// Requires `Authorization: Bearer <tunnel token>`, compared as SHA-256
-/// digests in constant time. Browser requests (with `Origin`) are refused.
-/// Returns the rejection response, or `None` when the request is authorized.
-fn reject_unauthorized(state: &InviteState, headers: &HeaderMap) -> Option<Response> {
+/// The value of a header that must appear exactly once.
+fn single_header<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a HeaderValue> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?;
+    values.next().is_none().then_some(first)
+}
+
+/// `localhost`, a loopback IPv4 literal or a bracketed loopback IPv6 literal,
+/// with exactly the admin listener's port.
+fn is_loopback_authority(authority: &str, port: u16) -> bool {
+    let Some((host, given)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    if given.is_empty()
+        || given.len() > 5
+        || !given.bytes().all(|b| b.is_ascii_digit())
+        || given.parse::<u16>().ok() != Some(port)
+    {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let ip = match host.strip_prefix('[').and_then(|v6| v6.strip_suffix(']')) {
+        Some(v6) => v6.parse::<std::net::Ipv6Addr>().ok().map(IpAddr::V6),
+        None => host.parse::<std::net::Ipv4Addr>().ok().map(IpAddr::V4),
+    };
+    ip.is_some_and(|ip| ip.is_loopback())
+}
+
+/// DNS-rebinding and browser guard for every admin route, `/status` included:
+/// a loopback `Host` naming this listener, and no `Origin` at all.
+async fn admin_guard(
+    State(state): State<Arc<InviteState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    let host_ok = single_header(headers, &header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|host| is_loopback_authority(host, state.status_port));
+    if !host_ok {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "the admin API only answers requests addressed to its loopback address",
+        );
+    }
     if headers.contains_key(header::ORIGIN) {
-        return Some(api_error(
+        return api_error(
             StatusCode::FORBIDDEN,
             "browser Origin requests are not accepted",
-        ));
+        );
     }
-    let presented = headers
-        .get(header::AUTHORIZATION)
+    next.run(request).await
+}
+
+/// Requires exactly one `Authorization` header: a valid `CT-HMAC` signature
+/// (the response is then signed too) or `Bearer <tunnel token>`, compared as
+/// SHA-256 digests in constant time.
+async fn authenticate(
+    State(state): State<Arc<InviteState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(value) = single_header(request.headers(), &header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, token)| token.trim());
-    let Some(presented) = presented else {
-        return Some(unauthorized());
+    else {
+        return unauthorized();
     };
-    let digest = sha256(presented.as_bytes());
-    if bool::from(digest[..].ct_eq(&state.admin_digest[..])) {
-        None
-    } else {
-        Some(unauthorized())
+    let Some((scheme, params)) = value.split_once(' ') else {
+        return unauthorized();
+    };
+    if scheme.eq_ignore_ascii_case("bearer") {
+        let digest = sha256(params.trim().as_bytes());
+        if bool::from(digest[..].ct_eq(&state.admin_digest[..])) {
+            return next.run(request).await;
+        }
+        return unauthorized();
     }
+    if !scheme.eq_ignore_ascii_case(auth::SCHEME) {
+        return unauthorized();
+    }
+    let Some(signed) = SignedRequest::parse(params) else {
+        return unauthorized();
+    };
+    let (parts, body) = request.into_parts();
+    let Ok(body) = to_bytes(body, MAX_ADMIN_BODY).await else {
+        return api_error(StatusCode::PAYLOAD_TOO_LARGE, "request body is too large");
+    };
+    let path = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| parts.uri.path(), |path| path.as_str());
+    match state
+        .verifier
+        .verify(&signed, parts.method.as_str(), path, &body)
+    {
+        Ok(()) => {}
+        Err(Refusal::Busy) => {
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "too many recent requests");
+        }
+        Err(refusal) => {
+            debug!(?refusal, "admin request signature refused");
+            return unauthorized();
+        }
+    }
+    let response = next.run(Request::from_parts(parts, Body::from(body))).await;
+    sign_response(state.verifier.key(), &signed.nonce, response).await
+}
+
+async fn sign_response(key: &AdminKey, nonce: &str, response: Response) -> Response {
+    let (mut parts, body) = response.into_parts();
+    let Ok(body) = to_bytes(body, MAX_ADMIN_RESPONSE).await else {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, "response too large");
+    };
+    let signature = key.sign_response(nonce, parts.status.as_u16(), &body);
+    if let Ok(value) = HeaderValue::from_str(&signature) {
+        parts
+            .headers
+            .insert(HeaderName::from_static(auth::RESPONSE_HEADER), value);
+    }
+    Response::from_parts(parts, Body::from(body))
 }
 
 async fn status(State(state): State<Arc<InviteState>>) -> Response {
@@ -341,7 +456,7 @@ fn prepare_invite(
         Some(raw) => PublicUrl::parse(raw, request.allow_insecure_http, "--allow-insecure-http")?,
         None => state.public_url.clone().ok_or_else(|| {
             Error::Cli(
-                "no public URL for the invite link: pass --public-url or start the server with --invite-public-url"
+                "no public URL for the invite command: pass --public-url or start the server with --invite-public-url"
                     .into(),
             )
         })?,
@@ -355,7 +470,7 @@ fn prepare_invite(
         .as_deref()
         .map(|raw| {
             raw.parse::<IpAddr>()
-                .map_err(|_| Error::Cli(format!("invalid --target-ip `{raw}`")))
+                .map_err(|_| Error::Cli("invalid --target-ip: expected an IP address".into()))
         })
         .transpose()?;
     let ttl = validate_ttl(Duration::from_secs(
@@ -368,8 +483,9 @@ fn prepare_invite(
         request.repo.as_deref().unwrap_or(DEFAULT_REPO),
         request.version.as_deref().unwrap_or(DEFAULT_VERSION),
     )?;
-    // Render both scripts now, so an invite that is later consumed (and thereby
-    // burned) can never fail to render.
+    // Check now that the redemption payload and the equivalent offline script
+    // can be produced, so an invite that is later redeemed (and thereby
+    // burned) never fails.
     render_script(ScriptOs::Unix, &spec, tunnel_token)?;
     render_script(ScriptOs::Windows, &spec, tunnel_token)?;
     Ok(PreparedInvite {
@@ -379,25 +495,31 @@ fn prepare_invite(
     })
 }
 
-async fn create_invite(
-    State(state): State<Arc<InviteState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if let Some(response) = reject_unauthorized(&state, &headers) {
-        return response;
-    }
+/// A JSON parse error without any fragment of the rejected input.
+fn describe_json_error(error: &serde_json::Error) -> String {
+    let kind = match error.classify() {
+        serde_json::error::Category::Io => "unreadable",
+        serde_json::error::Category::Syntax => "malformed JSON",
+        serde_json::error::Category::Data => "unexpected fields or values",
+        serde_json::error::Category::Eof => "truncated JSON",
+    };
+    format!(
+        "invalid request: {kind} at line {} column {}",
+        error.line(),
+        error.column()
+    )
+}
+
+async fn create_invite(State(state): State<Arc<InviteState>>, body: Bytes) -> Response {
     let Some(tunnel_token) = state.tunnel_token.as_ref() else {
         return api_error(
             StatusCode::CONFLICT,
-            "the install endpoint is disabled; start the server with --invite-bind",
+            "the invite endpoint is disabled; start the server with --invite-bind",
         );
     };
     let request: CreateInviteRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
-        Err(error) => {
-            return api_error(StatusCode::BAD_REQUEST, format!("invalid request: {error}"));
-        }
+        Err(error) => return api_error(StatusCode::BAD_REQUEST, describe_json_error(&error)),
     };
     let prepared = match prepare_invite(&state, tunnel_token, request) {
         Ok(prepared) => prepared,
@@ -417,9 +539,6 @@ async fn create_invite(
             return api_error(StatusCode::BAD_REQUEST, "invalid invite lifetime");
         }
     };
-    let token = created.token.expose_secret();
-    let unix_url = prepared.public_url.install_url(token, ScriptOs::Unix);
-    let windows_url = prepared.public_url.install_url(token, ScriptOs::Windows);
     info!(
         id = %created.id,
         expose = %prepared.spec.expose().join(" "),
@@ -431,38 +550,25 @@ async fn create_invite(
         StatusCode::CREATED,
         Json(CreateInviteResponse {
             id: created.id,
-            token: token.to_owned(),
+            token: created.token.expose_secret().to_owned(),
             expires_at: created.expires_unix,
             expires_in_secs: created.expires_in.as_secs(),
             server: prepared.spec.server().to_owned(),
             expose: prepared.spec.expose().to_vec(),
-            unix_command: unix_command(&unix_url),
-            windows_command: windows_command(&windows_url),
-            unix_url,
-            windows_url,
+            public_url: prepared.public_url.as_str().to_owned(),
         }),
     )
         .into_response()
 }
 
-async fn list_invites(State(state): State<Arc<InviteState>>, headers: HeaderMap) -> Response {
-    if let Some(response) = reject_unauthorized(&state, &headers) {
-        return response;
-    }
+async fn list_invites(State(state): State<Arc<InviteState>>) -> Response {
     Json(InviteList {
         invites: state.store.list(),
     })
     .into_response()
 }
 
-async fn revoke_invite(
-    State(state): State<Arc<InviteState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    if let Some(response) = reject_unauthorized(&state, &headers) {
-        return response;
-    }
+async fn revoke_invite(State(state): State<Arc<InviteState>>, Path(id): Path<String>) -> Response {
     if state.store.revoke(&id) {
         info!(%id, "invite revoked");
         StatusCode::NO_CONTENT.into_response()
@@ -487,73 +593,64 @@ async fn uniform_not_found() -> Response {
     not_found_response()
 }
 
-fn is_link_preview(headers: &HeaderMap) -> bool {
-    let prefetch = [
-        header::HeaderName::from_static("purpose"),
-        header::HeaderName::from_static("sec-purpose"),
-        header::HeaderName::from_static("x-purpose"),
-        header::HeaderName::from_static("x-moz"),
-    ]
-    .iter()
-    .filter_map(|name| headers.get(name))
-    .filter_map(|value| value.to_str().ok())
-    .any(|value| {
-        let value = value.to_ascii_lowercase();
-        value.contains("prefetch") || value.contains("preview")
-    });
-    let agent = headers
-        .get(header::USER_AGENT)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    prefetch || PREVIEW_AGENTS.iter().any(|bot| agent.contains(bot))
+/// `GET /_ct/bootstrap.sh`: the same secret-free bytes for every request, so
+/// link previews, scanners and caches are harmless.
+async fn bootstrap_sh(State(state): State<Arc<InviteState>>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
+        state.bootstrap_sh.clone(),
+    )
+        .into_response()
 }
 
-/// `GET /_ct/install/{token}` and `GET /_ct/install/{token}.ps1`. The invite
-/// is removed from the store before the script is rendered, so concurrent
-/// fetches of one link can never both succeed. HEAD requests and link-preview
-/// crawlers get the uniform 404 without consuming anything.
-async fn install_script(
+/// `GET /_ct/bootstrap.ps1`: the secret-free Windows bootstrap.
+async fn bootstrap_ps1(State(state): State<Arc<InviteState>>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        state.bootstrap_ps1.clone(),
+    )
+        .into_response()
+}
+
+/// `POST /_ct/redeem` with the one-time code in exactly one
+/// `X-Careless-Invite` header. The invite is removed from the store before the
+/// response is built, so concurrent redemptions can never both succeed. The
+/// code never appears in a URL, so proxy access and error logs cannot record
+/// it. Browser requests (`Origin`) and every failure get the uniform 404.
+async fn redeem(
     State(state): State<Arc<InviteState>>,
     method: Method,
     headers: HeaderMap,
-    uri: Uri,
 ) -> Response {
-    if method != Method::GET || is_link_preview(&headers) {
+    if method != Method::POST || headers.contains_key(header::ORIGIN) {
         return not_found_response();
     }
-    let Some(file) = uri.path().strip_prefix(INSTALL_PATH) else {
+    let Some(code) = single_header(&headers, &HeaderName::from_static(INVITE_HEADER))
+        .and_then(|value| value.to_str().ok())
+    else {
         return not_found_response();
-    };
-    let (token, os) = match file.strip_suffix(".ps1") {
-        Some(token) => (token, ScriptOs::Windows),
-        None => (file, ScriptOs::Unix),
     };
     let Some(tunnel_token) = state.tunnel_token.as_ref() else {
         return not_found_response();
     };
-    let Some((id, spec)) = state.store.consume(token) else {
+    let Some((id, spec)) = state.store.consume(code.trim()) else {
         return not_found_response();
     };
-    match render_script(os, &spec, tunnel_token) {
-        Ok(script) => {
-            info!(%id, os = os.label(), "invite consumed");
-            let content_type = match os {
-                ScriptOs::Unix => "text/x-shellscript; charset=utf-8",
-                ScriptOs::Windows => "text/plain; charset=utf-8",
-            };
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, content_type)],
-                script,
-            )
-                .into_response()
-        }
-        Err(error) => {
-            warn!(%id, %error, "invite consumed but its script could not be rendered");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
+    info!(%id, "invite redeemed");
+    (
+        StatusCode::OK,
+        Json(RedeemResponse {
+            tunnel_token: tunnel_token.expose_secret().to_owned(),
+            server: spec.server().to_owned(),
+            expose: spec.expose().to_vec(),
+            target_ip: spec.target_ip().map(|ip| ip.to_string()),
+            repo: spec.repo().to_owned(),
+            version: spec.version().to_owned(),
+        }),
+    )
+        .into_response()
 }
 
 /// A TCP listener that admits at most `permits` connections at once and
@@ -667,36 +764,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_crawlers_and_prefetches_are_detected() {
-        let mut headers = HeaderMap::new();
-        assert!(!is_link_preview(&headers));
-        headers.insert(header::USER_AGENT, HeaderValue::from_static("curl/8.7.1"));
-        assert!(!is_link_preview(&headers));
-        headers.insert(
-            header::USER_AGENT,
-            HeaderValue::from_static(
-                "Mozilla/5.0 (Windows NT; Windows NT 10.0) WindowsPowerShell/5.1",
-            ),
-        );
-        assert!(!is_link_preview(&headers));
-        headers.insert(
-            header::USER_AGENT,
-            HeaderValue::from_static(
-                "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
-            ),
-        );
-        assert!(is_link_preview(&headers));
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::USER_AGENT,
-            HeaderValue::from_static("Slackbot-LinkExpanding 1.0"),
-        );
-        assert!(is_link_preview(&headers));
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "sec-purpose",
-            HeaderValue::from_static("prefetch;prerender"),
-        );
-        assert!(is_link_preview(&headers));
+    fn admin_host_must_be_loopback_with_the_listener_port() {
+        for allowed in [
+            "127.0.0.1:9001",
+            "127.0.0.2:9001",
+            "localhost:9001",
+            "LOCALHOST:9001",
+            "[::1]:9001",
+        ] {
+            assert!(is_loopback_authority(allowed, 9001), "{allowed}");
+        }
+        for denied in [
+            "127.0.0.1",
+            "127.0.0.1:9002",
+            "evil.example:9001",
+            "127.0.0.1.evil.example:9001",
+            "[::1]",
+            "::1:9001",
+            "203.0.113.1:9001",
+            "127.0.0.1:+9001",
+            "",
+        ] {
+            assert!(!is_loopback_authority(denied, 9001), "{denied}");
+        }
+    }
+
+    #[test]
+    fn json_errors_never_echo_the_input() {
+        let error =
+            serde_json::from_slice::<CreateInviteRequest>(br#"{"expose":"SENTINEL-secret"}"#)
+                .unwrap_err();
+        let message = describe_json_error(&error);
+        assert!(!message.contains("SENTINEL"), "{message}");
+        assert!(message.contains("line 1"), "{message}");
     }
 }

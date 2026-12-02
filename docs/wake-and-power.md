@@ -149,6 +149,21 @@ loopback bind address is refused. There is no authentication, because reaching i
 already means local access, but requests carrying a browser `Origin` header are
 rejected on mutations so a web page cannot drive it through a user's browser.
 
+Because the API trusts local callers, tunneled traffic must never reach it. With
+`--poweroff-after`, a mapping whose local target is the `--inhibit-api` port on
+a loopback or unspecified address is refused at startup, when loading
+`--config`, and on every dashboard edit. The owner also refuses such a forwarded
+TCP connection at connect time. `--inhibit-api` and `--ui-bind` cannot share an
+address.
+
+The API belongs to the current owner session. It starts before the session
+forwards any traffic. When the session ends (disconnect, shutdown, or a
+dashboard edit that renegotiates the mappings), the owner stops it and waits
+until its socket is closed. In-flight requests get up to 2 seconds. So the next
+session can bind the same address right away. Leases are kept per session, so a
+renegotiation clears them; clients should renew leases well before they expire,
+as the examples below do.
+
 Read the current state:
 
 ```bash

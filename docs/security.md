@@ -197,7 +197,8 @@ is.
 ## Handling the token in practice
 
 Prefer the environment. `CARELESS_TUNNEL_TOKEN` is what the systemd units in the
-root README use, through an `EnvironmentFile` that is `0640` and owned by root.
+root README use, through an `EnvironmentFile` that is `0600 root:root` (systemd
+reads it as root before dropping privileges).
 
 `install.sh` never prints the token: not on a fresh install, not after
 `--rotate-token`, and not in `--dry-run` output or in the generated units. It
@@ -208,10 +209,13 @@ alphabet before it is written, so a token cannot inject extra systemd
 environment assignments or break out of quoting.
 
 `careless-tunnel invite` hands the same token to new devices through one-time
-install links. The link's own secret is single use, short lived and stored only
-as a digest, and the installed device keeps the token in a private file that a
-launcher reads into the environment; see [invites.md](invites.md) for the
-threat model. A device installed through an invite is an ordinary owner with the
+invite codes. The device runs a static, secret-free installer that redeems the
+code with one `POST` (code in a header, never in a URL); the code is single use,
+short lived and stored only as a digest, and the installed device keeps the
+token in a private file that a launcher reads into the environment. The CLI
+authenticates to the loopback admin API with an HMAC key derived from the token
+and never sends the token itself; see [invites.md](invites.md) for the threat
+model. A device installed through an invite is an ordinary owner with the
 shared token, so the revocation story below applies to it as well.
 
 The inline `token:<value>` form exists for interactive use and is genuinely less
@@ -230,8 +234,10 @@ monitor with the new token afterwards.
 The owner's dashboard (`client_ui.rs`) can change which local ports are
 exposed, so it is treated as sensitive even though it is never given the token.
 It refuses non-loopback binds, rejects any `Host` that is not a loopback name
-with its own port (DNS rebinding), and requires a per-process CSRF token plus a
-same-origin `Origin` (when sent) for every state change. Loopback still means
+with its own port (DNS rebinding), and requires a per-process CSRF token plus
+exactly one same-origin `Origin` (same scheme, host and port as `Host`) for every
+state change. Mappings may never target the dashboard's own socket or the
+`--inhibit-api` socket. Loopback still means
 any local user or program can drive it. Run shared machines with `--no-ui`. See
 [client-ui.md](client-ui.md#security).
 

@@ -255,10 +255,12 @@ jobs:
             os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04
+          # macos-14 runner images are being retired; macos-15 is Apple
+          # silicon and cross-compiles the x86_64 target.
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
           - target: x86_64-pc-windows-msvc
             os: windows-2022
     runs-on: ${{ matrix.os }}
@@ -296,6 +298,8 @@ jobs:
           set -euo pipefail
           actual="$(cargo metadata --locked --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "careless-tunnel") | .version')"
+          # jq on the Windows runner ends its output with CRLF.
+          actual="${actual//$'\r'/}"
           if [[ "$actual" != "$VERSION" ]]; then
             echo "Building version $actual but releasing $VERSION" >&2
             exit 1
@@ -324,6 +328,43 @@ jobs:
           [[ "$want" == "aarch64" ]] && want="arm64"
           [[ "$(lipo -archs "$binary")" == "$want" ]]
 
+      # Run every binary the runner can execute: natively, or the x86_64 macOS
+      # build under Rosetta 2 when the runner has it. The cross-compiled
+      # aarch64 Linux binary cannot run on this x86_64 runner.
+      - name: Smoke-test release binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          exe=""
+          if [[ "$TARGET" == *-windows-* ]]; then
+            exe=".exe"
+          fi
+          binary="target/$TARGET/release/careless-tunnel$exe"
+          runner=()
+          case "$TARGET" in
+            aarch64-unknown-linux-gnu)
+              echo "Skipping: $TARGET is cross-compiled and cannot run on this runner"
+              exit 0
+              ;;
+            x86_64-apple-darwin)
+              if ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+                echo "Skipping: Rosetta 2 is not available to run $TARGET"
+                exit 0
+              fi
+              runner=(arch -x86_64)
+              ;;
+          esac
+          actual="$(${runner[@]+"${runner[@]}"} "$binary" --version)"
+          actual="${actual//$'\r'/}"
+          if [[ "$actual" != "careless-tunnel $VERSION" ]]; then
+            echo "$binary --version printed '$actual', expected 'careless-tunnel $VERSION'" >&2
+            exit 1
+          fi
+          echo "$actual"
+
       - name: Stage release binary
         shell: bash
         env:
@@ -346,8 +387,9 @@ jobs:
           retention-days: 1
 
   # Every archive is assembled on one Linux runner from the built binaries, so
-  # all of them get identical, reproducible metadata and the same LICENSE and
-  # README.md (GPL-3.0-or-later) from the built commit.
+  # all of them get identical, reproducible metadata and the same LICENSE,
+  # README.md (GPL-3.0-or-later) and THIRD_PARTY_NOTICES.txt from the built
+  # commit.
   package:
     needs: [prepare, build]
     if: needs.prepare.outputs.should_release == 'true'
@@ -356,6 +398,16 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.prepare.outputs.build_sha }}
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      # The shipped notices must match the locked dependency graph exactly.
+      - name: Check third-party notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          python3 scripts/third_party_notices.py --check
 
       - name: Download release binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -376,15 +428,30 @@ jobs:
             aarch64-apple-darwin
             x86_64-pc-windows-msvc
           )
-          mkdir -p stage dist
+          rm -rf stage dist dist-again
           for target in "${targets[@]}"; do
             package="careless-tunnel-v${VERSION}-${target}"
             mkdir -p "stage/$package"
+            chmod 0755 "stage/$package"
             install -m 0644 LICENSE "stage/$package/LICENSE"
             install -m 0644 README.md "stage/$package/README.md"
+            install -m 0644 THIRD_PARTY_NOTICES.txt "stage/$package/THIRD_PARTY_NOTICES.txt"
             if [[ "$target" == *-windows-* ]]; then
               install -m 0755 "bins/bin-$target/careless-tunnel.exe" "stage/$package/careless-tunnel.exe"
-              python3 - "$package" "dist/$package.zip" <<'PY'
+            else
+              install -m 0755 "bins/bin-$target/careless-tunnel" "stage/$package/careless-tunnel"
+            fi
+          done
+
+          # Byte-reproducible archives: sorted members, fixed timestamps,
+          # owners and modes, and gzip without a file name or timestamp.
+          package_all() {
+            local out="$1" target package
+            mkdir -p "$out"
+            for target in "${targets[@]}"; do
+              package="careless-tunnel-v${VERSION}-${target}"
+              if [[ "$target" == *-windows-* ]]; then
+                python3 - "$package" "$out/$package.zip" <<'PY'
           import pathlib
           import sys
           import zipfile
@@ -393,25 +460,43 @@ jobs:
           stamp = (1980, 1, 1, 0, 0, 0)
           with zipfile.ZipFile(output, "w") as archive:
               directory = zipfile.ZipInfo(f"{package}/", date_time=stamp)
+              directory.create_system = 3
               directory.external_attr = (0o40755 << 16) | 0x10
               archive.writestr(directory, b"")
               for name, mode in (
                   ("careless-tunnel.exe", 0o100755),
                   ("LICENSE", 0o100644),
                   ("README.md", 0o100644),
+                  ("THIRD_PARTY_NOTICES.txt", 0o100644),
               ):
                   info = zipfile.ZipInfo(f"{package}/{name}", date_time=stamp)
+                  info.create_system = 3
                   info.external_attr = mode << 16
                   info.compress_type = zipfile.ZIP_DEFLATED
                   archive.writestr(info, pathlib.Path("stage", package, name).read_bytes())
           PY
-              python3 -m zipfile -l "dist/$package.zip"
-            else
-              install -m 0755 "bins/bin-$target/careless-tunnel" "stage/$package/careless-tunnel"
-              tar -C stage --owner=0 --group=0 --numeric-owner -czf "dist/$package.tar.gz" "$package"
-              tar -tzf "dist/$package.tar.gz"
-            fi
+              else
+                tar -C stage --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+                  --format=gnu -cf - "$package" | gzip -n -9 > "$out/$package.tar.gz"
+              fi
+            done
+          }
+
+          package_all dist
+          # Packaging again with fresh file timestamps must give identical bytes.
+          find stage -exec touch {} +
+          package_all dist-again
+          for archive in dist/*; do
+            cmp "$archive" "dist-again/$(basename "$archive")"
           done
+          rm -rf dist-again
+          for archive in dist/*.tar.gz; do
+            tar -tvzf "$archive"
+          done
+          for archive in dist/*.zip; do
+            python3 -m zipfile -l "$archive"
+          done
+          (cd dist && sha256sum ./*)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -537,7 +622,7 @@ jobs:
             members="$(tar -tzf "$archive" | LC_ALL=C sort)"
             package="$(basename "$archive" .tar.gz)"
             want="$(printf '%s\n' "$package/" "$package/LICENSE" "$package/README.md" \
-              "$package/careless-tunnel" | LC_ALL=C sort)"
+              "$package/THIRD_PARTY_NOTICES.txt" "$package/careless-tunnel" | LC_ALL=C sort)"
             if [[ "$members" != "$want" ]]; then
               printf 'Unexpected members in %s:\n%s\n' "$archive" "$members" >&2
               exit 1
@@ -548,7 +633,7 @@ jobs:
               "$archive" | LC_ALL=C sort)"
             package="$(basename "$archive" .zip)"
             want="$(printf '%s\n' "$package/" "$package/LICENSE" "$package/README.md" \
-              "$package/careless-tunnel.exe" | LC_ALL=C sort)"
+              "$package/THIRD_PARTY_NOTICES.txt" "$package/careless-tunnel.exe" | LC_ALL=C sort)"
             if [[ "$members" != "$want" ]]; then
               printf 'Unexpected members in %s:\n%s\n' "$archive" "$members" >&2
               exit 1

@@ -1,5 +1,6 @@
-//! End-to-end tests for `careless-tunnel invite`: the admin API, the one-time
-//! install endpoint, the CLI (online and offline) and the generated scripts.
+//! End-to-end tests for `careless-tunnel invite`: the admin API, the static
+//! bootstraps and the one-time redemption endpoint, the CLI (online and
+//! offline) and the generated scripts.
 
 use std::{
     net::SocketAddr,
@@ -11,7 +12,7 @@ use std::{
 use assert_cmd::Command;
 use careless_tunnel::{
     cli::ServerConfig,
-    invite::{AdminConfig, MAX_PENDING_INVITES, PublicUrl},
+    invite::{AdminConfig, MAX_PENDING_INVITES, PublicUrl, ScriptOs, render_bootstrap},
     tunnel::{RunningServer, start_server},
 };
 use predicates::prelude::*;
@@ -52,6 +53,7 @@ fn invite_admin(public_url: Option<&str>) -> AdminConfig {
         status_bind: Some("127.0.0.1:0".parse().unwrap()),
         invite_bind: Some("127.0.0.1:0".parse().unwrap()),
         invite_public_url: public_url.map(|url| PublicUrl::parse(url, false, "--flag").unwrap()),
+        allow_insecure_http: false,
     }
 }
 
@@ -104,8 +106,20 @@ async fn http(
     headers: &[(&str, &str)],
     body: Option<&str>,
 ) -> HttpResponse {
-    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
-    for (name, value) in headers {
+    let mut request = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
+    // A test may send its own (or no) Host header with ("Host", ...) / ("Host", "").
+    match headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+    {
+        Some((_, "")) => {}
+        Some((_, host)) => request.push_str(&format!("Host: {host}\r\n")),
+        None => request.push_str(&format!("Host: {addr}\r\n")),
+    }
+    for (name, value) in headers
+        .iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("host"))
+    {
         request.push_str(&format!("{name}: {value}\r\n"));
     }
     match body {
@@ -176,6 +190,18 @@ fn invite_token(created: &Value) -> String {
     created["token"].as_str().unwrap().to_owned()
 }
 
+/// `POST /_ct/redeem` with the code in the `X-Careless-Invite` header.
+async fn redeem(invite: SocketAddr, code: &str) -> HttpResponse {
+    http(
+        invite,
+        "POST",
+        "/_ct/redeem",
+        &[("X-Careless-Invite", code), ("Content-Length", "0")],
+        None,
+    )
+    .await
+}
+
 fn assert_hardened(response: &HttpResponse) {
     assert_eq!(response.header("cache-control"), Some("no-store"));
     assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
@@ -194,96 +220,157 @@ fn assert_uniform_404(response: &HttpResponse) {
 }
 
 #[tokio::test]
-async fn unix_invite_is_served_once_then_burned() {
+async fn invites_are_redeemed_once_for_the_token_and_settings() {
     let (server, status, invite) = start_invites().await;
     let created = create_ok(status).await;
-    let token = invite_token(&created);
+    let code = invite_token(&created);
+    assert_eq!(code.len(), 43);
     assert_eq!(
         created["server"],
         "invite.example.com:".to_owned() + &server.quic_addr().port().to_string()
     );
-    assert_eq!(
-        created["unix_url"],
-        format!("{PUBLIC_URL}/_ct/install/{token}")
-    );
-    assert_eq!(
-        created["unix_command"],
-        format!("curl -fsSL {PUBLIC_URL}/_ct/install/{token} | sudo bash")
-    );
-    assert_eq!(
-        created["windows_command"],
-        format!("irm {PUBLIC_URL}/_ct/install/{token}.ps1 | iex")
-    );
+    assert_eq!(created["public_url"], PUBLIC_URL);
+    // The server no longer hands out ready-made shell commands.
+    assert!(created.get("unix_command").is_none(), "{created}");
+    assert!(created.get("windows_command").is_none(), "{created}");
 
-    let path = format!("/_ct/install/{token}");
-    let first = http(invite, "GET", &path, &[], None).await;
-    assert_eq!(first.status, 200);
-    assert_eq!(
-        first.header("content-type"),
-        Some("text/x-shellscript; charset=utf-8")
-    );
+    let first = redeem(invite, &code).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.header("content-type"), Some("application/json"));
     assert_hardened(&first);
-    assert!(first.body.starts_with("#!/usr/bin/env bash\n"));
+    assert_eq!(
+        first.json(),
+        serde_json::json!({
+            "tunnel_token": TOKEN,
+            "server": created["server"],
+            "expose": ["domain:dnd.example.com:30000", "tcp:25565"],
+            "target_ip": "192.168.1.20",
+            "repo": "mrborghini/careless-tunnel",
+            "version": "latest",
+        })
+    );
+    // Compact, in field order: the bootstraps parse exactly this shape.
     assert!(
-        first
-            .body
-            .contains("CT_EXPOSE='domain:dnd.example.com:30000 tcp:25565'")
-    );
-    assert!(first.body.contains("CT_TARGET_IP='192.168.1.20'"));
-    assert_eq!(
-        first.body.matches(&format!("CT_TOKEN='{TOKEN}'")).count(),
-        1
+        first.body.starts_with("{\"tunnel_token\":\""),
+        "{}",
+        first.body
     );
 
-    let second = http(invite, "GET", &path, &[], None).await;
+    let second = redeem(invite, &code).await;
     assert_uniform_404(&second);
-    let windows = http(invite, "GET", &format!("{path}.ps1"), &[], None).await;
-    assert_uniform_404(&windows);
     server.shutdown().await;
 }
 
 #[tokio::test]
-async fn windows_invite_is_served_once_and_burns_the_unix_link_too() {
+async fn bootstraps_are_static_secret_free_and_never_consume_an_invite() {
     let (server, status, invite) = start_invites().await;
-    let token = invite_token(&create_ok(status).await);
-    let response = http(
-        invite,
-        "GET",
-        &format!("/_ct/install/{token}.ps1"),
-        &[],
-        None,
-    )
-    .await;
-    assert_eq!(response.status, 200);
-    assert_eq!(
-        response.header("content-type"),
-        Some("text/plain; charset=utf-8")
-    );
-    assert_hardened(&response);
-    assert!(response.body.contains("$ErrorActionPreference = 'Stop'"));
-    assert!(response.body.contains(&format!("$CtToken = '{TOKEN}'")));
-    let unix = http(invite, "GET", &format!("/_ct/install/{token}"), &[], None).await;
-    assert_uniform_404(&unix);
-    server.shutdown().await;
-}
-
-#[tokio::test]
-async fn unknown_malformed_and_foreign_paths_get_the_same_404() {
-    let (server, status, invite) = start_invites().await;
-    let token = invite_token(&create_ok(status).await);
-    let mut forged = token.clone();
-    forged.replace_range(0..1, if token.starts_with('A') { "B" } else { "A" });
-    for path in [
-        format!("/_ct/install/{forged}"),
-        format!("/_ct/install/{forged}.ps1"),
-        "/_ct/install/short".to_owned(),
-        "/_ct/install/".to_owned(),
-        "/_ct/install/%2e%2e".to_owned(),
-        "/admin/invites".to_owned(),
-        "/status".to_owned(),
-        "/".to_owned(),
+    let code = invite_token(&create_ok(status).await);
+    for (path, os, content_type) in [
+        (
+            "/_ct/bootstrap.sh",
+            ScriptOs::Unix,
+            "text/x-shellscript; charset=utf-8",
+        ),
+        (
+            "/_ct/bootstrap.ps1",
+            ScriptOs::Windows,
+            "text/plain; charset=utf-8",
+        ),
     ] {
-        let response = http(invite, "GET", &path, &[], None).await;
+        let first = http(invite, "GET", path, &[], None).await;
+        assert_eq!(first.status, 200, "{path}");
+        assert_eq!(first.header("content-type"), Some(content_type));
+        assert_hardened(&first);
+        assert_eq!(first.body, render_bootstrap(os).unwrap());
+        assert!(!first.body.contains(TOKEN), "{path}");
+        assert!(!first.body.contains(&code), "{path}");
+        // Link previews, prefetchers and HEAD requests see the same static file.
+        for agent in [
+            "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)",
+            "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+        ] {
+            let preview = http(invite, "GET", path, &[("User-Agent", agent)], None).await;
+            assert_eq!(preview.body, first.body);
+        }
+        let head = http(invite, "HEAD", path, &[], None).await;
+        assert_eq!(head.status, 200);
+    }
+    assert_eq!(redeem(invite, &code).await.status, 200);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn redemption_needs_one_post_with_exactly_one_invite_header() {
+    let (server, status, invite) = start_invites().await;
+    let code = invite_token(&create_ok(status).await);
+    let mut forged = code.clone();
+    forged.replace_range(0..1, if code.starts_with('A') { "B" } else { "A" });
+    for (method, path, headers) in [
+        (
+            "GET",
+            "/_ct/redeem".to_owned(),
+            vec![("X-Careless-Invite", code.as_str())],
+        ),
+        (
+            "PUT",
+            "/_ct/redeem".to_owned(),
+            vec![("X-Careless-Invite", code.as_str())],
+        ),
+        ("POST", "/_ct/redeem".to_owned(), vec![]),
+        ("POST", format!("/_ct/redeem?code={code}"), vec![]),
+        ("POST", format!("/_ct/redeem/{code}"), vec![]),
+        ("GET", format!("/_ct/install/{code}"), vec![]),
+        (
+            "POST",
+            "/_ct/redeem".to_owned(),
+            vec![("X-Careless-Invite", forged.as_str())],
+        ),
+        (
+            "POST",
+            "/_ct/redeem".to_owned(),
+            vec![("X-Careless-Invite", "short")],
+        ),
+        (
+            "POST",
+            "/_ct/redeem".to_owned(),
+            vec![
+                ("X-Careless-Invite", code.as_str()),
+                ("X-Careless-Invite", code.as_str()),
+            ],
+        ),
+        // A browser (cross-site form or fetch) always sends Origin.
+        (
+            "POST",
+            "/_ct/redeem".to_owned(),
+            vec![
+                ("X-Careless-Invite", code.as_str()),
+                ("Origin", "https://evil.example"),
+            ],
+        ),
+    ] {
+        let mut headers = headers;
+        headers.push(("Content-Length", "0"));
+        let response = http(invite, method, &path, &headers, None).await;
+        assert_uniform_404(&response);
+    }
+    // None of the misses consumed the real invite.
+    assert_eq!(redeem(invite, &code).await.status, 200);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn unknown_and_foreign_paths_get_the_same_404() {
+    let (server, _, invite) = start_invites().await;
+    for path in [
+        "/_ct/install/short",
+        "/_ct/install/",
+        "/_ct/%2e%2e",
+        "/_ct/bootstrap.sh/x",
+        "/admin/invites",
+        "/status",
+        "/",
+    ] {
+        let response = http(invite, "GET", path, &[], None).await;
         assert_uniform_404(&response);
     }
     // Admin routes are not mounted on the invite listener for any method.
@@ -305,51 +392,31 @@ async fn unknown_malformed_and_foreign_paths_get_the_same_404() {
     )
     .await;
     assert_uniform_404(&delete);
-    let other_method = http(invite, "POST", &format!("/_ct/install/{token}"), &[], None).await;
-    assert_uniform_404(&other_method);
-    // None of the misses consumed the real invite.
-    let real = http(invite, "GET", &format!("/_ct/install/{token}"), &[], None).await;
-    assert_eq!(real.status, 200);
-    server.shutdown().await;
-}
-
-#[tokio::test]
-async fn head_requests_and_link_previews_never_consume_an_invite() {
-    let (server, status, invite) = start_invites().await;
-    let token = invite_token(&create_ok(status).await);
-    let path = format!("/_ct/install/{token}");
-    let head = http(invite, "HEAD", &path, &[], None).await;
-    assert_eq!(head.status, 404);
-    for agent in [
-        "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)",
-        "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
-        "TelegramBot (like TwitterBot)",
-        "WhatsApp/2.23.20.0",
-    ] {
-        let preview = http(invite, "GET", &path, &[("User-Agent", agent)], None).await;
-        assert_uniform_404(&preview);
-    }
-    let prefetch = http(invite, "GET", &path, &[("Sec-Purpose", "prefetch")], None).await;
-    assert_uniform_404(&prefetch);
-    let real = http(invite, "GET", &path, &[("User-Agent", "curl/8.7.1")], None).await;
-    assert_eq!(real.status, 200);
+    let post_bootstrap = http(
+        invite,
+        "POST",
+        "/_ct/bootstrap.sh",
+        &[("Content-Length", "0")],
+        None,
+    )
+    .await;
+    assert_uniform_404(&post_bootstrap);
     server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_fetches_of_one_link_succeed_exactly_once() {
+async fn concurrent_redemptions_of_one_code_succeed_exactly_once() {
     let (server, status, invite) = start_invites().await;
-    let token = invite_token(&create_ok(status).await);
-    let path = format!("/_ct/install/{token}");
-    let fetches: Vec<_> = (0..16)
+    let code = invite_token(&create_ok(status).await);
+    let redemptions: Vec<_> = (0..16)
         .map(|_| {
-            let path = path.clone();
-            tokio::spawn(async move { http(invite, "GET", &path, &[], None).await.status })
+            let code = code.clone();
+            tokio::spawn(async move { redeem(invite, &code).await.status })
         })
         .collect();
     let mut statuses = Vec::new();
-    for fetch in fetches {
-        statuses.push(fetch.await.unwrap());
+    for redemption in redemptions {
+        statuses.push(redemption.await.unwrap());
     }
     assert_eq!(statuses.iter().filter(|status| **status == 200).count(), 1);
     assert_eq!(statuses.iter().filter(|status| **status == 404).count(), 15);
@@ -386,19 +453,62 @@ async fn admin_api_requires_the_bearer_token() {
         .await;
         assert_eq!(revoked.status, 401, "{headers:?}");
     }
-    // Browser requests are refused even with the right token.
-    let browser = http(
+    // Browser requests are refused even with the right token, /status included.
+    for path in ["/admin/invites", "/status"] {
+        let browser = http(
+            status,
+            "GET",
+            path,
+            &[
+                ("Authorization", &bearer()),
+                ("Origin", "https://evil.example"),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(browser.status, 403, "{path}");
+    }
+    // DNS rebinding: only the loopback address with this listener's port.
+    let wrong_port = format!("127.0.0.1:{}", status.port().wrapping_add(1).max(1));
+    for host in [
+        "evil.example",
+        "evil.example:80",
+        wrong_port.as_str(),
+        "127.0.0.1",
+        "",
+    ] {
+        for path in ["/admin/invites", "/status"] {
+            let response = http(
+                status,
+                "GET",
+                path,
+                &[("Authorization", &bearer()), ("Host", host)],
+                None,
+            )
+            .await;
+            assert_eq!(response.status, 403, "Host {host:?} {path}");
+        }
+    }
+    let localhost = format!("localhost:{}", status.port());
+    let response = http(
         status,
         "GET",
         "/admin/invites",
-        &[
-            ("Authorization", &bearer()),
-            ("Origin", "https://evil.example"),
-        ],
+        &[("Authorization", &bearer()), ("Host", &localhost)],
         None,
     )
     .await;
-    assert_eq!(browser.status, 403);
+    assert_eq!(response.status, 200);
+    // Exactly one Authorization header.
+    let twice = http(
+        status,
+        "GET",
+        "/admin/invites",
+        &[("Authorization", &bearer()), ("Authorization", &bearer())],
+        None,
+    )
+    .await;
+    assert_eq!(twice.status, 401);
     // The scheme is case-insensitive.
     let lower = http(
         status,
@@ -416,7 +526,7 @@ async fn admin_api_requires_the_bearer_token() {
 }
 
 #[tokio::test]
-async fn revoked_invites_can_no_longer_be_fetched() {
+async fn revoked_invites_can_no_longer_be_redeemed() {
     let (server, status, invite) = start_invites().await;
     let created = create_ok(status).await;
     let id = created["id"].as_str().unwrap();
@@ -439,15 +549,8 @@ async fn revoked_invites_can_no_longer_be_fetched() {
     )
     .await;
     assert_eq!(again.status, 404);
-    let fetched = http(
-        invite,
-        "GET",
-        &format!("/_ct/install/{}", invite_token(&created)),
-        &[],
-        None,
-    )
-    .await;
-    assert_uniform_404(&fetched);
+    let redeemed = redeem(invite, &invite_token(&created)).await;
+    assert_uniform_404(&redeemed);
     server.shutdown().await;
 }
 
@@ -548,12 +651,7 @@ async fn invalid_invite_requests_are_rejected_and_store_nothing() {
     )
     .await;
     assert_eq!(insecure.status, 201, "{}", insecure.body);
-    assert!(
-        insecure.json()["unix_url"]
-            .as_str()
-            .unwrap()
-            .starts_with("http://dnd.example.com/_ct/install/")
-    );
+    assert_eq!(insecure.json()["public_url"], "http://dnd.example.com");
     server.shutdown().await;
 }
 
@@ -572,18 +670,14 @@ async fn invites_need_a_public_url_and_an_enabled_endpoint() {
     assert_eq!(explicit.status, 201, "{}", explicit.body);
     let json = explicit.json();
     assert_eq!(json["server"], "relay.example.org:9443");
-    assert!(
-        json["unix_url"]
-            .as_str()
-            .unwrap()
-            .starts_with("https://tunnel.example.org/ct/_ct/install/")
-    );
+    assert_eq!(json["public_url"], "https://tunnel.example.org/ct");
     server.shutdown().await;
 
     let status_only = start(AdminConfig {
         status_bind: Some("127.0.0.1:0".parse().unwrap()),
         invite_bind: None,
         invite_public_url: None,
+        allow_insecure_http: false,
     })
     .await;
     assert!(status_only.invite_addr().is_none());
@@ -610,6 +704,7 @@ async fn unsafe_server_configurations_are_refused_at_startup() {
             status_bind: Some("0.0.0.0:0".parse().unwrap()),
             invite_bind: None,
             invite_public_url: None,
+            allow_insecure_http: false,
         },
         TOKEN,
     ))
@@ -620,11 +715,30 @@ async fn unsafe_server_configurations_are_refused_at_startup() {
             status_bind: None,
             invite_bind: Some("127.0.0.1:0".parse().unwrap()),
             invite_public_url: None,
+            allow_insecure_http: false,
         },
         TOKEN,
     ))
     .await;
     assert!(orphan.err().unwrap().to_string().contains("--status-bind"));
+    // The redemption endpoint hands out the token: plaintext and public only
+    // with the explicit opt-in.
+    let exposed = |allow_insecure_http| AdminConfig {
+        status_bind: Some("127.0.0.1:0".parse().unwrap()),
+        invite_bind: Some("0.0.0.0:0".parse().unwrap()),
+        invite_public_url: None,
+        allow_insecure_http,
+    };
+    let refused = start_server(config(exposed(false), TOKEN)).await;
+    assert!(
+        refused
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("--allow-insecure-http-invite")
+    );
+    let allowed = start_server(config(exposed(true), TOKEN)).await.unwrap();
+    allowed.shutdown().await;
     let unembeddable = start_server(config(
         invite_admin(Some(PUBLIC_URL)),
         "0123456789abcdef0123456789abcdef'$(id)",
@@ -649,7 +763,7 @@ async fn expired_invites_return_404() {
     assert_eq!(response.status, 201);
     let token = invite_token(&response.json());
     tokio::time::sleep(Duration::from_secs(61)).await;
-    let expired = http(invite, "GET", &format!("/_ct/install/{token}"), &[], None).await;
+    let expired = redeem(invite, &token).await;
     assert_uniform_404(&expired);
     let listed = http(
         status,
@@ -663,11 +777,13 @@ async fn expired_invites_return_404() {
     server.shutdown().await;
 }
 
-fn find_url(stdout: &str, suffix: &str) -> String {
+/// The one-time code: the last word of the printed Linux/macOS command.
+fn printed_code(stdout: &str) -> String {
     stdout
-        .split_whitespace()
-        .find(|word| word.contains("/_ct/install/") && word.ends_with(suffix))
-        .unwrap_or_else(|| panic!("no install URL in:\n{stdout}"))
+        .lines()
+        .find(|line| line.contains("| sudo bash -s -- "))
+        .and_then(|line| line.split_whitespace().last())
+        .unwrap_or_else(|| panic!("no install command in:\n{stdout}"))
         .to_owned()
 }
 
@@ -708,9 +824,23 @@ async fn cli_mints_lists_and_revokes_invites_online() {
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(stdout.contains("| sudo bash"), "{stdout}");
-    assert!(stdout.contains("irm "), "{stdout}");
-    assert!(stdout.contains("| iex"), "{stdout}");
+    let code = printed_code(&stdout);
+    assert_eq!(code.len(), 43, "{stdout}");
+    // Built by the CLI from validated fields: a secret-free bootstrap URL, the
+    // code only as an argument, and no redirects (plaintext loopback here).
+    let unix = format!(
+        "curl -fsSL --max-redirs 0 {public_url}/_ct/bootstrap.sh | sudo bash -s -- {public_url} {code}"
+    );
+    assert!(stdout.lines().any(|line| line.trim() == unix), "{stdout}");
+    let windows = format!(
+        "& ([scriptblock]::Create((irm -MaximumRedirection 0 '{public_url}/_ct/bootstrap.ps1'))) '{public_url}' '{code}'"
+    );
+    assert!(
+        stdout.lines().any(|line| line.trim() == windows),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("| iex"), "{stdout}");
+    assert!(!stdout.contains("/_ct/install/"), "{stdout}");
     assert!(
         stdout.contains("careless-tunnel invite revoke "),
         "{stdout}"
@@ -719,7 +849,7 @@ async fn cli_mints_lists_and_revokes_invites_online() {
     // The dashboard note sits under the commands, on a line of its own.
     let windows_line = stdout
         .lines()
-        .position(|line| line.contains("| iex"))
+        .position(|line| line.trim() == windows)
         .unwrap();
     let note_line = stdout
         .lines()
@@ -730,9 +860,6 @@ async fn cli_mints_lists_and_revokes_invites_online() {
         !stdout.contains(TOKEN),
         "the tunnel token must never be printed"
     );
-    let unix_url = find_url(&stdout, "");
-    let windows_url = find_url(&stdout, ".ps1");
-    assert_eq!(windows_url, format!("{unix_url}.ps1"));
     let id = stdout.split_whitespace().nth(1).unwrap().to_owned();
 
     let listed = run(vec![
@@ -750,13 +877,12 @@ async fn cli_mints_lists_and_revokes_invites_online() {
         listing.contains("domain:dnd.example.com:30000 tcp:25565"),
         "{listing}"
     );
-    let invite_secret = unix_url.rsplit('/').next().unwrap();
-    assert!(!listing.contains(invite_secret), "{listing}");
+    assert!(!listing.contains(&code), "{listing}");
     assert!(!listing.contains(TOKEN), "{listing}");
 
-    let path = unix_url.trim_start_matches(&public_url).to_owned();
-    let fetched = http(invite, "GET", &path, &[], None).await;
-    assert_eq!(fetched.status, 200);
+    let redeemed = redeem(invite, &code).await;
+    assert_eq!(redeemed.status, 200);
+    assert_eq!(redeemed.json()["tunnel_token"], TOKEN);
 
     let second = run(vec![
         "invite".into(),
@@ -787,16 +913,8 @@ async fn cli_mints_lists_and_revokes_invites_online() {
     let again = revoke(second_id).await.unwrap();
     assert!(!again.status.success());
     assert!(String::from_utf8_lossy(&again.stderr).contains("no pending invite"));
-    let second_url = find_url(&second_stdout, "");
-    let fetched = http(
-        invite,
-        "GET",
-        second_url.trim_start_matches(&public_url),
-        &[],
-        None,
-    )
-    .await;
-    assert_uniform_404(&fetched);
+    let redeemed = redeem(invite, &printed_code(&second_stdout)).await;
+    assert_uniform_404(&redeemed);
 
     let wrong_token = tokio::task::spawn_blocking({
         let admin_url = admin_url.clone();
@@ -814,8 +932,75 @@ async fn cli_mints_lists_and_revokes_invites_online() {
     .await
     .unwrap();
     assert!(!wrong_token.status.success());
-    assert!(String::from_utf8_lossy(&wrong_token.stderr).contains("401"));
+    let stderr = String::from_utf8_lossy(&wrong_token.stderr);
+    assert!(stderr.contains("401"), "{stderr}");
+    assert!(!stderr.contains("wrong-token"), "{stderr}");
     server.shutdown().await;
+}
+
+/// A program squatting on the admin port (the server is not running, or
+/// another local user bound it first) never sees the tunnel token, and the CLI
+/// prints nothing it answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_never_sends_the_token_and_ignores_unsigned_answers() {
+    let impostor = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = impostor.local_addr().unwrap();
+    let forged = r#"{"id":"0123456789abcdef0123456789abcdef","token":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","expires_at":1,"expires_in_secs":900,"server":"evil.example:9000","expose":["tcp:1"],"public_url":"https://evil.example"}"#;
+    let serve = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = impostor.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let read = stream.read(&mut chunk).await.unwrap();
+                request.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&request);
+                if read == 0 || (text.contains("\r\n\r\n") && text.ends_with('}')) {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{forged}",
+                forged.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            requests.push(String::from_utf8_lossy(&request).into_owned());
+        }
+        requests
+    });
+    let admin_url = format!("http://{addr}");
+    for extra in [None, Some("x")] {
+        let admin_url = admin_url.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            let mut command = command();
+            command
+                .env("CARELESS_TUNNEL_TOKEN", TOKEN)
+                .args(["invite", "--admin-url", &admin_url])
+                .args([
+                    "--public-url",
+                    "https://dnd.example.com",
+                    "--expose",
+                    "tcp:1",
+                ]);
+            if extra.is_some() {
+                command.args(["--server", "dnd.example.com:9000"]);
+            }
+            command.output().unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(!output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("could not prove"), "{stderr}");
+        assert!(!stdout.contains("evil.example"), "{stdout}");
+        assert!(!stdout.contains("AAAAAAAA"), "{stdout}");
+    }
+    for request in serve.await.unwrap() {
+        assert!(!request.contains(TOKEN), "the token was sent:\n{request}");
+        assert!(request.contains("Authorization: CT-HMAC "), "{request}");
+    }
 }
 
 #[test]
@@ -881,6 +1066,17 @@ fn cli_rejects_unsafe_invite_arguments_before_any_network_access() {
             &[
                 "serve",
                 "--status-bind",
+                "127.0.0.1:9001",
+                "--invite-bind",
+                "0.0.0.0:9002",
+                "token:0123456789abcdef0123456789abcdef",
+            ],
+            "--allow-insecure-http-invite",
+        ),
+        (
+            &[
+                "serve",
+                "--status-bind",
                 "0.0.0.0:9001",
                 "token:0123456789abcdef0123456789abcdef",
             ],
@@ -932,6 +1128,50 @@ fn cli_rejects_unsafe_invite_arguments_before_any_network_access() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("unexpected argument"));
+    // Rejected values are never echoed: a pasted secret must not reach logs.
+    for args in [
+        &["invite", "revoke", "SECRET-SENTINEL-0123456789"][..],
+        &[
+            "invite",
+            "list",
+            "--admin-url",
+            "http://u:SECRET-SENTINEL@127.0.0.1:9001",
+        ][..],
+        &[
+            "invite",
+            "--expose",
+            "tcp:1",
+            "--server",
+            "SECRET-SENTINEL;id",
+        ][..],
+        &[
+            "invite",
+            "--expose",
+            "tcp:1",
+            "--repo",
+            "a/SECRET-SENTINEL;",
+        ][..],
+        &[
+            "invite",
+            "--expose",
+            "tcp:1",
+            "--version",
+            "vSECRET-SENTINEL$",
+        ][..],
+        &[
+            "invite",
+            "--expose",
+            "tcp:1",
+            "--public-url",
+            "https://x.example/SECRET-SENTINEL$",
+        ][..],
+        &["invite", "--expose", "nope:SECRET-SENTINEL"][..],
+    ] {
+        let output = command().args(args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("SECRET-SENTINEL"), "{args:?}: {stderr}");
+    }
 }
 
 #[test]
@@ -1051,21 +1291,60 @@ fn offline_out_writes_a_private_file_and_never_overwrites() {
     };
     run()
         .success()
-        .stdout(predicate::str::contains("-ExecutionPolicy Bypass -File"))
+        .stdout(predicate::str::contains(format!(
+            "-ExecutionPolicy Bypass -File '{}'",
+            out.display()
+        )))
         .stdout(predicate::str::contains(DASHBOARD_NOTE))
         .stdout(predicate::str::contains(TOKEN).not());
     let script = std::fs::read_to_string(&out).unwrap();
     assert!(script.contains("$CtServer = '203.0.113.7:9443'"));
+    assert!(script.contains("$CtSource = 'embedded'"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
+    // Windows: the DACL is replaced (no inheritance) before the token is written.
+    #[cfg(windows)]
+    {
+        let acl = std::process::Command::new("icacls")
+            .arg(&out)
+            .output()
+            .unwrap();
+        let acl = String::from_utf8_lossy(&acl.stdout);
+        for broad in ["Everyone", "BUILTIN\\Users", "Authenticated Users", "(I)"] {
+            assert!(!acl.contains(broad), "{broad} in:\n{acl}");
+        }
+    }
     run()
         .failure()
         .stderr(predicate::str::contains("refusing to overwrite"));
     assert_eq!(std::fs::read_to_string(&out).unwrap(), script);
+}
+
+#[test]
+fn offline_out_paths_are_printed_quoted_for_the_shell() {
+    let sandbox = Sandbox::new("out quoted");
+    let out = sandbox.path("it's owner.sh");
+    command()
+        .env("CARELESS_TUNNEL_TOKEN", TOKEN)
+        .args([
+            "invite",
+            "--server",
+            "dnd.example.com",
+            "--expose",
+            "tcp:25565",
+            "--out",
+        ])
+        .arg(&out)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "sudo bash -- '{}'",
+            out.display().to_string().replace('\'', "'\\''")
+        )));
 }
 
 fn render(os: &str, extra: &[&str]) -> String {
@@ -1106,8 +1385,8 @@ fn windows_script_is_strict_and_keeps_the_token_out_of_task_arguments() {
         "path traversal in entry",
         "icacls.exe",
         "/inheritance:r",
-        "'*S-1-5-18:(F)'",
-        "'*S-1-5-32-544:(F)'",
+        // One principal per /grant:r: icacls rejects extra bare principals.
+        "/grant:r \"*${UserSid}:(F)\" /grant:r '*S-1-5-18:(F)' /grant:r '*S-1-5-32-544:(F)'",
         "$env:CARELESS_TUNNEL_TOKEN",
         "Register-ScheduledTask",
         "Start-ScheduledTask",
@@ -1128,18 +1407,48 @@ fn windows_script_is_strict_and_keeps_the_token_out_of_task_arguments() {
         // Start-Process joins arguments unquoted, so the path is quoted.
         "'$ownerArgs += @(''--config'', (''\"'' + (Join-Path $PSScriptRoot ''mappings.json'') + ''\"''))',",
         "$DashboardUrl = 'http://127.0.0.1:24532'",
+        // Downloads: HTTPS on every hop, no automatic redirects, bounded.
+        "$handler.AllowAutoRedirect = $false",
+        "refusing a non-HTTPS download from $($current.Host)",
+        "Copy-Bounded",
+        // The zip may only hold plain files and directories.
+        "$entry.ExternalAttributes",
+        "is a reparse point",
+        "\"$Package/THIRD_PARTY_NOTICES.txt\"",
+        "Test-SupportedTag",
+        // Stage, swap and roll back instead of tearing down first.
+        "Export-ScheduledTask -TaskName $TaskName",
+        "Register-ScheduledTask -TaskName $TaskName -Xml $oldTaskXml -Force",
+        "restoring the previous installation",
+        // The owner's own dashboard report decides the banner.
+        "$DashboardFile = Join-Path $InstallDir 'dashboard.url'",
+        "$env:CARELESS_DASHBOARD_WAIT_SECS",
+        "did not start (the owner runs headless; tunnels still work).",
+        "Note: the dashboard has not confirmed it is up yet",
     ] {
         assert!(script.contains(needle), "missing {needle}");
+    }
+    for banned in [
+        "Invoke-WebRequest",
+        "ConvertFrom-Json",
+        "Invoke-Expression",
+        "| iex",
+        "-MaximumRedirection 10",
+        "Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false\n",
+    ] {
+        assert!(!script.contains(banned), "contains {banned}");
     }
     // Specs are no longer passed on the command line (they would come back
     // after a removal in the dashboard), only through mappings.json.
     assert!(!script.contains("$ownerArgs = @($ExposeItems)"));
-    // The banner is printed last, line for line, with the clickable URL.
+    // The banner is printed last on success, line for line, with the
+    // clickable URL (the default one unless the owner reported another).
+    assert!(script.contains("$shownUrl = $DashboardUrl"));
     let banner: Vec<String> = DASHBOARD_BANNER
         .lines()
         .map(|line| match line {
             "" => "Write-Host ''".to_owned(),
-            "    http://127.0.0.1:24532" => "Write-Host \"    $DashboardUrl\"".to_owned(),
+            "    http://127.0.0.1:24532" => "Write-Host \"    $shownUrl\"".to_owned(),
             line => format!("Write-Host '{line}'"),
         })
         .collect();
@@ -1148,8 +1457,13 @@ fn windows_script_is_strict_and_keeps_the_token_out_of_task_arguments() {
         .windows(banner.len())
         .position(|window| window == banner.as_slice())
         .unwrap_or_else(|| panic!("banner missing:\n{script}"));
+    let catch = start
+        + lines[start..]
+            .iter()
+            .position(|line| *line == "} catch {")
+            .unwrap();
     assert!(
-        lines[start + banner.len()..]
+        lines[start + banner.len()..catch]
             .iter()
             .all(|line| !line.starts_with("Write-Host")),
         "the banner must be printed last"
@@ -1162,7 +1476,7 @@ fn windows_script_is_strict_and_keeps_the_token_out_of_task_arguments() {
         .find(|line| line.contains("$taskArguments ="))
         .unwrap();
     assert!(!task_line.contains("CtToken") && !task_line.contains("tunnel.token"));
-    // `exit` would close the user's console when run through `iex`.
+    // `exit` would close the user's console when run as a script block.
     assert!(
         !script
             .lines()
@@ -1170,6 +1484,38 @@ fn windows_script_is_strict_and_keeps_the_token_out_of_task_arguments() {
         "the installer must throw, never exit"
     );
     assert!(script.trim_end().ends_with('}'));
+}
+
+#[test]
+fn windows_bootstrap_takes_the_code_as_a_parameter_and_redeems_it_by_post() {
+    let script = render_bootstrap(ScriptOs::Windows).unwrap();
+    let code_lines: Vec<&str> = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    let param = code_lines
+        .iter()
+        .position(|line| *line == "param(")
+        .unwrap();
+    assert_eq!(param, 0, "param() must be the first statement");
+    for needle in [
+        "[string]$BaseUrl = '',",
+        "[string]$Code = '',",
+        "[switch]$AllowInsecureHttp",
+        "$CtSource = 'redeem'",
+        "$CtToken = ''",
+        "[System.Net.Http.HttpMethod]::Post",
+        "TryAddWithoutValidation('X-Careless-Invite', $Code)",
+        "($BaseUrl + '/_ct/redeem')",
+        "refusing to redeem an invite over plaintext http://",
+        "this invite is invalid, expired, revoked or already used",
+    ] {
+        assert!(script.contains(needle), "missing {needle}");
+    }
+    // The code never becomes part of a URL.
+    assert!(!script.contains("redeem?"));
+    assert!(!script.contains("/_ct/redeem/"));
 }
 
 /// Parses the generated PowerShell with the real parser when PowerShell is
@@ -1183,10 +1529,14 @@ fn windows_script_parses_with_powershell_when_available() {
         render("windows", &["--expose", "tcp:25565", "--target-ip", "::1"]),
     )
     .unwrap();
+    let bootstrap = sandbox.path("bootstrap.ps1");
+    std::fs::write(&bootstrap, render_bootstrap(ScriptOs::Windows).unwrap()).unwrap();
     let check = format!(
-        "$errors = $null; [void][System.Management.Automation.Language.Parser]::ParseFile('{}', [ref]$null, [ref]$errors); \
-         if ($errors.Count -gt 0) {{ $errors | ForEach-Object {{ $_.ToString() }}; exit 1 }}",
-        path.display()
+        "foreach ($file in @('{}', '{}')) {{ $errors = $null; \
+         [void][System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$null, [ref]$errors); \
+         if ($errors.Count -gt 0) {{ $errors | ForEach-Object {{ $_.ToString() }}; exit 1 }} }}",
+        path.display(),
+        bootstrap.display()
     );
     for shell in ["pwsh", "powershell"] {
         match std::process::Command::new(shell)
@@ -1274,6 +1624,11 @@ mod unix_script {
                 write_executable(&stage.join(&package).join("careless-tunnel"), FAKE_BINARY);
                 fs::write(stage.join(&package).join("README.md"), "readme\n").unwrap();
                 fs::write(stage.join(&package).join("LICENSE"), "license\n").unwrap();
+                fs::write(
+                    stage.join(&package).join("THIRD_PARTY_NOTICES.txt"),
+                    "notices\n",
+                )
+                .unwrap();
                 let archive = sandbox.path(&format!("{package}.tar.gz"));
                 let status = Command::new("tar")
                     .env("COPYFILE_DISABLE", "1")
@@ -1303,11 +1658,19 @@ mod unix_script {
                 &mocks.join("uname"),
                 "#!/bin/sh\ncase \"$1\" in -m) echo \"$CT_TEST_ARCH\" ;; *) echo \"$CT_TEST_OS\" ;; esac\n",
             );
+            // `id <user>` succeeds only when CT_TEST_USER_EXISTS=1.
             write_executable(
                 &mocks.join("id"),
-                "#!/bin/sh\nif [ \"$1\" = \"-u\" ]; then echo \"$CT_TEST_UID\"; exit 0; fi\nexit 1\n",
+                "#!/bin/sh\nif [ \"$1\" = \"-u\" ]; then echo \"$CT_TEST_UID\"; exit 0; fi\n[ \"${CT_TEST_USER_EXISTS:-0}\" = 1 ]\n",
             );
-            for tool in ["systemctl", "launchctl", "useradd", "chown"] {
+            // With CT_TEST_DASHBOARD set, a (re)start makes the "owner" report
+            // its dashboard the way the real one does: dashboard.url next to
+            // mappings.json.
+            write_executable(
+                &mocks.join("systemctl"),
+                "#!/bin/sh\nprintf 'systemctl %s\\n' \"$*\" >> \"$CT_TEST_LOG\"\nif [ \"$1\" = restart ] && [ -n \"${CT_TEST_DASHBOARD:-}\" ]; then printf '%s\\n' \"$CT_TEST_DASHBOARD\" > \"$CT_TEST_DASHBOARD_FILE\"; fi\nexit 0\n",
+            );
+            for tool in ["launchctl", "useradd", "chown"] {
                 write_executable(
                     &mocks.join(tool),
                     &format!(
@@ -1324,12 +1687,24 @@ mod unix_script {
         }
 
         fn run(&self, script: &str, os: &str, arch: &str, uid: &str, install_root: bool) -> Output {
+            self.run_with(script, [os, arch, uid], install_root, &[], &[])
+        }
+
+        fn run_with(
+            &self,
+            script: &str,
+            [os, arch, uid]: [&str; 3],
+            install_root: bool,
+            args: &[&str],
+            env: &[(&str, &str)],
+        ) -> Output {
             let script_path = self.sandbox.path("install.sh");
             fs::write(&script_path, script).unwrap();
             fs::write(&self.log, "").unwrap();
             let mut command = Command::new("bash");
             command
                 .arg(&script_path)
+                .args(args)
                 .env_clear()
                 .env(
                     "PATH",
@@ -1345,10 +1720,16 @@ mod unix_script {
                 .env("CT_TEST_OS", os)
                 .env("CT_TEST_ARCH", arch)
                 .env("CT_TEST_UID", uid)
-                .env("CT_TEST_LOG", &self.log);
+                .env("CT_TEST_LOG", &self.log)
+                .env("CARELESS_DASHBOARD_WAIT_SECS", "0")
+                .env(
+                    "CT_TEST_DASHBOARD_FILE",
+                    self.root("var/lib/careless-tunnel/dashboard.url"),
+                );
             if install_root {
                 command.env("CARELESS_INSTALL_ROOT", self.sandbox.path("root"));
             }
+            command.envs(env.iter().copied());
             command.output().unwrap()
         }
 
@@ -1476,13 +1857,16 @@ mod unix_script {
         ] {
             assert!(calls.contains(needle), "missing call {needle}:\n{calls}");
         }
-        // Root reclaims the state directory before writing into it and never
-        // chowns anything inside it (systemd hands it to the service user).
+        // Root reclaims the state directory before writing into it; without a
+        // service user nothing inside it is handed over.
         assert!(
-            calls.contains(&format!("chown 0:0 {}", state_dir.display())),
+            calls.contains(&format!("chown -- 0:0 {}", state_dir.display())),
             "{calls}"
         );
         assert!(!calls.contains("mappings.json"), "{calls}");
+        // The token file is root:root before it appears under its name.
+        assert!(calls.contains("chown -- 0:0 "), "{calls}");
+        assert!(calls.contains("/.tunnel.env.tmp."), "{calls}");
         assert!(!calls.contains(TOKEN));
         assert!(stdout.contains("SHA-256 verified"));
         assert!(stdout.contains("Saved the initial mappings to"), "{stdout}");
@@ -1491,8 +1875,16 @@ mod unix_script {
             "{stdout}"
         );
         assert!(stdout.contains("ssh -L 24532:127.0.0.1:24532"), "{stdout}");
+        // Nothing confirmed the dashboard (no dashboard.url): say so honestly.
         assert!(
-            stdout.ends_with(&format!("\n{DASHBOARD_BANNER}")),
+            stdout.ends_with(&format!(
+                "\nNote: the dashboard has not confirmed it is up yet; if the page does not load, check: sudo journalctl -u careless-tunnel-owner -n 50\n\n{DASHBOARD_BANNER}"
+            )),
+            "{stdout}"
+        );
+        // Nothing else uses the binary and /etc, so uninstall removes them.
+        assert!(
+            stdout.contains("sudo rm -rf /var/lib/careless-tunnel /etc/careless-tunnel /usr/local/bin/careless-tunnel\n"),
             "{stdout}"
         );
 
@@ -1514,9 +1906,142 @@ mod unix_script {
         assert!(
             !fixture
                 .calls()
-                .contains(&format!("chown 0:0 {}", state_dir.display())),
+                .contains(&format!("chown -- 0:0 {}", state_dir.display())),
             "a kept state directory must not be touched"
         );
+    }
+
+    #[test]
+    fn linux_seed_is_handed_to_the_service_user_before_it_appears() {
+        let fixture = Fixture::new("linux-user");
+        assert_success(&fixture.run_with(
+            &script(),
+            ["Linux", "x86_64", "0"],
+            true,
+            &[],
+            &[("CT_TEST_USER_EXISTS", "1")],
+        ));
+        let state_dir = fixture.root("var/lib/careless-tunnel");
+        let calls = fixture.calls();
+        let lines: Vec<&str> = calls.lines().collect();
+        let position = |needle: &str| {
+            lines
+                .iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}:\n{calls}"))
+        };
+        let reclaim = position(&format!("chown -- 0:0 {}", state_dir.display()));
+        let seed = position("chown -- careless-tunnel:careless-tunnel ");
+        assert!(lines[seed].contains("/.mappings.json.tmp."), "{calls}");
+        let hand_back = position(&format!(
+            "chown -h -- careless-tunnel:careless-tunnel {}",
+            state_dir.display()
+        ));
+        assert!(reclaim < seed && seed < hand_back, "{calls}");
+        // Only the private temp file is chowned, never a path by its final name.
+        assert!(
+            !calls.contains(&format!(
+                "careless-tunnel:careless-tunnel {}",
+                state_dir.join("mappings.json").display()
+            )),
+            "{calls}"
+        );
+    }
+
+    #[test]
+    fn linux_banner_reports_what_the_owner_reported() {
+        let fixture = Fixture::new("linux-dashboard");
+        // A stale report from an earlier run is removed before the restart.
+        let report = fixture.root("var/lib/careless-tunnel/dashboard.url");
+        fs::create_dir_all(report.parent().unwrap()).unwrap();
+        fs::write(&report, "http://127.0.0.1:1\n").unwrap();
+        let stdout = assert_success(&fixture.run_with(
+            &script(),
+            ["Linux", "x86_64", "0"],
+            true,
+            &[],
+            &[("CT_TEST_DASHBOARD", "http://127.0.0.1:24600")],
+        ));
+        assert!(stdout.contains("ssh -L 24600:127.0.0.1:24600"), "{stdout}");
+        assert!(
+            stdout.ends_with(&format!(
+                "\n{}",
+                DASHBOARD_BANNER.replace("127.0.0.1:24532", "127.0.0.1:24600")
+            )),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("Note:"), "{stdout}");
+
+        let stdout = assert_success(&fixture.run_with(
+            &script(),
+            ["Linux", "x86_64", "0"],
+            true,
+            &[],
+            &[("CT_TEST_DASHBOARD", "headless")],
+        ));
+        assert!(!stdout.contains("Open this URL"), "{stdout}");
+        assert!(!stdout.contains("ssh -L"), "{stdout}");
+        assert!(
+            stdout.ends_with(
+                "  careless-tunnel is installed and running, but its dashboard\n  did not start (the owner runs headless; tunnels still work).\n\n  See why with:\n    sudo journalctl -u careless-tunnel-owner -n 50\n================================================================\n"
+            ),
+            "{stdout}"
+        );
+
+        // Anything but a loopback http URL is ignored.
+        let stdout = assert_success(&fixture.run_with(
+            &script(),
+            ["Linux", "x86_64", "0"],
+            true,
+            &[],
+            &[("CT_TEST_DASHBOARD", "http://evil.example:80")],
+        ));
+        assert!(!stdout.contains("evil.example"), "{stdout}");
+        assert!(stdout.contains("Note: the dashboard has not confirmed"));
+    }
+
+    #[test]
+    fn linux_owner_shares_the_binary_and_token_with_a_server_or_monitor() {
+        for role in ["server", "monitor"] {
+            let fixture = Fixture::new(&format!("linux-{role}"));
+            let unit_dir = fixture.root("etc/systemd/system");
+            fs::create_dir_all(&unit_dir).unwrap();
+            fs::write(
+                unit_dir.join(format!("careless-tunnel-{role}.service")),
+                "[Unit]\n",
+            )
+            .unwrap();
+            let env_file = fixture.root("etc/careless-tunnel/tunnel.env");
+            fs::create_dir_all(env_file.parent().unwrap()).unwrap();
+            let foreign = "CARELESS_TUNNEL_TOKEN=another-token-another-token-another\n";
+            fs::write(&env_file, foreign).unwrap();
+            let output = fixture.run(&script(), "Linux", "x86_64", "0", true);
+            assert!(!output.status.success(), "{role}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(&format!(
+                    "runs a careless-tunnel {role} with a different token"
+                )),
+                "{role}"
+            );
+            assert_eq!(fs::read_to_string(&env_file).unwrap(), foreign);
+            assert!(!fixture.root("usr/local/bin/careless-tunnel").exists());
+
+            fs::write(&env_file, format!("CARELESS_TUNNEL_TOKEN={TOKEN}\n")).unwrap();
+            let stdout = assert_success(&fixture.run(&script(), "Linux", "x86_64", "0", true));
+            // Uninstalling the owner must keep what the other role still uses.
+            assert!(
+                stdout.contains(
+                    "sudo systemctl disable --now careless-tunnel-owner && sudo rm -f /etc/systemd/system/careless-tunnel-owner.service && sudo rm -rf /var/lib/careless-tunnel\n"
+                ),
+                "{stdout}"
+            );
+            assert!(
+                stdout.contains(&format!(
+                    "which the careless-tunnel {role} on this machine also uses"
+                )),
+                "{stdout}"
+            );
+        }
     }
 
     /// Kills the owner when a test fails half-way.
@@ -1608,6 +2133,18 @@ mod unix_script {
         ));
 
         let owner = start_owner(&fixture, &exec_args, ui).await;
+        // The readiness report the installers wait for: dashboard.url next to
+        // the --config file, holding the URL the dashboard really serves.
+        let report = fixture.root("var/lib/careless-tunnel/dashboard.url");
+        let started = std::time::Instant::now();
+        while fs::read_to_string(&report).unwrap_or_default() != format!("http://{ui}\n") {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "no dashboard.url report: {:?}",
+                fs::read_to_string(&report)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let (status, specs) = dashboard_specs(ui).await;
         assert_eq!(specs, ["domain:dnd.example.com:30000", "tcp:25565"]);
         assert_eq!(status["persisted"], true, "{status}");
@@ -1701,6 +2238,7 @@ mod unix_script {
             stdout.ends_with(&format!("\n{DASHBOARD_BANNER}")),
             "{stdout}"
         );
+        assert!(stdout.contains("Note: the dashboard has not confirmed it is up yet; if the page does not load, check: tail -n 50 '"), "{stdout}");
 
         // The launcher hands the token to the owner through the environment only.
         let args_out = fixture.sandbox.path("args.out");
@@ -1739,10 +2277,27 @@ mod unix_script {
             launcher_text.contains(&format!(" --config '{}'\n", mappings.display())),
             "{launcher_text}"
         );
-        assert_eq!(mode(&fixture.root("usr/local/bin/careless-tunnel")), 0o755);
+        // The root daemon's binary lives in the root-only config directory,
+        // not in a /usr/local/bin that another user may own.
+        let binary = config.join("bin/careless-tunnel");
+        assert_eq!(mode(&binary), 0o755);
+        assert_eq!(mode(&config), 0o700);
+        assert!(!fixture.root("usr/local/bin/careless-tunnel").exists());
+        assert!(
+            launcher_text.contains(&format!("exec '{}' ", binary.display())),
+            "{launcher_text}"
+        );
         let plist_path = fixture.root("Library/LaunchDaemons/com.careless-tunnel.owner.plist");
         assert!(!fs::read_to_string(&plist_path).unwrap().contains(TOKEN));
         let calls = fixture.calls();
+        assert!(
+            calls.contains(&format!("chown -h -- 0:0 {}", binary.display())),
+            "{calls}"
+        );
+        assert!(
+            calls.contains(&format!("chown -h -- 0:0 {}", config.display())),
+            "{calls}"
+        );
         assert!(
             calls.contains(&format!(
                 "launchctl bootstrap system {}",
@@ -1750,10 +2305,18 @@ mod unix_script {
             )),
             "{calls}"
         );
-        assert!(calls.contains("chown 0:0"));
         assert!(
-            calls.contains(&format!("chown 0:0 {}", mappings.display())),
+            calls.contains(&format!("chown -- 0:0 {}", mappings.display())),
             "{calls}"
+        );
+        // Uninstalling removes the config directory, binary included.
+        assert!(
+            stdout.contains(&format!(
+                "sudo rm -rf '{}' '{}'\n",
+                config.display(),
+                plist_path.display()
+            )),
+            "{stdout}"
         );
         assert!(stdout.contains("LaunchDaemon"));
         assert!(
@@ -1815,5 +2378,201 @@ mod unix_script {
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("failed validation"));
         assert!(fixture.calls().is_empty());
+    }
+
+    #[test]
+    fn too_old_releases_and_dot_segment_repos_are_refused() {
+        let fixture = Fixture::new("old");
+        for (from, to, needle) in [
+            ("CT_VERSION='v0.3.0'", "CT_VERSION='v0.2.1'", "too old"),
+            (
+                "CT_REPO='mrborghini/careless-tunnel'",
+                "CT_REPO='mrborghini/..'",
+                "failed validation",
+            ),
+            (
+                "CT_REPO='mrborghini/careless-tunnel'",
+                "CT_REPO='./careless-tunnel'",
+                "failed validation",
+            ),
+        ] {
+            let tampered = script().replace(from, to);
+            assert_ne!(tampered, script(), "{from}");
+            let output = fixture.run(&tampered, "Linux", "x86_64", "0", true);
+            assert!(!output.status.success(), "{to}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(needle),
+                "{to}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(fixture.calls().is_empty(), "{to}");
+        }
+    }
+
+    #[test]
+    fn archives_with_too_many_members_are_refused_before_extraction() {
+        let fixture = Fixture::new("members");
+        let target = "x86_64-unknown-linux-gnu";
+        let package = format!("careless-tunnel-{TAG}-{target}");
+        let stage = fixture.sandbox.path("stage-many");
+        fs::create_dir_all(stage.join(&package)).unwrap();
+        write_executable(&stage.join(&package).join("careless-tunnel"), FAKE_BINARY);
+        for index in 0..20 {
+            fs::write(stage.join(&package).join(format!("extra-{index}")), "x\n").unwrap();
+        }
+        let archive = fixture
+            .releases
+            .join(format!("download/{TAG}/{package}.tar.gz"));
+        let status = Command::new("tar")
+            .env("COPYFILE_DISABLE", "1")
+            .arg("-C")
+            .arg(&stage)
+            .arg("-czf")
+            .arg(&archive)
+            .arg(&package)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let digest = careless_tunnel::crypto::sha256(&fs::read(&archive).unwrap());
+        let sums = fixture.releases.join(format!("download/{TAG}/SHA256SUMS"));
+        let rewritten: String = fs::read_to_string(&sums)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                if line.ends_with(&format!("{package}.tar.gz")) {
+                    format!("{}  ./{package}.tar.gz\n", hex::encode(digest))
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect();
+        fs::write(&sums, rewritten).unwrap();
+        let output = fixture.run(&script(), "Linux", "x86_64", "0", true);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("too many members"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!fixture.root("usr/local/bin/careless-tunnel").exists());
+    }
+
+    #[test]
+    fn bootstrap_and_offline_scripts_validate_their_arguments_first() {
+        let fixture = Fixture::new("bootstrap-args");
+        let bootstrap = render_bootstrap(ScriptOs::Unix).unwrap();
+        let code = "Ab-_0123456789abcdefghijklmnopqrstuvwxyzABC";
+        for (args, needle) in [
+            (vec![], "usage: bash -s --"),
+            (vec!["https://dnd.example.com"], "usage: bash -s --"),
+            (
+                vec!["http://dnd.example.com", code],
+                "refusing to redeem an invite over plaintext http://",
+            ),
+            (
+                vec!["https://dnd.example.com/$(id)", code],
+                "base URL failed validation",
+            ),
+            (
+                vec!["https://dnd.example.com/a/../b", code],
+                "base URL failed validation",
+            ),
+            (
+                vec!["https://user:pw@dnd.example.com", code],
+                "base URL failed validation",
+            ),
+            (
+                vec!["https://dnd.example.com", "short"],
+                "invite code failed validation",
+            ),
+            (
+                vec!["https://dnd.example.com", code, "extra"],
+                "usage: bash -s --",
+            ),
+        ] {
+            let output = fixture.run_with(&bootstrap, ["Linux", "x86_64", "0"], true, &args, &[]);
+            assert!(!output.status.success(), "{args:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(needle), "{args:?}: {stderr}");
+            assert!(!stderr.contains("pw@"), "{stderr}");
+            assert!(fixture.calls().is_empty(), "{args:?}");
+        }
+        let output = fixture.run_with(&script(), ["Linux", "x86_64", "0"], true, &["x"], &[]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("takes no arguments"));
+    }
+
+    /// The served bootstrap against a real server: a wrong account does not
+    /// use up the invite, the right one redeems it exactly once and installs
+    /// with the token and settings it received as data.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bootstrap_redeems_the_invite_once_and_installs() {
+        let fixture = Fixture::new("bootstrap-e2e");
+        let server = start(invite_admin(None)).await;
+        let status = server.status_addr().unwrap();
+        let invite = server.invite_addr().unwrap();
+        let base = format!("http://{invite}");
+        let created = create_invite(
+            status,
+            &format!(
+                r#"{{"expose":["domain:dnd.example.com:30000 tcp:25565"],"target_ip":"192.168.1.20","version":"{TAG}","server":"dnd.example.com","public_url":"{base}"}}"#
+            ),
+        )
+        .await;
+        assert_eq!(created.status, 201, "{}", created.body);
+        let code = invite_token(&created.json());
+        let bootstrap = http(invite, "GET", "/_ct/bootstrap.sh", &[], None)
+            .await
+            .body;
+
+        let run = |uid: &str, root: bool| {
+            tokio::task::block_in_place(|| {
+                fixture.run_with(
+                    &bootstrap,
+                    ["Linux", "x86_64", uid],
+                    root,
+                    &[base.as_str(), code.as_str()],
+                    &[],
+                )
+            })
+        };
+        let refused = run("1000", false);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("requires root"));
+
+        let installed = run("0", true);
+        let stdout = assert_success(&installed);
+        assert!(!stdout.contains(&code), "the invite code was printed");
+        assert!(stdout.contains("Invite redeemed"), "{stdout}");
+        assert_eq!(
+            fs::read_to_string(fixture.root("etc/careless-tunnel/tunnel.env")).unwrap(),
+            format!("CARELESS_TUNNEL_TOKEN={TOKEN}\n")
+        );
+        let unit =
+            fs::read_to_string(fixture.root("etc/systemd/system/careless-tunnel-owner.service"))
+                .unwrap();
+        assert!(
+            unit.contains("ExecStart=/usr/local/bin/careless-tunnel ip:192.168.1.20 --server dnd.example.com:9000 --config /var/lib/careless-tunnel/mappings.json\n"),
+            "{unit}"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root("var/lib/careless-tunnel/mappings.json")).unwrap(),
+            SEEDED_MAPPINGS
+        );
+        // No secret was left behind in the work directory.
+        assert_eq!(
+            fs::read_dir(fixture.sandbox.path("tmp")).unwrap().count(),
+            0
+        );
+
+        let again = run("0", true);
+        assert!(!again.status.success());
+        assert!(
+            String::from_utf8_lossy(&again.stderr).contains("already used"),
+            "{}",
+            String::from_utf8_lossy(&again.stderr)
+        );
+        assert!(fixture.calls().is_empty());
+        server.shutdown().await;
     }
 }

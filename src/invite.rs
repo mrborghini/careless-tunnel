@@ -1,16 +1,23 @@
 //! Server-generated client onboarding (`careless-tunnel invite`).
 //!
-//! An invite is a one-time, expiring install script for an owner device. The
-//! server keeps at most [`MAX_PENDING_INVITES`] pending invites in memory. Each
-//! one is addressed by a 256-bit random token that only ever travels inside the
-//! invite URL; the server stores just its SHA-256 digest and compares digests in
-//! constant time. Fetching `/_ct/install/<token>` (Linux/macOS) or
-//! `/_ct/install/<token>.ps1` (Windows) removes the invite under the store lock
-//! before the script is rendered, so a link works exactly once.
+//! An invite is a one-time, expiring code for an owner device. The server keeps
+//! at most [`MAX_PENDING_INVITES`] pending invites in memory. Each one is a
+//! 256-bit random code; the server stores just its SHA-256 digest and compares
+//! digests in constant time.
 //!
-//! Every value interpolated into a script is validated against a strict
-//! allowlist when the invite is created, re-validated at render time, and
-//! re-validated a third time by the script itself before use. None of the
+//! The invite listener serves two static, secret-free bootstrap installers
+//! (`GET /_ct/bootstrap.sh` and `GET /_ct/bootstrap.ps1`), so chat link
+//! previews, proxies and PowerShell script-block logging never see a secret.
+//! The installer then redeems the code with `POST /_ct/redeem`, carrying it in
+//! the `X-Careless-Invite` header (never in a URL), and receives the tunnel
+//! token and the validated settings as JSON data, which it writes straight into
+//! private storage. Redemption removes the invite under the store lock, so a
+//! code works exactly once.
+//!
+//! Offline scripts (`invite --stdout/--out`) are the same templates with the
+//! values embedded. Every value placed into a script is validated against a
+//! strict allowlist when the invite is created, re-validated at render time,
+//! and re-validated a third time by the script itself before use. None of the
 //! allowlists admit quotes, backslashes, `$`, backticks or control characters,
 //! and values are only ever placed inside single-quoted literals, so neither
 //! the POSIX shell nor the PowerShell script can be injected into.
@@ -35,6 +42,7 @@ use crate::{
     error::{Error, Result},
 };
 
+pub mod auth;
 pub mod client;
 pub mod server;
 
@@ -49,15 +57,21 @@ pub const DEFAULT_ADMIN_URL: &str = "http://127.0.0.1:9001";
 pub const ADMIN_URL_ENV: &str = "CARELESS_TUNNEL_ADMIN_URL";
 /// Token file `install.sh` writes on the server; `invite` reads it by default.
 pub const DEFAULT_TOKEN_FILE: &str = "/etc/careless-tunnel/tunnel.env";
-/// Path prefix of the public install-script endpoint.
-pub const INSTALL_PATH: &str = "/_ct/install/";
+/// Static, token-free Linux/macOS bootstrap installer.
+pub const BOOTSTRAP_SH_PATH: &str = "/_ct/bootstrap.sh";
+/// Static, token-free Windows bootstrap installer.
+pub const BOOTSTRAP_PS1_PATH: &str = "/_ct/bootstrap.ps1";
+/// One-time redemption endpoint (`POST`, code in [`INVITE_HEADER`]).
+pub const REDEEM_PATH: &str = "/_ct/redeem";
+/// Request header that carries the one-time invite code to [`REDEEM_PATH`].
+pub const INVITE_HEADER: &str = "x-careless-invite";
 /// Same bounds `install.sh` enforces for every token it writes.
 pub const TOKEN_MIN_BYTES: usize = 32;
 pub const TOKEN_MAX_BYTES: usize = 4096;
 
 const INVITE_TOKEN_BYTES: usize = 32;
 /// Unpadded base64url length of [`INVITE_TOKEN_BYTES`].
-const INVITE_TOKEN_LEN: usize = 43;
+pub const INVITE_TOKEN_LEN: usize = 43;
 const INVITE_ID_BYTES: usize = 16;
 const INVITE_ID_LEN: usize = INVITE_ID_BYTES * 2;
 /// 128 ports plus 64 domain routes, the most one owner can request.
@@ -93,10 +107,13 @@ impl ScriptOs {
 pub struct AdminConfig {
     /// Loopback address of the status/admin API (`/status`, `/admin/invites`).
     pub status_bind: Option<SocketAddr>,
-    /// Address that serves only `GET /_ct/install/{token}[.ps1]`.
+    /// Address that serves only the bootstrap installers and `POST /_ct/redeem`.
     pub invite_bind: Option<SocketAddr>,
-    /// Default public base URL used to build invite links.
+    /// Default public base URL used to build invite commands.
     pub invite_public_url: Option<PublicUrl>,
+    /// Explicit opt-in for plaintext exposure: a non-loopback `--invite-bind`
+    /// (and a plaintext non-loopback `--invite-public-url`).
+    pub allow_insecure_http: bool,
 }
 
 /// Everything an install script needs besides the tunnel token. Fields are
@@ -183,11 +200,8 @@ fn normalize_url_host(raw: &str) -> Result<String> {
 /// Validates `host`, `host:port`, `ipv4[:port]`, `[ipv6][:port]` or a bare
 /// IPv6 literal and returns the canonical `host:port` (default port 9000).
 pub fn normalize_invite_server(value: &str) -> Result<String> {
-    let invalid = || {
-        Error::Cli(format!(
-            "invalid server `{value}`: expected host[:port], ipv4[:port] or [ipv6][:port]"
-        ))
-    };
+    let invalid =
+        || Error::Cli("invalid server: expected host[:port], ipv4[:port] or [ipv6][:port]".into());
     if value.is_empty() || value.len() > MAX_SERVER_LEN {
         return Err(invalid());
     }
@@ -252,9 +266,11 @@ pub fn canonicalize_expose(items: &[String]) -> Result<Vec<String>> {
                 ));
             }
             _ => {
-                return Err(Error::Cli(format!(
-                    "unknown --expose specification kind in `{raw}` (expected tcp, udp, domain, http or tls)"
-                )));
+                // The rejected item is not echoed: it may be a pasted secret.
+                return Err(Error::Cli(
+                    "unknown --expose specification kind (expected tcp, udp, domain, http or tls)"
+                        .into(),
+                ));
             }
         };
         canonical.push(spec);
@@ -271,9 +287,10 @@ pub fn canonicalize_expose(items: &[String]) -> Result<Vec<String>> {
 /// `owner/name` using only `A-Z a-z 0-9 . _ -` (never `.` or `..` alone).
 pub fn validate_repo(value: &str) -> Result<&str> {
     let invalid = || {
-        Error::Cli(format!(
-            "invalid --repo `{value}`: expected <owner>/<name> using A-Z a-z 0-9 . _ -"
-        ))
+        Error::Cli(
+            "invalid --repo: expected <owner>/<name> using A-Z a-z 0-9 . _ - (never `.` or `..`)"
+                .into(),
+        )
     };
     if value.len() > MAX_REPO_LEN {
         return Err(invalid());
@@ -301,9 +318,9 @@ pub fn normalize_version(value: &str) -> Result<String> {
     }
     let bare = value.strip_prefix('v').unwrap_or(value);
     if value.len() > MAX_VERSION_LEN || !is_release_version(bare) {
-        return Err(Error::Cli(format!(
-            "invalid --version `{value}`: expected `latest` or vMAJOR.MINOR.PATCH"
-        )));
+        return Err(Error::Cli(
+            "invalid --version: expected `latest` or vMAJOR.MINOR.PATCH".into(),
+        ));
     }
     Ok(format!("v{bare}"))
 }
@@ -380,13 +397,16 @@ pub fn validate_embeddable_token(token: &str) -> Result<()> {
 pub struct PublicUrl {
     base: String,
     host: String,
+    https: bool,
+    loopback: bool,
 }
 
 impl PublicUrl {
     /// `insecure_flag` names the option that permits plaintext HTTP, so the
-    /// error tells the caller exactly what to pass.
+    /// error tells the caller exactly what to pass. Errors never echo the
+    /// rejected value: a pasted URL may carry credentials or a secret query.
     pub fn parse(value: &str, allow_insecure_http: bool, insecure_flag: &str) -> Result<Self> {
-        let invalid = |why: &str| Error::Cli(format!("invalid public URL `{value}`: {why}"));
+        let invalid = |why: &str| Error::Cli(format!("invalid public URL: {why}"));
         if value.len() > MAX_URL_LEN {
             return Err(invalid("too long"));
         }
@@ -459,8 +479,8 @@ impl PublicUrl {
         }
         if !https && !loopback && !allow_insecure_http {
             return Err(Error::Cli(format!(
-                "refusing plaintext http:// public URL `{value}` for a non-loopback host: invite links \
-                 carry a secret and the script carries the tunnel token; use https:// or pass {insecure_flag}"
+                "refusing a plaintext http:// public URL for a non-loopback host: the installer \
+                 redeems the invite code for the tunnel token over it; use https:// or pass {insecure_flag}"
             )));
         }
         let authority = match port {
@@ -471,9 +491,12 @@ impl PublicUrl {
         Ok(Self {
             base: format!("{scheme}://{authority}{path}"),
             host,
+            https,
+            loopback,
         })
     }
 
+    /// The canonical base URL (the "origin" an installer redeems against).
     pub fn as_str(&self) -> &str {
         &self.base
     }
@@ -483,26 +506,72 @@ impl PublicUrl {
         &self.host
     }
 
+    pub fn is_https(&self) -> bool {
+        self.https
+    }
+
+    pub fn is_loopback(&self) -> bool {
+        self.loopback
+    }
+
     /// Default tunnel server address derived from this URL's host.
     pub fn derived_server(&self, port: u16) -> String {
         format!("{}:{port}", self.host)
     }
 
-    pub fn install_url(&self, token: &str, os: ScriptOs) -> String {
-        let suffix = match os {
-            ScriptOs::Unix => "",
-            ScriptOs::Windows => ".ps1",
+    /// The static, secret-free bootstrap installer for `os`.
+    pub fn bootstrap_url(&self, os: ScriptOs) -> String {
+        let path = match os {
+            ScriptOs::Unix => BOOTSTRAP_SH_PATH,
+            ScriptOs::Windows => BOOTSTRAP_PS1_PATH,
         };
-        format!("{}{INSTALL_PATH}{token}{suffix}", self.base)
+        format!("{}{path}", self.base)
+    }
+
+    pub fn redeem_url(&self) -> String {
+        format!("{}{REDEEM_PATH}", self.base)
     }
 }
 
-pub fn unix_command(url: &str) -> String {
-    format!("curl -fsSL {url} | sudo bash")
+/// The Linux/macOS one-liner. The bootstrap URL carries no secret; the one-time
+/// code is an argument that the installer sends in a request header. curl may
+/// only use HTTPS for the download and every redirect, and the downloaded
+/// script runs only from its last line, so a truncated download does nothing.
+/// `sudo` is left out for the macOS per-user variant.
+pub fn unix_command(url: &PublicUrl, code: &str, sudo: bool) -> String {
+    let shell = if sudo { "sudo bash" } else { "bash" };
+    let curl = if url.is_https() {
+        "curl -fsSL --proto '=https' --proto-redir '=https'"
+    } else {
+        // Only reachable for loopback URLs or an explicit plaintext opt-in.
+        "curl -fsSL --max-redirs 0"
+    };
+    let insecure = if url.is_https() || url.is_loopback() {
+        ""
+    } else {
+        "--allow-insecure-http "
+    };
+    format!(
+        "{curl} {} | {shell} -s -- {insecure}{} {code}",
+        url.bootstrap_url(ScriptOs::Unix),
+        url.as_str()
+    )
 }
 
-pub fn windows_command(url: &str) -> String {
-    format!("irm {url} | iex")
+/// The Windows PowerShell one-liner: the static bootstrap runs as a script
+/// block with the base URL and the one-time code as arguments, so neither the
+/// code nor the tunnel token ever becomes part of logged script text.
+pub fn windows_command(url: &PublicUrl, code: &str) -> String {
+    let insecure = if url.is_https() || url.is_loopback() {
+        ""
+    } else {
+        " -AllowInsecureHttp"
+    };
+    format!(
+        "& ([scriptblock]::Create((irm -MaximumRedirection 0 '{}'))) '{}' '{code}'{insecure}",
+        url.bootstrap_url(ScriptOs::Windows),
+        url.as_str()
+    )
 }
 
 /// Printed under the invite commands: where the installed device's dashboard
@@ -511,8 +580,8 @@ pub fn dashboard_note() -> String {
     format!("Once installed, the client dashboard runs locally on the device at {DEFAULT_UI_URL}")
 }
 
-/// Shape check for a presented invite token: exactly 43 base64url characters.
-fn is_invite_token_shape(value: &str) -> bool {
+/// Shape check for a presented invite code: exactly 43 base64url characters.
+pub fn is_invite_token_shape(value: &str) -> bool {
     value.len() == INVITE_TOKEN_LEN
         && value
             .bytes()
@@ -533,20 +602,63 @@ fn script_literal_is_safe(value: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b"._~+/=:@,-[] ".contains(&b))
 }
 
-/// Renders the install script for `os`. Every value is re-validated first and
-/// substituted in a single pass, so substituted text is never rescanned.
+/// Where a rendered installer gets its settings and the tunnel token from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptSource {
+    /// The static bootstrap: redeems a one-time code at `POST /_ct/redeem`.
+    Redeem,
+    /// An offline script with every value (including the token) embedded.
+    Embedded,
+}
+
+impl ScriptSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Redeem => "redeem",
+            Self::Embedded => "embedded",
+        }
+    }
+}
+
+/// Renders the offline install script for `os` with every value embedded.
+/// Every value is re-validated first and substituted in a single pass, so
+/// substituted text is never rescanned.
 pub fn render_script(os: ScriptOs, spec: &InviteSpec, token: &SecretString) -> Result<String> {
     spec.check()?;
     let token = token.expose_secret();
     validate_embeddable_token(token)?;
     let expose = spec.expose.join(" ");
     let target_ip = spec.target_ip.map(|ip| ip.to_string()).unwrap_or_default();
+    render_template(
+        os,
+        ScriptSource::Embedded,
+        [
+            spec.server.as_str(),
+            expose.as_str(),
+            target_ip.as_str(),
+            spec.repo.as_str(),
+            spec.version.as_str(),
+            token,
+        ],
+    )
+}
+
+/// Renders the static, secret-free bootstrap installer for `os`: the same
+/// template with every value empty, so it redeems a one-time code at runtime.
+/// The output is identical for every request and every invite.
+pub fn render_bootstrap(os: ScriptOs) -> Result<String> {
+    render_template(os, ScriptSource::Redeem, [""; 6])
+}
+
+fn render_template(os: ScriptOs, source: ScriptSource, values: [&str; 6]) -> Result<String> {
+    let [server, expose, target_ip, repo, version, token] = values;
     let values = [
-        ("SERVER", spec.server.as_str()),
-        ("EXPOSE", expose.as_str()),
-        ("TARGET_IP", target_ip.as_str()),
-        ("REPO", spec.repo.as_str()),
-        ("VERSION", spec.version.as_str()),
+        ("SOURCE", source.as_str()),
+        ("SERVER", server),
+        ("EXPOSE", expose),
+        ("TARGET_IP", target_ip),
+        ("REPO", repo),
+        ("VERSION", version),
         ("TOKEN", token),
     ];
     if let Some((name, _)) = values
@@ -561,7 +673,13 @@ pub fn render_script(os: ScriptOs, spec: &InviteSpec, token: &SecretString) -> R
         ScriptOs::Unix => UNIX_TEMPLATE,
         ScriptOs::Windows => WINDOWS_TEMPLATE,
     };
-    substitute(template, &values)
+    substitute(&lf_only(template), &values)
+}
+
+/// A Windows checkout (core.autocrlf) or a Windows-built binary must still
+/// render LF-only scripts: bash refuses `\r` in its own syntax.
+fn lf_only(template: &str) -> String {
+    template.replace("\r\n", "\n")
 }
 
 fn substitute(template: &str, values: &[(&str, &str)]) -> Result<String> {
@@ -614,8 +732,10 @@ pub struct CreateInviteRequest {
 }
 
 /// `POST /admin/invites` response body. This is the only place the invite
-/// token is ever returned.
+/// code is ever returned. The CLI builds the commands it prints from these
+/// fields itself, after validating every one of them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateInviteResponse {
     pub id: String,
     pub token: String,
@@ -623,10 +743,20 @@ pub struct CreateInviteResponse {
     pub expires_in_secs: u64,
     pub server: String,
     pub expose: Vec<String>,
-    pub unix_url: String,
-    pub windows_url: String,
-    pub unix_command: String,
-    pub windows_command: String,
+    /// Canonical base URL the installer redeems the code against.
+    pub public_url: String,
+}
+
+/// `POST /_ct/redeem` response body: everything the installer needs, as data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedeemResponse {
+    pub tunnel_token: String,
+    pub server: String,
+    pub expose: Vec<String>,
+    pub target_ip: Option<String>,
+    pub repo: String,
+    pub version: String,
 }
 
 /// Metadata of a pending invite. Deliberately has no token field.
@@ -1002,9 +1132,14 @@ mod tests {
         assert_eq!(url.as_str(), "https://dnd.example.com");
         assert_eq!(url.derived_server(9000), "dnd.example.com:9000");
         assert_eq!(
-            url.install_url("tok", ScriptOs::Windows),
-            "https://dnd.example.com/_ct/install/tok.ps1"
+            url.bootstrap_url(ScriptOs::Windows),
+            "https://dnd.example.com/_ct/bootstrap.ps1"
         );
+        assert_eq!(
+            url.bootstrap_url(ScriptOs::Unix),
+            "https://dnd.example.com/_ct/bootstrap.sh"
+        );
+        assert_eq!(url.redeem_url(), "https://dnd.example.com/_ct/redeem");
         let url = PublicUrl::parse("https://[2001:db8::1]:8443/ct/", false, "--flag").unwrap();
         assert_eq!(url.as_str(), "https://[2001:db8::1]:8443/ct");
         assert_eq!(url.derived_server(9000), "[2001:db8::1]:9000");
@@ -1046,6 +1181,128 @@ mod tests {
                 "{bad:?} accepted"
             );
         }
+    }
+
+    #[test]
+    fn plaintext_errors_never_echo_the_url() {
+        let error = PublicUrl::parse("http://secret-host.example/x", false, "--flag")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("secret-host"), "{error}");
+        let error = PublicUrl::parse("https://u:hunter2@x.example", true, "--flag")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("hunter2"), "{error}");
+        for (result, needle) in [
+            (normalize_invite_server("bad host!pw"), "pw"),
+            (
+                validate_repo("own/er/secretrepo").map(|_| String::new()),
+                "secretrepo",
+            ),
+            (
+                normalize_version("vSECRET$").map(|_| String::new()),
+                "SECRET",
+            ),
+            (
+                canonicalize_expose(&["nope:SECRET".into()]).map(|_| String::new()),
+                "SECRET",
+            ),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(!error.contains(needle), "{error}");
+        }
+    }
+
+    const CODE: &str = "Ab-_0123456789abcdefghijklmnopqrstuvwxyzABC";
+
+    #[test]
+    fn invite_commands_carry_the_code_only_as_an_argument() {
+        assert!(is_invite_token_shape(CODE));
+        let url = PublicUrl::parse("https://dnd.example.com/ct", false, "--flag").unwrap();
+        assert_eq!(
+            unix_command(&url, CODE, true),
+            format!(
+                "curl -fsSL --proto '=https' --proto-redir '=https' https://dnd.example.com/ct/_ct/bootstrap.sh | sudo bash -s -- https://dnd.example.com/ct {CODE}"
+            )
+        );
+        assert_eq!(
+            unix_command(&url, CODE, false),
+            format!(
+                "curl -fsSL --proto '=https' --proto-redir '=https' https://dnd.example.com/ct/_ct/bootstrap.sh | bash -s -- https://dnd.example.com/ct {CODE}"
+            )
+        );
+        assert_eq!(
+            windows_command(&url, CODE),
+            format!(
+                "& ([scriptblock]::Create((irm -MaximumRedirection 0 'https://dnd.example.com/ct/_ct/bootstrap.ps1'))) 'https://dnd.example.com/ct' '{CODE}'"
+            )
+        );
+
+        let loopback = PublicUrl::parse("http://127.0.0.1:9002", false, "--flag").unwrap();
+        let command = unix_command(&loopback, CODE, true);
+        assert!(
+            command.starts_with("curl -fsSL --max-redirs 0 http://127.0.0.1:9002/_ct/bootstrap.sh")
+        );
+        assert!(!command.contains("--allow-insecure-http"), "{command}");
+        assert!(!windows_command(&loopback, CODE).contains("AllowInsecureHttp"));
+
+        let plain = PublicUrl::parse("http://dnd.example.com", true, "--flag").unwrap();
+        assert!(unix_command(&plain, CODE, true).ends_with(&format!(
+            "-s -- --allow-insecure-http http://dnd.example.com {CODE}"
+        )));
+        assert!(windows_command(&plain, CODE).ends_with(&format!("'{CODE}' -AllowInsecureHttp")));
+        for command in [unix_command(&url, CODE, true), windows_command(&url, CODE)] {
+            let urls: Vec<&str> = command
+                .split(['\'', ' '])
+                .filter(|part| part.starts_with("https://"))
+                .collect();
+            assert!(
+                urls.iter().all(|part| !part.contains(CODE)),
+                "the code leaked into a URL: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn bootstraps_are_static_and_secret_free() {
+        for os in [ScriptOs::Unix, ScriptOs::Windows] {
+            let bootstrap = render_bootstrap(os).unwrap();
+            assert_eq!(bootstrap, render_bootstrap(os).unwrap());
+            assert!(!bootstrap.contains("@@"), "{os:?}");
+            assert!(!bootstrap.contains('\r'), "{os:?}");
+            let embedded = render_script(os, &spec(), &secret(TOKEN)).unwrap();
+            assert!(!bootstrap.contains(TOKEN));
+            assert_ne!(bootstrap, embedded);
+        }
+        let unix = render_bootstrap(ScriptOs::Unix).unwrap();
+        assert!(unix.starts_with("#!/usr/bin/env bash\n"));
+        for line in ["CT_SOURCE='redeem'", "CT_TOKEN=''", "CT_SERVER=''"] {
+            assert!(unix.lines().any(|candidate| candidate == line), "{line}");
+        }
+        let windows = render_bootstrap(ScriptOs::Windows).unwrap();
+        assert!(windows.contains("$CtSource = 'redeem'"));
+        assert!(windows.contains("$CtToken = ''"));
+        let embedded = render_script(ScriptOs::Unix, &spec(), &secret(TOKEN)).unwrap();
+        assert!(embedded.lines().any(|line| line == "CT_SOURCE='embedded'"));
+    }
+
+    #[test]
+    fn crlf_templates_render_as_lf_scripts() {
+        let crlf = UNIX_TEMPLATE.replace("\r\n", "\n").replace('\n', "\r\n");
+        let values = [
+            ("SOURCE", "redeem"),
+            ("SERVER", ""),
+            ("EXPOSE", ""),
+            ("TARGET_IP", ""),
+            ("REPO", ""),
+            ("VERSION", ""),
+            ("TOKEN", ""),
+        ];
+        assert!(crlf.starts_with("#!/usr/bin/env bash\r\n"));
+        let rendered = substitute(&lf_only(&crlf), &values).unwrap();
+        assert!(rendered.starts_with("#!/usr/bin/env bash\n"));
+        assert!(!rendered.contains('\r'));
+        assert_eq!(rendered, render_bootstrap(ScriptOs::Unix).unwrap());
     }
 
     #[test]

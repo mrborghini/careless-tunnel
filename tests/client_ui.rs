@@ -11,7 +11,7 @@ use careless_tunnel::{
     cli::{OwnerConfig, ServerConfig},
     client_ui::{
         self, CONTENT_SECURITY_POLICY, ClientUi, ClientUiOptions, ClientUiSettings, Mapping,
-        OwnerLink, OwnerSpec,
+        OwnerLink, OwnerSpec, RESERVED_INHIBIT_API, ReservedSockets,
     },
     tunnel::start_server,
 };
@@ -182,6 +182,14 @@ struct Dashboard {
 }
 
 async fn start_dashboard(specs: &[&str], config_path: Option<PathBuf>) -> Dashboard {
+    start_dashboard_reserving(specs, config_path, ReservedSockets::default()).await
+}
+
+async fn start_dashboard_reserving(
+    specs: &[&str],
+    config_path: Option<PathBuf>,
+    reserved: ReservedSockets,
+) -> Dashboard {
     let mappings = specs
         .iter()
         .map(|spec| Mapping::new(OwnerSpec::parse(spec).unwrap()))
@@ -191,7 +199,9 @@ async fn start_dashboard(specs: &[&str], config_path: Option<PathBuf>) -> Dashbo
         server: SERVER.into(),
         target_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         mappings,
+        command_line: vec![],
         config_path,
+        reserved,
     })
     .await
     .unwrap();
@@ -357,6 +367,10 @@ async fn rejects_dns_rebinding_host_headers() {
         format!("127.0.0.1.evil.com:{port}"),
         format!("localhost:{}", port.wrapping_add(1)),
         format!("192.168.1.10:{port}"),
+        // The dashboard's port is mandatory (it is not on port 80).
+        "127.0.0.1".to_owned(),
+        "localhost".to_owned(),
+        "[::1]".to_owned(),
     ] {
         for path in ["/", "/app.js", "/api/status"] {
             let response = http(dashboard.addr, "GET", path, &[("Host", &host)], None).await;
@@ -386,42 +400,81 @@ async fn state_changes_require_the_csrf_token_and_a_local_origin() {
     let body = r#"{"spec":"tcp:7777"}"#;
     let local_origin = format!("http://{addr}");
 
-    let cases: Vec<RequestCase> = vec![
+    let port = addr.port();
+    let wrong_port = format!("http://127.0.0.1:{}", port.wrapping_add(1));
+    let no_port = "http://127.0.0.1".to_owned();
+    let other_alias = format!("http://localhost:{port}");
+    let other_alias_v6 = format!("http://[::1]:{port}");
+    let https_origin = format!("https://127.0.0.1:{port}");
+    let local = ("Origin", local_origin.as_str());
+    let update = r#"{"revision":1,"spec":"tcp:25566"}"#;
+
+    let mut cases: Vec<RequestCase> = vec![
         ("POST", "/api/mappings", vec![], Some(body)),
+        ("POST", "/api/mappings", vec![local], Some(body)),
         (
             "POST",
             "/api/mappings",
-            vec![("X-CT-CSRF", wrong_token.as_str())],
+            vec![("X-CT-CSRF", wrong_token.as_str()), local],
             Some(body),
         ),
         (
             "POST",
             "/api/mappings",
-            vec![("X-CT-CSRF", token), ("Origin", "https://evil.com")],
+            vec![
+                ("X-CT-CSRF", token),
+                local,
+                ("Sec-Fetch-Site", "cross-site"),
+            ],
             Some(body),
         ),
         (
             "POST",
             "/api/mappings",
-            vec![("X-CT-CSRF", token), ("Origin", "null")],
+            vec![("X-CT-CSRF", token), local, local],
             Some(body),
         ),
         (
-            "POST",
+            "PUT",
             "/api/mappings",
-            vec![("X-CT-CSRF", token), ("Sec-Fetch-Site", "cross-site")],
-            Some(body),
+            vec![local],
+            Some(r#"{"mappings":[]}"#),
         ),
-        ("PUT", "/api/mappings", vec![], Some(r#"{"mappings":[]}"#)),
-        ("DELETE", "/api/mappings/tcp:25565", vec![], None),
-        (
-            "DELETE",
-            "/api/mappings/0",
-            vec![("X-CT-CSRF", token), ("Origin", "https://evil.com")],
-            None,
-        ),
-        ("POST", "/api/reconnect", vec![], None),
+        ("DELETE", "/api/mappings/tcp:25565", vec![local], None),
+        ("POST", "/api/reconnect", vec![local], None),
     ];
+    // A valid CSRF token is not enough: every change also needs an Origin
+    // naming exactly this dashboard, under the same name as the Host header.
+    for origin in [
+        None,
+        Some("https://evil.com"),
+        Some("null"),
+        Some(wrong_port.as_str()),
+        Some(no_port.as_str()),
+        Some(https_origin.as_str()),
+        Some(other_alias.as_str()),
+        Some(other_alias_v6.as_str()),
+    ] {
+        let mut headers = vec![("X-CT-CSRF", token)];
+        headers.extend(origin.map(|origin| ("Origin", origin)));
+        cases.extend([
+            ("POST", "/api/mappings", headers.clone(), Some(body)),
+            (
+                "PUT",
+                "/api/mappings",
+                headers.clone(),
+                Some(r#"{"mappings":[]}"#),
+            ),
+            (
+                "PUT",
+                "/api/mappings/tcp:25565",
+                headers.clone(),
+                Some(update),
+            ),
+            ("DELETE", "/api/mappings/0", headers.clone(), None),
+            ("POST", "/api/reconnect", headers, None),
+        ]);
+    }
     for (method, path, headers, body) in cases {
         let response = http(addr, method, path, &headers, body).await;
         assert_eq!(response.status, 403, "{method} {path} {headers:?}");
@@ -440,17 +493,24 @@ async fn state_changes_require_the_csrf_token_and_a_local_origin() {
         addr,
         "POST",
         "/api/mappings",
-        &[("X-CT-CSRF", token), ("Origin", local_origin.as_str())],
+        &[("X-CT-CSRF", token), local],
         Some(body),
     )
     .await;
     assert_eq!(accepted.status, 201, "{}", accepted.body);
-    // Same-origin requests without an Origin header (older browsers) still work.
+
+    // A page opened as http://localhost:<port> is its own origin and works
+    // when Host and Origin agree.
+    let localhost = format!("localhost:{port}");
     let accepted = http(
         addr,
         "POST",
         "/api/mappings",
-        &[("X-CT-CSRF", token)],
+        &[
+            ("Host", localhost.as_str()),
+            ("X-CT-CSRF", token),
+            ("Origin", other_alias.as_str()),
+        ],
         Some(r#"{"spec":"udp:19132"}"#),
     )
     .await;
@@ -626,7 +686,8 @@ async fn invalid_mappings_are_rejected_with_400() {
     assert_eq!(response.status, 400);
 
     let token = csrf(addr).await;
-    let csrf_header = [("X-CT-CSRF", token.as_str())];
+    let origin = format!("http://{addr}");
+    let csrf_header = [("X-CT-CSRF", token.as_str()), ("Origin", origin.as_str())];
     let malformed = http(
         addr,
         "POST",
@@ -651,6 +712,7 @@ async fn invalid_mappings_are_rejected_with_400() {
         "/api/mappings",
         &[
             ("X-CT-CSRF", token.as_str()),
+            ("Origin", origin.as_str()),
             ("Content-Type", "text/plain"),
         ],
         Some(r#"{"spec":"tcp:7777"}"#),
@@ -755,9 +817,273 @@ async fn local_port_probe_reports_whether_the_app_is_listening() {
     assert_eq!(body["mappings"][1]["local_reachable"], false);
     assert!(body["mappings"][2]["local_reachable"].is_null());
 
+    // Probe results are cached briefly, so the change shows up within a
+    // couple of seconds rather than on the very next request.
     drop(listener);
-    let body = status(dashboard.addr).await;
-    assert_eq!(body["mappings"][0]["local_reachable"], false);
+    let started = Instant::now();
+    while status(dashboard.addr).await["mappings"][0]["local_reachable"] != false {
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "a stopped app must be reported as unreachable"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+    dashboard.ui.shutdown().await;
+}
+
+#[tokio::test]
+async fn editing_one_mapping_checks_the_revision_and_skips_label_only_reloads() {
+    let temp = TempDir::new("update");
+    let config_path = temp.file("mappings.json");
+    let mut dashboard = start_dashboard(
+        &["tcp:25565", "domain:dnd.example.com:30000"],
+        Some(config_path.clone()),
+    )
+    .await;
+    let addr = dashboard.addr;
+    let revision = status(addr).await["revision"].as_u64().unwrap();
+
+    // Renaming keeps the tunnel up: no renegotiation for a label.
+    let renamed = mutate(
+        addr,
+        "PUT",
+        "/api/mappings/tcp%3A25565",
+        Some(json!({ "revision": revision, "spec": "tcp:25565", "label": "Survival" })),
+    )
+    .await;
+    assert_eq!(renamed.status, 200, "{}", renamed.body);
+    let body = renamed.json();
+    assert_eq!(body["mappings"][0]["label"], "Survival");
+    assert_eq!(body["revision"].as_u64().unwrap(), revision + 1);
+    expect_no_reload(&mut dashboard.link).await;
+    assert_eq!(
+        read_config(&config_path)["mappings"][0],
+        json!({ "spec": "tcp:25565", "label": "Survival" })
+    );
+
+    // A second tab still holding the old revision cannot overwrite it.
+    let stale = mutate(
+        addr,
+        "PUT",
+        "/api/mappings/tcp:25565",
+        Some(json!({ "revision": revision, "spec": "tcp:25566" })),
+    )
+    .await;
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    expect_no_reload(&mut dashboard.link).await;
+
+    let current = revision + 1;
+    for (path, spec, expected) in [
+        ("/api/mappings/tcp:7777", "tcp:7778", 404),
+        ("/api/mappings/5", "tcp:7778", 404),
+        ("/api/mappings/not-a-spec", "tcp:7778", 400),
+        // Would duplicate the other mapping's route.
+        ("/api/mappings/tcp:25565", "http:dnd.example.com:8080", 400),
+        ("/api/mappings/tcp:25565", "tcp:0", 400),
+    ] {
+        let response = mutate(
+            addr,
+            "PUT",
+            path,
+            Some(json!({ "revision": current, "spec": spec })),
+        )
+        .await;
+        assert_eq!(
+            response.status, expected,
+            "{path} {spec}: {}",
+            response.body
+        );
+    }
+    for body in [
+        json!({ "spec": "tcp:25566" }),
+        json!({ "revision": current, "spec": "tcp:25566", "token": "x" }),
+    ] {
+        let response = mutate(addr, "PUT", "/api/mappings/0", Some(body)).await;
+        assert!(
+            response.status == 400 || response.status == 422,
+            "{}",
+            response.body
+        );
+    }
+    expect_no_reload(&mut dashboard.link).await;
+
+    // Changing the spec renegotiates; the name and position are kept.
+    let moved = mutate(
+        addr,
+        "PUT",
+        "/api/mappings/0",
+        Some(json!({ "revision": current, "spec": "tcp:25566", "label": "Survival" })),
+    )
+    .await;
+    assert_eq!(moved.status, 200, "{}", moved.body);
+    assert_eq!(
+        specs_of(&moved.json()),
+        ["tcp:25566", "domain:dnd.example.com:30000"]
+    );
+    assert_eq!(
+        expect_reload(&mut dashboard.link).await,
+        parse_all(&["tcp:25566", "domain:dnd.example.com:30000"])
+    );
+    dashboard.ui.shutdown().await;
+}
+
+#[tokio::test]
+async fn mutating_routes_refuse_unexpected_or_oversized_bodies() {
+    let mut dashboard = start_dashboard(&["tcp:25565"], None).await;
+    let addr = dashboard.addr;
+    let revision = status(addr).await["revision"].as_u64().unwrap();
+    let huge = "x".repeat(20 * 1024);
+    let cases = [
+        (
+            "POST",
+            "/api/mappings",
+            json!({ "spec": "tcp:7777", "label": huge }).to_string(),
+        ),
+        (
+            "PUT",
+            "/api/mappings",
+            json!({ "mappings": [{ "spec": "tcp:7777", "label": huge }] }).to_string(),
+        ),
+        (
+            "PUT",
+            "/api/mappings/tcp:25565",
+            json!({ "revision": revision, "spec": "tcp:7777", "label": huge }).to_string(),
+        ),
+        ("DELETE", "/api/mappings/tcp:25565", huge.clone()),
+        ("POST", "/api/reconnect", huge.clone()),
+        // Routes without a body refuse even a small one.
+        ("DELETE", "/api/mappings/tcp:25565", "{}".to_owned()),
+        ("POST", "/api/reconnect", "{}".to_owned()),
+    ];
+    for (method, path, body) in cases {
+        let token = csrf(addr).await;
+        let origin = format!("http://{addr}");
+        let response = http(
+            addr,
+            method,
+            path,
+            &[("X-CT-CSRF", token.as_str()), ("Origin", origin.as_str())],
+            Some(&body),
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            413,
+            "{method} {path} ({} bytes): {}",
+            body.len(),
+            response.body
+        );
+    }
+    expect_no_reload(&mut dashboard.link).await;
+    assert_eq!(specs_of(&status(addr).await), ["tcp:25565"]);
+    dashboard.ui.shutdown().await;
+}
+
+/// Forwarding public traffic to the dashboard would let anyone on the
+/// internet read its CSRF token and rewrite what this computer shares; the
+/// inhibitor API would let them keep it from powering off.
+#[tokio::test]
+async fn mappings_cannot_target_the_dashboard_or_the_inhibitor_api() {
+    let inhibit_port = free_tcp_port();
+    let inhibit: SocketAddr = SocketAddr::from(([127, 0, 0, 1], inhibit_port));
+    let mut dashboard = start_dashboard_reserving(
+        &["tcp:25565"],
+        None,
+        ReservedSockets::default().with(inhibit, RESERVED_INHIBIT_API),
+    )
+    .await;
+    let addr = dashboard.addr;
+    let ui_port = addr.port();
+    let revision = status(addr).await["revision"].as_u64().unwrap();
+
+    let blocked = [
+        format!("tcp:{ui_port}"),
+        format!("domain:app.example.com:{ui_port}"),
+        format!("tls:app.example.com:{inhibit_port}"),
+        format!("tcp:{inhibit_port}"),
+    ];
+    for spec in &blocked {
+        let added = mutate(addr, "POST", "/api/mappings", Some(json!({ "spec": spec }))).await;
+        assert_eq!(added.status, 400, "{spec}: {}", added.body);
+        let error = added.json()["error"].as_str().unwrap().to_owned();
+        assert!(error.contains("choose another local port"), "{error}");
+
+        let replaced = mutate(
+            addr,
+            "PUT",
+            "/api/mappings",
+            Some(json!({ "mappings": [{ "spec": "tcp:25565" }, { "spec": spec }] })),
+        )
+        .await;
+        assert_eq!(replaced.status, 400, "{spec}: {}", replaced.body);
+
+        let updated = mutate(
+            addr,
+            "PUT",
+            "/api/mappings/0",
+            Some(json!({ "revision": revision, "spec": spec })),
+        )
+        .await;
+        assert_eq!(updated.status, 400, "{spec}: {}", updated.body);
+    }
+    // UDP never reaches the dashboard's TCP listener.
+    let udp = mutate(
+        addr,
+        "POST",
+        "/api/mappings",
+        Some(json!({ "spec": format!("udp:{ui_port}") })),
+    )
+    .await;
+    assert_eq!(udp.status, 201, "{}", udp.body);
+    assert_eq!(
+        expect_reload(&mut dashboard.link).await,
+        parse_all(&["tcp:25565", &format!("udp:{ui_port}")])
+    );
+    dashboard.ui.shutdown().await;
+}
+
+/// A client that disconnects mid-request never leaves the saved file, the
+/// dashboard state, and the owner disagreeing: whatever happened is
+/// reflected consistently everywhere.
+#[tokio::test]
+async fn a_disconnecting_client_never_leaves_a_half_applied_edit() {
+    let temp = TempDir::new("cancel");
+    let config_path = temp.file("mappings.json");
+    let mut dashboard = start_dashboard(&["tcp:25565"], Some(config_path.clone())).await;
+    let addr = dashboard.addr;
+    let token = csrf(addr).await;
+    for port in 7000..7010 {
+        let body = format!(r#"{{"spec":"tcp:{port}"}}"#);
+        let request = format!(
+            "POST /api/mappings HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n\
+             X-CT-CSRF: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        drop(stream);
+    }
+    sleep(Duration::from_millis(300)).await;
+
+    let shown = specs_of(&status(addr).await);
+    let saved: Vec<String> = match std::fs::read_to_string(&config_path) {
+        Ok(text) => serde_json::from_str::<Value>(&text).unwrap()["mappings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|mapping| mapping["spec"].as_str().unwrap().to_owned())
+            .collect(),
+        // Nothing was applied, so nothing was saved either.
+        Err(_) => vec!["tcp:25565".to_owned()],
+    };
+    assert_eq!(shown, saved);
+    let published: Vec<String> = dashboard
+        .link
+        .specs()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(shown, published);
     dashboard.ui.shutdown().await;
 }
 
@@ -889,14 +1215,10 @@ async fn dashboard_hot_reloads_a_live_owner_without_exposing_the_token() {
             config_path: Some(config_path.clone()),
         },
     ));
-    let started = Instant::now();
-    while TcpStream::connect(ui_addr).await.is_err() {
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "dashboard never started"
-        );
-        sleep(Duration::from_millis(20)).await;
-    }
+    // dashboard.url next to the config file tells scripts the real address.
+    let ready = wait_for_ready_file(&temp).await;
+    assert_eq!(ready, format!("http://{ui_addr}\n"));
+    assert_private(&temp.file("dashboard.url"));
     wait_for_state(ui_addr, "paused").await;
 
     let spec = format!("http:alpha.example.com:{backend_port}");
@@ -955,4 +1277,237 @@ async fn dashboard_hot_reloads_a_live_owner_without_exposing_the_token() {
     owner.abort();
     let _ = owner.await;
     server.shutdown().await;
+}
+
+async fn wait_for_ready_file(temp: &TempDir) -> String {
+    let path = temp.file("dashboard.url");
+    let started = Instant::now();
+    loop {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            return content;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "dashboard.url was never written"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn assert_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+    }
+    #[cfg(not(unix))]
+    assert!(path.exists());
+}
+
+fn owner_config(server: String, specs: &[&str]) -> OwnerConfig {
+    let (ports, domains) = client_ui_routes(specs);
+    OwnerConfig {
+        ports,
+        domains,
+        target_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        token: SecretString::from(TEST_TOKEN.to_owned()),
+        server,
+        poweroff_after: None,
+        inhibit_api: "127.0.0.1:9909".parse().unwrap(),
+    }
+}
+
+fn client_ui_routes(
+    specs: &[&str],
+) -> (
+    Vec<careless_tunnel::protocol::PortSpec>,
+    Vec<careless_tunnel::domain::DomainSpec>,
+) {
+    let values: Vec<String> = specs.iter().map(|spec| (*spec).to_owned()).collect();
+    careless_tunnel::cli::parse_mapping_specs(&values).unwrap()
+}
+
+/// A UDP socket that swallows QUIC handshakes, so a connection attempt to it
+/// hangs until the handshake timeout. Returns the socket and its address.
+async fn black_hole() -> (tokio::net::UdpSocket, String) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap().to_string();
+    (socket, addr)
+}
+
+/// Without a dashboard (--no-ui, or its port is taken), `dashboard.url` says
+/// `headless` so installers do not point people at a dead address.
+#[tokio::test]
+async fn ready_file_says_headless_without_a_dashboard() {
+    let (_hole, server) = black_hole().await;
+    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied_addr = occupied.local_addr().unwrap();
+    for bind in [None, Some(occupied_addr)] {
+        let temp = TempDir::new("headless");
+        let config_path = temp.file("mappings.json");
+        // A stale file from an earlier run is replaced.
+        std::fs::write(temp.file("dashboard.url"), "http://127.0.0.1:1\n").unwrap();
+        let owner = tokio::spawn(client_ui::run_owner(
+            owner_config(server.clone(), &["tcp:25565"]),
+            ClientUiOptions {
+                bind,
+                config_path: Some(config_path),
+            },
+        ));
+        let started = Instant::now();
+        let ready = loop {
+            let ready = std::fs::read_to_string(temp.file("dashboard.url")).unwrap_or_default();
+            if ready == "headless\n" {
+                break ready;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{bind:?}: expected `headless`, found {ready:?}"
+            );
+            sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(ready, "headless\n");
+        assert_private(&temp.file("dashboard.url"));
+        owner.abort();
+        let _ = owner.await;
+    }
+    drop(occupied);
+}
+
+/// A dashboard edit while the owner is still stuck in a handshake (server
+/// offline or slow) starts a new attempt with the new mappings at once,
+/// instead of waiting for the old attempt to time out.
+#[tokio::test]
+async fn edits_restart_a_pending_connection_attempt() {
+    let (hole, server) = black_hole().await;
+    let ui_addr = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    let owner = tokio::spawn(client_ui::run_owner(
+        owner_config(server, &["tcp:25565"]),
+        ClientUiOptions {
+            bind: Some(ui_addr),
+            config_path: None,
+        },
+    ));
+    let mut buffer = vec![0_u8; 2048];
+    let (_, first) = timeout(Duration::from_secs(5), hole.recv_from(&mut buffer))
+        .await
+        .expect("the owner never tried to connect")
+        .unwrap();
+    while TcpStream::connect(ui_addr).await.is_err() {
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    let added = mutate(
+        ui_addr,
+        "POST",
+        "/api/mappings",
+        Some(json!({ "spec": "tcp:7777" })),
+    )
+    .await;
+    assert_eq!(added.status, 201, "{}", added.body);
+    // Each attempt uses a fresh QUIC endpoint (a new source port). The old
+    // attempt would only give up after the 10 s handshake timeout.
+    let started = Instant::now();
+    loop {
+        let (_, from) = timeout(Duration::from_secs(3), hole.recv_from(&mut buffer))
+            .await
+            .expect("no new connection attempt after the edit")
+            .unwrap();
+        if from != first {
+            break;
+        }
+    }
+    assert!(started.elapsed() < Duration::from_secs(3));
+    owner.abort();
+    let _ = owner.await;
+}
+
+/// The saved file wins over the startup command for the same route: a
+/// command-line mapping moved to another local port in the dashboard must
+/// survive a restart instead of clashing with the original.
+#[tokio::test]
+async fn saved_edits_of_command_line_mappings_survive_a_restart() {
+    let (_hole, server) = black_hole().await;
+    let temp = TempDir::new("restart");
+    let config_path = temp.file("mappings.json");
+    let command_line = ["domain:dnd.example.com:30000", "tcp:25565"];
+
+    let ui_addr = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    let owner = tokio::spawn(client_ui::run_owner(
+        owner_config(server.clone(), &command_line),
+        ClientUiOptions {
+            bind: Some(ui_addr),
+            config_path: Some(config_path.clone()),
+        },
+    ));
+    wait_for_ready_file(&temp).await;
+    let current = status(ui_addr).await;
+    assert_eq!(
+        specs_of(&current),
+        ["domain:dnd.example.com:30000", "tcp:25565"]
+    );
+    let revision = current["revision"].as_u64().unwrap();
+    let moved = mutate(
+        ui_addr,
+        "PUT",
+        "/api/mappings/domain:dnd.example.com:30000",
+        Some(
+            json!({ "revision": revision, "spec": "domain:dnd.example.com:30001", "label": "D&D" }),
+        ),
+    )
+    .await;
+    assert_eq!(moved.status, 200, "{}", moved.body);
+    assert_eq!(moved.json()["mappings"][0]["from_command_line"], true);
+    owner.abort();
+    let _ = owner.await;
+    std::fs::remove_file(temp.file("dashboard.url")).unwrap();
+
+    // Restart with the same command line and config file.
+    let ui_addr = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    let owner = tokio::spawn(client_ui::run_owner(
+        owner_config(server, &command_line),
+        ClientUiOptions {
+            bind: Some(ui_addr),
+            config_path: Some(config_path),
+        },
+    ));
+    wait_for_ready_file(&temp).await;
+    let current = status(ui_addr).await;
+    assert_eq!(
+        specs_of(&current),
+        ["domain:dnd.example.com:30001", "tcp:25565"]
+    );
+    assert_eq!(current["mappings"][0]["label"], "D&D");
+    assert_eq!(current["mappings"][0]["from_command_line"], true);
+    owner.abort();
+    let _ = owner.await;
+}
+
+/// Startup refuses a saved mapping that points at the dashboard and names
+/// the file to fix.
+#[tokio::test]
+async fn startup_refuses_saved_mappings_to_the_dashboard_port() {
+    let temp = TempDir::new("reserved");
+    let config_path = temp.file("mappings.json");
+    let ui_addr = SocketAddr::from(([127, 0, 0, 1], free_tcp_port()));
+    std::fs::write(
+        &config_path,
+        json!({ "version": 1, "mappings": [{ "spec": format!("tcp:{}", ui_addr.port()) }] })
+            .to_string(),
+    )
+    .unwrap();
+    let error = client_ui::run_owner(
+        owner_config("127.0.0.1:9".into(), &[]),
+        ClientUiOptions {
+            bind: Some(ui_addr),
+            config_path: Some(config_path.clone()),
+        },
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("mappings.json"), "{error}");
+    assert!(error.contains("client dashboard"), "{error}");
+    assert!(!temp.file("dashboard.url").exists());
 }

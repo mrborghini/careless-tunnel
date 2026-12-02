@@ -1,7 +1,11 @@
 //! One dashboard mapping per owner declaration (`tcp:25565`,
 //! `domain:dnd.example.com:30000`, ...), validated by the command-line parser.
 
-use std::{fmt, str::FromStr};
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+    str::FromStr,
+};
 
 use crate::{
     cli::parse_mapping_specs,
@@ -236,6 +240,118 @@ pub fn from_routes(ports: &[PortSpec], domains: &[DomainSpec]) -> Vec<OwnerSpec>
     specs
 }
 
+/// One public claim of a mapping. Two mappings that share a claim describe the
+/// same public route (for example `domain:a.example.com:1` and
+/// `http:a.example.com:2` both claim HTTP for `a.example.com`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Claim<'a> {
+    Tcp(u16),
+    Udp(u16),
+    Http(&'a str),
+    Tls(&'a str),
+}
+
+fn claims(spec: &OwnerSpec) -> Vec<Claim<'_>> {
+    match spec {
+        OwnerSpec::Tcp(port) => vec![Claim::Tcp(*port)],
+        OwnerSpec::Udp(port) => vec![Claim::Udp(*port)],
+        OwnerSpec::Domain { host, .. } => vec![Claim::Http(host), Claim::Tls(host)],
+        OwnerSpec::Http { host, .. } => vec![Claim::Http(host)],
+        OwnerSpec::Tls { host, .. } => vec![Claim::Tls(host)],
+    }
+}
+
+/// Whether two mappings claim the same public port or the same hostname for
+/// the same protocol, regardless of their local ports.
+pub fn same_route(left: &OwnerSpec, right: &OwnerSpec) -> bool {
+    let right = claims(right);
+    claims(left).iter().any(|claim| right.contains(claim))
+}
+
+/// What a reserved socket is, for error messages.
+pub const RESERVED_DASHBOARD: &str = "this computer's client dashboard";
+pub const RESERVED_INHIBIT_API: &str = "the shutdown-inhibitor API (--inhibit-api)";
+
+/// Loopback sockets of the owner's own management listeners: the client
+/// dashboard and, with `--poweroff-after`, the shutdown-inhibitor API.
+///
+/// Forwarded TCP traffic must never reach them. Otherwise a remote client
+/// could send arbitrary HTTP through the tunnel to the dashboard, read its
+/// CSRF token and change what this computer shares. Mappings that point at a
+/// reserved port are refused on load and on every edit, and the owner checks
+/// every forwarded connection again right before it connects.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReservedSockets {
+    entries: Vec<(SocketAddr, &'static str)>,
+}
+
+impl ReservedSockets {
+    /// Reserves `addr`; port 0 (not bound yet) is ignored.
+    pub fn insert(&mut self, addr: SocketAddr, what: &'static str) {
+        if addr.port() != 0 && !self.entries.iter().any(|(existing, _)| *existing == addr) {
+            self.entries.push((addr, what));
+        }
+    }
+
+    pub fn with(mut self, addr: SocketAddr, what: &'static str) -> Self {
+        self.insert(addr, what);
+        self
+    }
+
+    pub fn extend(&mut self, other: &Self) {
+        for (addr, what) in &other.entries {
+            self.insert(*addr, what);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn addrs(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.entries.iter().map(|(addr, _)| *addr)
+    }
+
+    /// The reserved socket a TCP connection to `target` could reach. Every
+    /// reserved socket is a loopback address, so only loopback (including
+    /// IPv4-mapped loopback) and unspecified targets can hit one; they are
+    /// matched by port alone, whichever loopback address they name.
+    pub fn blocking(&self, target: SocketAddr) -> Option<(SocketAddr, &'static str)> {
+        let ip = target.ip().to_canonical();
+        if !(ip.is_loopback() || ip.is_unspecified()) {
+            return None;
+        }
+        self.entries
+            .iter()
+            .copied()
+            .find(|(addr, _)| addr.port() == target.port())
+    }
+
+    /// Refuses TCP-carrying mappings whose local target is a reserved socket.
+    pub fn check(&self, target_ip: IpAddr, specs: &[OwnerSpec]) -> Result<()> {
+        for spec in specs.iter().filter(|spec| !spec.is_udp()) {
+            let target = SocketAddr::new(target_ip, spec.local_port());
+            if let Some((addr, what)) = self.blocking(target) {
+                return Err(Error::Cli(format!(
+                    "`{spec}` would forward public traffic to {addr}, which is {what}; \
+                     choose another local port"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::check`] for wire-level routes.
+    pub fn check_routes(
+        &self,
+        target_ip: IpAddr,
+        ports: &[PortSpec],
+        domains: &[DomainSpec],
+    ) -> Result<()> {
+        self.check(target_ip, &from_routes(ports, domains))
+    }
+}
+
 /// Trims a user-set friendly name; empty means "use the automatic name".
 pub fn normalize_label(label: Option<&str>) -> Result<Option<String>> {
     let Some(label) = label.map(str::trim).filter(|label| !label.is_empty()) else {
@@ -360,6 +476,86 @@ mod tests {
             address("http:app.example.com:8080"),
             "http://app.example.com"
         );
+    }
+
+    #[test]
+    fn same_route_matches_overlapping_claims_only() {
+        let spec = |value: &str| OwnerSpec::parse(value).unwrap();
+        assert!(same_route(
+            &spec("domain:dnd.example.com:30000"),
+            &spec("domain:dnd.example.com:30001")
+        ));
+        assert!(same_route(
+            &spec("domain:dnd.example.com:30000"),
+            &spec("tls:dnd.example.com:8443")
+        ));
+        assert!(same_route(&spec("tcp:25565"), &spec("tcp:25565")));
+        assert!(!same_route(&spec("tcp:25565"), &spec("udp:25565")));
+        assert!(!same_route(
+            &spec("http:dnd.example.com:1"),
+            &spec("tls:dnd.example.com:1")
+        ));
+        assert!(!same_route(
+            &spec("domain:a.example.com:1"),
+            &spec("domain:b.example.com:1")
+        ));
+    }
+
+    #[test]
+    fn reserved_sockets_block_loopback_targets_on_their_ports() {
+        let dashboard: SocketAddr = "127.0.0.1:24532".parse().unwrap();
+        let inhibit: SocketAddr = "127.0.0.1:9909".parse().unwrap();
+        let reserved = ReservedSockets::default()
+            .with(dashboard, RESERVED_DASHBOARD)
+            .with(inhibit, RESERVED_INHIBIT_API)
+            .with(dashboard, RESERVED_DASHBOARD)
+            .with("127.0.0.1:0".parse().unwrap(), "unbound");
+        assert_eq!(reserved.addrs().count(), 2);
+        for target in [
+            "127.0.0.1:24532",
+            "127.0.0.2:24532",
+            "[::1]:24532",
+            "[::ffff:127.0.0.1]:24532",
+            "0.0.0.0:24532",
+            "[::]:24532",
+        ] {
+            assert_eq!(
+                reserved.blocking(target.parse().unwrap()),
+                Some((dashboard, RESERVED_DASHBOARD)),
+                "{target}"
+            );
+        }
+        assert_eq!(
+            reserved.blocking("127.0.0.1:9909".parse().unwrap()),
+            Some((inhibit, RESERVED_INHIBIT_API))
+        );
+        for target in [
+            "127.0.0.1:24533",
+            "192.168.1.20:24532",
+            "[2001:db8::1]:9909",
+        ] {
+            assert_eq!(reserved.blocking(target.parse().unwrap()), None, "{target}");
+        }
+
+        let local = IpAddr::from([127, 0, 0, 1]);
+        let spec = |value: &str| OwnerSpec::parse(value).unwrap();
+        for bad in [
+            "tcp:24532",
+            "domain:dnd.example.com:24532",
+            "tls:a.example.com:9909",
+        ] {
+            let error = reserved.check(local, &[spec(bad)]).unwrap_err().to_string();
+            assert!(error.contains("choose another local port"), "{error}");
+        }
+        // UDP never reaches a TCP listener, and remote targets are not local.
+        assert!(reserved.check(local, &[spec("udp:24532")]).is_ok());
+        assert!(
+            reserved
+                .check(IpAddr::from([192, 168, 1, 20]), &[spec("tcp:24532")])
+                .is_ok()
+        );
+        let (ports, domains) = expand(&[spec("http:app.example.com:24532")]);
+        assert!(reserved.check_routes(local, &ports, &domains).is_err());
     }
 
     #[test]
