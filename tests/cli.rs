@@ -174,6 +174,55 @@ fn server_accepts_http_and_tls_bind_and_rejects_identical_addresses() {
         .stderr(predicate::str::contains("distinct socket addresses"));
 }
 
+/// `--domain` and `--https-proxy` are validated before the token, so a short
+/// token proves that everything before it was accepted.
+#[test]
+fn server_validates_advertised_domains_and_proxies() {
+    let serve = |extra: &[&str]| {
+        let mut command = command();
+        command.arg("serve").args(extra).arg("token:short");
+        command.assert().failure().code(1)
+    };
+    serve(&[
+        "--tls-bind",
+        "127.0.0.1:8443",
+        "--domain",
+        "DND.example.com.",
+        "--domain",
+        "dnd.example.com",
+        "--https-proxy",
+        "dnd.example.com:30000",
+    ])
+    .stderr(predicate::str::contains(
+        "token must contain at least 32 bytes",
+    ));
+    // A proxy needs no domain listener: the server does not route it itself.
+    serve(&["--https-proxy", "dnd.example.com:30000"]).stderr(predicate::str::contains(
+        "token must contain at least 32 bytes",
+    ));
+
+    serve(&["--domain", "dnd.example.com"]).stderr(predicate::str::contains(
+        "--domain requires --http-bind or --tls-bind",
+    ));
+    serve(&["--tls-bind", "127.0.0.1:8443", "--domain", "localhost"])
+        .stderr(predicate::str::contains("--domain:"));
+    for bad in [
+        "dnd.example.com",
+        "dnd.example.com:0",
+        "dnd.example.com:port",
+        "10.0.0.1:30000",
+    ] {
+        serve(&["--https-proxy", bad]).stderr(predicate::str::contains("--https-proxy"));
+    }
+    serve(&[
+        "--https-proxy",
+        "a.example.com:30000",
+        "--https-proxy",
+        "b.example.com:30000",
+    ])
+    .stderr(predicate::str::contains("more than once"));
+}
+
 /// Dashboard and power flags only configure owner mode; on a subcommand
 /// they used to be ignored silently.
 #[test]

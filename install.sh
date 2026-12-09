@@ -129,12 +129,16 @@ Common options:
 
 Server options (--role server):
   --bind <ip:port>              QUIC server bind address (default: 0.0.0.0:9000)
-  --domain <host>               Example/setup hostname (repeatable; implies --enable-domains). This is
-                                NOT a server-side allowlist: any token holder may claim any hostname.
+  --domain <host>               Hostname that points at this server (repeatable; implies
+                                --enable-domains). Releases after v0.3.0 show it in the owner
+                                dashboard as a name that can be shared. This is NOT a server-side
+                                allowlist: any token holder may claim any hostname.
   --enable-domains              Enable native HTTP (:80) and TLS SNI (:443) domain routing
   --http-bind <ip:port>         HTTP Host routing bind address (default: 0.0.0.0:80 when enabled)
   --tls-bind <ip:port>          TLS SNI routing bind address (default: 0.0.0.0:443 when enabled)
   --https-proxy <host:port>     Configure Caddy, or Nginx + Certbot, as HTTPS proxy -> 127.0.0.1:<port>
+                                (releases after v0.3.0 show https://<host> in the owner dashboard
+                                for whoever shares tcp:<port>)
   --allow-low-ports             Grant CAP_NET_BIND_SERVICE so owners may claim ports below 1024
   --ufw                         Allow the configured non-loopback listener ports via UFW
   --rotate-token                Generate a new tunnel token and restart the server
@@ -2196,6 +2200,20 @@ install_server() {
   if [[ -n "${INVITE_PUBLIC_URL}" ]]; then
     exec_cmd+=" --invite-public-url ${INVITE_PUBLIC_URL}"
   fi
+  # Releases after v0.3.0 tell owner dashboards which hostnames and proxied
+  # ports this server offers. An older binary would not start with these
+  # flags, so ask the installed one (a dry run installs none and omits them).
+  if [[ "${DRY_RUN}" -eq 0 ]] && "${bin_path}" serve --help 2>/dev/null | grep -q -- '--https-proxy'; then
+    local advertised
+    if [[ -n "${HTTP_BIND}" || -n "${TLS_BIND}" ]]; then
+      for advertised in ${DOMAINS[@]+"${DOMAINS[@]}"}; do
+        exec_cmd+=" --domain ${advertised}"
+      done
+    fi
+    for advertised in ${HTTPS_PROXIES[@]+"${HTTPS_PROXIES[@]}"}; do
+      exec_cmd+=" --https-proxy ${advertised}"
+    done
+  fi
 
   local caps_block=""
   if [[ "${need_low_ports}" -eq 1 ]]; then
@@ -2354,8 +2372,9 @@ print_server_summary() {
   fi
   printf '\nNotes:\n'
   printf '  - Routing:      %s\n' "${routing}"
-  printf '  - Server --domain values only feed setup and these examples; they are NOT a\n'
-  printf '    hostname allowlist. Any token holder may claim any hostname or port.\n'
+  printf '  - Server --domain values feed setup, these examples and (after v0.3.0) the names\n'
+  printf '    offered in the owner dashboard; they are NOT a hostname allowlist. Any token\n'
+  printf '    holder may claim any hostname or port.\n'
   printf '  - Also open every raw tcp:/udp: port owners will claim (e.g. sudo ufw allow 25565/tcp).\n'
   if [[ -n "${RELEASE_BASE_URL}" ]]; then
     printf '  - Release mirror: set the same CARELESS_RELEASE_BASE_URL for the owner install too.\n'

@@ -19,7 +19,7 @@ use crate::{
         is_invite_id, normalize_invite_server, normalize_version, validate_embeddable_token,
         validate_repo, validate_ttl,
     },
-    protocol::{PortProtocol, PortSpec, TriggerMode},
+    protocol::{MAX_SERVER_PROXIES, PortProtocol, PortSpec, ProxiedPort, TriggerMode},
 };
 
 pub const TOKEN_ENV: &str = "CARELESS_TUNNEL_TOKEN";
@@ -96,6 +96,19 @@ pub struct ServeArgs {
     /// Optional public TCP address for TLS SNI domain routing (for example `0.0.0.0:443`).
     #[arg(long, value_name = "ADDR")]
     pub tls_bind: Option<SocketAddr>,
+
+    /// Hostname that points at this server, shown to clients as a domain they
+    /// can share a website on (repeatable). Needs --http-bind or --tls-bind.
+    /// Informational only: it is not an allow-list.
+    #[arg(long = "domain", value_name = "HOST")]
+    pub domains: Vec<String>,
+
+    /// `<host>:<port>` that an HTTPS reverse proxy in front of this server
+    /// publishes as `https://<host>` (repeatable). Clients that share TCP
+    /// `<port>` are shown that address. Informational only: the server does
+    /// not proxy anything itself.
+    #[arg(long = "https-proxy", value_name = "HOST:PORT")]
+    pub https_proxies: Vec<String>,
 
     /// Loopback address for the status and invite admin API (`/status`,
     /// `/admin/invites`), for example `127.0.0.1:9001`. Admin requests are
@@ -310,6 +323,10 @@ pub struct ServerConfig {
     pub bind: SocketAddr,
     pub http_bind: Option<SocketAddr>,
     pub tls_bind: Option<SocketAddr>,
+    /// Hostnames advertised to clients (`--domain`); not enforced.
+    pub domains: Vec<String>,
+    /// Reverse-proxied ports advertised to clients (`--https-proxy`).
+    pub proxies: Vec<ProxiedPort>,
     /// Status/admin API and one-time install endpoint; disabled by default.
     pub admin: AdminConfig,
 }
@@ -342,7 +359,10 @@ impl Cli {
                     }
                 }
                 let admin = parse_admin_config(&args)?;
+                let (domains, proxies) = parse_advertised(&args)?;
                 Ok(ParsedCommand::Server(ServerConfig {
+                    domains,
+                    proxies,
                     token: resolve_token(args.token.as_deref().map(normalize_serve_token))?,
                     bind: args.bind,
                     http_bind: args.http_bind,
@@ -483,6 +503,52 @@ fn parse_duration(value: &str) -> std::result::Result<Duration, String> {
 }
 
 /// Validates the server's status/invite flags before anything is bound.
+/// Validates what `serve` advertises to clients: `--domain` hostnames and
+/// `--https-proxy <host>:<port>` pairs.
+fn parse_advertised(args: &ServeArgs) -> Result<(Vec<String>, Vec<ProxiedPort>)> {
+    let mut domains = Vec::new();
+    for raw in &args.domains {
+        let host = normalize_host(raw).map_err(|error| Error::Cli(format!("--domain: {error}")))?;
+        if !domains.contains(&host) {
+            domains.push(host);
+        }
+    }
+    if !domains.is_empty() && args.http_bind.is_none() && args.tls_bind.is_none() {
+        return Err(Error::Cli(
+            "--domain requires --http-bind or --tls-bind: without one of them the server cannot              route any domain"
+                .into(),
+        ));
+    }
+    if domains.len() > MAX_DOMAINS {
+        return Err(Error::Cli(format!(
+            "at most {MAX_DOMAINS} --domain values may be given"
+        )));
+    }
+    let mut proxies: Vec<ProxiedPort> = Vec::new();
+    for raw in &args.https_proxies {
+        let invalid = || Error::Cli(format!("--https-proxy must be <host>:<port>, got `{raw}`"));
+        let (host, port) = raw.rsplit_once(':').ok_or_else(invalid)?;
+        let host =
+            normalize_host(host).map_err(|error| Error::Cli(format!("--https-proxy: {error}")))?;
+        let port: u16 = port.parse().map_err(|_| invalid())?;
+        if port == 0 {
+            return Err(invalid());
+        }
+        if proxies.iter().any(|proxy| proxy.port == port) {
+            return Err(Error::Cli(format!(
+                "--https-proxy lists port {port} more than once"
+            )));
+        }
+        proxies.push(ProxiedPort { host, port });
+    }
+    if proxies.len() > MAX_SERVER_PROXIES {
+        return Err(Error::Cli(format!(
+            "at most {MAX_SERVER_PROXIES} --https-proxy values may be given"
+        )));
+    }
+    Ok((domains, proxies))
+}
+
 fn parse_admin_config(args: &ServeArgs) -> Result<AdminConfig> {
     if let Some(status_bind) = args.status_bind {
         if !status_bind.ip().is_loopback() {

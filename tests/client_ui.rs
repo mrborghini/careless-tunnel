@@ -14,6 +14,7 @@ use careless_tunnel::{
         self, CONTENT_SECURITY_POLICY, ClientUi, ClientUiOptions, ClientUiSettings, Mapping,
         OwnerLink, OwnerSpec, RESERVED_INHIBIT_API, ReservedSockets,
     },
+    protocol::ProxiedPort,
     tunnel::start_server,
 };
 use predicates::prelude::*;
@@ -1203,6 +1204,8 @@ async fn wait_for_state(addr: SocketAddr, expected: &str) -> Duration {
 async fn dashboard_hot_reloads_a_live_owner_without_exposing_the_token() {
     let token = || SecretString::from(TEST_TOKEN.to_owned());
     let server = start_server(ServerConfig {
+        domains: Vec::new(),
+        proxies: Vec::new(),
         token: token(),
         bind: "127.0.0.1:0".parse().unwrap(),
         http_bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -1548,4 +1551,213 @@ async fn startup_refuses_saved_mappings_to_the_dashboard_port() {
     assert!(error.contains("mappings.json"), "{error}");
     assert!(error.contains("client dashboard"), "{error}");
     assert!(!temp.file("dashboard.url").exists());
+}
+
+// ------------------------------------------------- what the server offers
+
+/// Starts an owner with no mappings against `server` and returns its
+/// dashboard address once the server has described itself.
+async fn start_paused_owner(
+    server: SocketAddr,
+    temp: &TempDir,
+) -> (JoinHandle<careless_tunnel::error::Result<()>>, SocketAddr) {
+    let mut owner = tokio::spawn(client_ui::run_owner(
+        OwnerConfig {
+            ports: vec![],
+            domains: vec![],
+            target_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            token: SecretString::from(TEST_TOKEN.to_owned()),
+            server: server.to_string(),
+            poweroff_after: None,
+            inhibit_api: "127.0.0.1:9909".parse().unwrap(),
+        },
+        ClientUiOptions {
+            bind: Some(ANY_LOOPBACK_PORT),
+            config_path: Some(temp.file("mappings.json")),
+        },
+    ));
+    let ui_addr = wait_for_dashboard(temp, &mut owner).await;
+    let started = Instant::now();
+    loop {
+        let body = status(ui_addr).await;
+        if body["server_info"]["known"] == true {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the dashboard never learned what the server offers: {body}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+    (owner, ui_addr)
+}
+
+fn server_config(
+    http: bool,
+    tls: bool,
+    domains: &[&str],
+    proxies: Vec<ProxiedPort>,
+) -> ServerConfig {
+    let bind = |enabled: bool| enabled.then(|| "127.0.0.1:0".parse().unwrap());
+    ServerConfig {
+        domains: domains.iter().map(|host| (*host).to_owned()).collect(),
+        proxies,
+        token: SecretString::from(TEST_TOKEN.to_owned()),
+        bind: "127.0.0.1:0".parse().unwrap(),
+        http_bind: bind(http),
+        tls_bind: bind(tls),
+        admin: Default::default(),
+    }
+}
+
+async fn add(ui_addr: SocketAddr, spec: &str) -> HttpResponse {
+    mutate(
+        ui_addr,
+        "POST",
+        "/api/mappings",
+        Some(json!({ "spec": spec })),
+    )
+    .await
+}
+
+/// An empty dashboard asks the server what it offers, shows it, and refuses
+/// a hostname the server does not serve before anything is requested.
+#[tokio::test]
+async fn dashboard_learns_the_served_domains_and_proxied_ports() {
+    let (held, proxied_port) = claim_closed_port();
+    drop(held);
+    let server = start_server(server_config(
+        true,
+        true,
+        &["dnd.example.com"],
+        vec![ProxiedPort {
+            host: "dnd.example.com".into(),
+            port: proxied_port,
+        }],
+    ))
+    .await
+    .unwrap();
+    let temp = TempDir::new("server-info");
+    let (owner, ui_addr) = start_paused_owner(server.quic_addr(), &temp).await;
+
+    let body = status(ui_addr).await;
+    assert_eq!(body["state"], "paused", "asking must not claim anything");
+    assert_eq!(
+        body["server_info"],
+        json!({
+            "known": true,
+            "http": true,
+            "tls": true,
+            "domains": ["dnd.example.com"],
+            "proxies": [{ "host": "dnd.example.com", "port": proxied_port }],
+        })
+    );
+
+    let response = add(ui_addr, "domain:warhammer.example.com:30001").await;
+    assert_eq!(response.status, 400, "{}", response.body);
+    let error = response.json()["error"].as_str().unwrap().to_owned();
+    assert!(
+        error.contains("does not serve warhammer.example.com") && error.contains("dnd.example.com"),
+        "{error}"
+    );
+    assert_eq!(status(ui_addr).await["mappings"], json!([]));
+
+    // The proxied port is shown at the address friends really use.
+    let response = add(ui_addr, &format!("tcp:{proxied_port}")).await;
+    assert_eq!(response.status, 201, "{}", response.body);
+    wait_for_state(ui_addr, "connected").await;
+    let body = status(ui_addr).await;
+    assert_eq!(
+        body["mappings"][0]["public_address"],
+        "https://dnd.example.com"
+    );
+    assert_eq!(body["mappings"][0]["problem"], Value::Null);
+    let response = add(ui_addr, "domain:dnd.example.com:30000").await;
+    assert_eq!(response.status, 201, "{}", response.body);
+
+    owner.abort();
+    let _ = owner.await;
+    server.shutdown().await;
+}
+
+/// A server without `--http-bind`/`--tls-bind` (for example one behind an
+/// HTTPS reverse proxy) cannot route domains: the dashboard says so instead
+/// of letting the whole tunnel go offline.
+#[tokio::test]
+async fn server_without_domain_routing_refuses_web_mappings_up_front() {
+    let server = start_server(server_config(false, false, &[], Vec::new()))
+        .await
+        .unwrap();
+    let temp = TempDir::new("no-domains");
+    let (owner, ui_addr) = start_paused_owner(server.quic_addr(), &temp).await;
+    let info = status(ui_addr).await["server_info"].clone();
+    assert_eq!(
+        (&info["http"], &info["tls"]),
+        (&json!(false), &json!(false))
+    );
+
+    for spec in [
+        "domain:dnd.example.com:30000",
+        "http:dnd.example.com:30000",
+        "tls:dnd.example.com:30000",
+    ] {
+        let response = add(ui_addr, spec).await;
+        assert_eq!(response.status, 400, "{spec}: {}", response.body);
+        let error = response.json()["error"].as_str().unwrap().to_owned();
+        assert!(error.contains("TCP port"), "{spec}: {error}");
+    }
+    assert_eq!(status(ui_addr).await["state"], "paused");
+
+    owner.abort();
+    let _ = owner.await;
+    server.shutdown().await;
+}
+
+/// When the server refuses one mapping the whole session is rejected. The
+/// dashboard points at the mapping at fault and recovers once it is removed.
+#[tokio::test]
+async fn refused_mapping_is_flagged_on_its_own_card() {
+    let server = start_server(server_config(false, false, &[], Vec::new()))
+        .await
+        .unwrap();
+    let temp = TempDir::new("refused");
+    let (owner, ui_addr) = start_paused_owner(server.quic_addr(), &temp).await;
+
+    let (held, good_port) = claim_closed_port();
+    drop(held);
+    // Something else on the server machine already listens on this port.
+    let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let busy_port = busy.local_addr().unwrap().port();
+
+    assert_eq!(add(ui_addr, &format!("tcp:{good_port}")).await.status, 201);
+    wait_for_state(ui_addr, "connected").await;
+    assert_eq!(add(ui_addr, &format!("tcp:{busy_port}")).await.status, 201);
+    wait_for_state(ui_addr, "error").await;
+
+    let body = status(ui_addr).await;
+    assert_eq!(body["mappings"][0]["problem"], Value::Null, "{body}");
+    let problem = body["mappings"][1]["problem"].as_str().unwrap_or_default();
+    assert!(problem.contains("refused this service"), "{body}");
+    let error = body["last_error"].as_str().unwrap();
+    assert!(
+        error.contains("already in use") && error.contains("other services"),
+        "{error}"
+    );
+
+    let response = mutate(
+        ui_addr,
+        "DELETE",
+        &format!("/api/mappings/tcp:{busy_port}"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    wait_for_state(ui_addr, "connected").await;
+    let body = status(ui_addr).await;
+    assert_eq!(body["mappings"][0]["problem"], Value::Null);
+    assert_eq!(body["last_error"], Value::Null);
+
+    owner.abort();
+    let _ = owner.await;
+    server.shutdown().await;
 }

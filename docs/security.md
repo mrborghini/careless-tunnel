@@ -244,8 +244,13 @@ any local user or program can drive it. Run shared machines with `--no-ui`. See
 
 ## Current limits
 
-- Protocol version 2 has no backward compatible negotiation. Mixed versions do
-  not interoperate.
+- There is no version negotiation. A server accepts Init versions 2 and 3; a
+  client that sends version 3 does not work against an older server.
+- What a server advertises about itself (`serve --domain`, `--https-proxy`,
+  which domain listeners are on) is signed with the acknowledgement, so a
+  client can trust that it came from the token holder's server. It is advice
+  for the dashboard, not access control: the server enforces none of it, and
+  any token holder may still claim any hostname or port.
 - Domain routing is per connection, not per request. See
   [Domain routing is per connection](#domain-routing-is-per-connection).
 - One monitor process applies one MAC address, one Wake-on-LAN destination and

@@ -213,6 +213,11 @@
         detail = 'Add a service below and it goes online right away.';
         break;
       default:
+        if (Array.isArray(status.mappings) && status.mappings.some((mapping) => mapping.problem)) {
+          title = `${server} refused one of your services`;
+          detail = 'Change or remove the service marked in red below. Everything else comes back online right away.';
+          break;
+        }
         title = `Can't connect to ${server}`;
         detail = 'careless-tunnel keeps retrying automatically. Your services come back as soon as the server is reachable.';
     }
@@ -263,13 +268,13 @@
       onclick: (event) => copyText(address, event.currentTarget),
     });
     const addressRow = el('div', { className: 'address' }, el('code', { text: address }), copyButton);
-    if (kind.web && isSafeWebAddress(address)) {
+    if (isSafeWebAddress(address)) {
       addressRow.append(el('a', { className: 'btn small ghost', href: address, target: '_blank', rel: 'noopener noreferrer', text: 'Open' }));
     }
     const target = isLocalTarget(mapping.target_ip) ? 'Your PC' : mapping.target_ip;
     return el(
       'article',
-      { className: 'card service' },
+      { className: mapping.problem ? 'card service has-problem' : 'card service' },
       el(
         'div',
         { className: 'service-head' },
@@ -277,6 +282,7 @@
         el('h3', { text: mapping.label }),
       ),
       el('p', { className: 'spec', text: mapping.spec }),
+      mapping.problem ? el('p', { className: 'service-problem', role: 'alert', text: mapping.problem }) : null,
       el('div', { className: 'row' }, el('span', { className: 'row-label', text: 'Friends connect to' }), addressRow),
       mapping.kind === 'domain' ? el('p', { className: 'hint', text: 'Works with both http:// and https:// (your app handles HTTPS itself).' }) : null,
       el(
@@ -388,6 +394,56 @@
     return Boolean(KINDS[kind] && KINDS[kind].web);
   }
 
+  // What the server said about itself. Until it has, nothing is ruled out.
+  function serverInfo() {
+    const info = view.status && view.status.server_info;
+    if (!info || !info.known) return { known: false, http: true, tls: true, domains: [], proxies: [] };
+    return {
+      known: true,
+      http: Boolean(info.http),
+      tls: Boolean(info.tls),
+      domains: Array.isArray(info.domains) ? info.domains.map(String) : [],
+      proxies: Array.isArray(info.proxies) ? info.proxies : [],
+    };
+  }
+
+  // `domain` needs both listeners on the server; `http` and `tls` need one.
+  function kindOffered(kind, info) {
+    if (!isWebKind(kind)) return true;
+    if (kind === 'http') return info.http;
+    if (kind === 'tls') return info.tls;
+    return info.http && info.tls;
+  }
+
+  function proxyHost(info, port) {
+    const proxy = info.proxies.find((entry) => Number(entry.port) === port);
+    return proxy ? String(proxy.host) : '';
+  }
+
+  // Greys out what the server does not offer and explains why.
+  function describeServer() {
+    const info = serverInfo();
+    const select = fields.kind();
+    for (const option of select.options) option.disabled = !kindOffered(option.value, info);
+    let kindHint = '';
+    if (!info.http && !info.tls) {
+      kindHint = 'This server does not share websites by domain name. Share the app\u2019s port with \u201cGame or app (TCP port)\u201d instead.';
+    } else if (!info.http) {
+      kindHint = 'This server only routes HTTPS domains, so only \u201cHTTPS passthrough\u201d websites can be shared by domain name.';
+    } else if (!info.tls) {
+      kindHint = 'This server only routes plain HTTP domains, so only \u201cplain HTTP\u201d websites can be shared by domain name.';
+    }
+    setText($('hint-kind'), kindHint);
+    const list = $('domain-list');
+    list.replaceChildren(...info.domains.map((host) => el('option', { value: host })));
+    $('hint-domain').textContent = info.domains.length
+      ? `This server serves: ${info.domains.join(', ')}. A new name has to be set up by the server admin first. To share a second app, a TCP port needs no new name.`
+      : 'Only a name the server admin has already set up will work; a new one cannot be made up here. To share a second app, a TCP port needs no new name.';
+    const host = (view.status && view.status.public_host) || 'the server';
+    $('hint-port').textContent = `Friends connect to ${host}:<port>. Each app needs its own port, and the app on this computer must use the same port number.`;
+    return info;
+  }
+
   function cleanHost(raw) {
     return raw
       .trim()
@@ -422,11 +478,17 @@
     let spec = '';
     let address = '';
     const label = fields.label().value.trim();
+    const info = serverInfo();
+    let warning = '';
     if (label.length > 64) errors.label = 'Keep the name under 64 characters.';
     if (isWebKind(kind)) {
       const host = cleanHost(fields.domain().value);
       const local = parsePort(fields.local().value);
-      const problem = hostError(host);
+      let problem = hostError(host);
+      if (!problem && info.domains.length && !info.domains.includes(host)) {
+        problem = `This server does not serve ${host}. Pick one of: ${info.domains.join(', ')}.`;
+      }
+      if (!kindOffered(kind, info)) errors.form = 'This server does not offer this kind of website sharing. Pick another option under \u201cWhat are you sharing?\u201d.';
       if (problem) errors.domain = problem;
       if (local === null) errors.local = 'Enter a port between 1 and 65535.';
       if (!problem && local !== null) {
@@ -439,7 +501,9 @@
       else {
         spec = `${kind}:${port}`;
         const host = (view.status && view.status.public_host) || 'your-server';
-        address = `${host}:${port}`;
+        const proxied = kind === 'tcp' ? proxyHost(info, port) : '';
+        address = proxied ? `https://${proxied}` : `${host}:${port}`;
+        if (port < 1024) warning = `Most servers refuse ports below 1024. If the tunnel goes offline after adding this, change the app to a port of 1024 or higher (for example 8443).`;
       }
     }
     if (spec && view.status && Array.isArray(view.status.mappings)) {
@@ -447,7 +511,7 @@
       const duplicate = view.status.mappings.some((mapping) => mapping.id === spec && mapping.id !== editingId);
       if (duplicate) errors.form = 'This is already shared.';
     }
-    return { kind, spec, address, label, errors };
+    return { kind, spec, address, label, errors, warning };
   }
 
   function updatePreview(showErrors) {
@@ -456,7 +520,9 @@
     show($('row-domain'), isWebKind(kind));
     show($('row-local'), isWebKind(kind));
     show($('row-port'), !isWebKind(kind));
+    describeServer();
     const form = readForm();
+    setText($('warn-port'), form.warning);
     $('preview-address').textContent = form.address || '…';
     $('preview-spec').textContent = form.spec || '…';
     for (const name of ['domain', 'port', 'local', 'label']) {
@@ -487,7 +553,7 @@
     $('save-button').textContent = mapping ? 'Save changes' : 'Add service';
     show($('presets'), !mapping);
     show($('presets').previousElementSibling, !mapping);
-    fields.kind().value = mapping ? mapping.kind : 'domain';
+    fields.kind().value = mapping ? mapping.kind : kindOffered('domain', serverInfo()) ? 'domain' : 'tcp';
     resetField(fields.domain(), mapping ? mapping.domain : '');
     resetField(fields.local(), mapping && isWebKind(mapping.kind) ? mapping.local_port : '');
     resetField(fields.port(), mapping && !isWebKind(mapping.kind) ? mapping.public_port : '');
@@ -506,15 +572,18 @@
   }
 
   function applyPreset(preset) {
-    fields.kind().value = preset.kind;
+    // A web preset on a server without domain routing shares the app's port.
+    const offered = kindOffered(preset.kind, serverInfo());
+    const kind = offered ? preset.kind : 'tcp';
+    fields.kind().value = kind;
     resetField(fields.domain(), '');
-    resetField(fields.local(), preset.local);
-    resetField(fields.port(), preset.port);
+    resetField(fields.local(), offered ? preset.local : '');
+    resetField(fields.port(), offered ? preset.port : preset.local);
     resetField(fields.label(), preset.label);
     // A preset's name is only a suggestion: it is cleared if the type changes.
     fields.label().dataset.preset = preset.label ? 'yes' : 'no';
     updatePreview(false);
-    const first = isWebKind(preset.kind) ? fields.domain() : fields.port();
+    const first = isWebKind(kind) ? fields.domain() : fields.port();
     if (!first.value) first.focus();
     else $('save-button').focus();
   }

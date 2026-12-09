@@ -30,6 +30,8 @@ fn token() -> SecretString {
 
 async fn start() -> RunningServer {
     start_server(ServerConfig {
+        domains: Vec::new(),
+        proxies: Vec::new(),
         token: token(),
         bind: "127.0.0.1:0".parse().unwrap(),
         http_bind: Some("127.0.0.1:0".parse().unwrap()),

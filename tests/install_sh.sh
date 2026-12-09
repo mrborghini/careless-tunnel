@@ -216,6 +216,11 @@ make_stage() {
   mkdir -p "${stage_root}/${pkg}"
   cat > "${stage_root}/${pkg}/careless-tunnel" <<'EOF'
 #!/usr/bin/env bash
+if [[ "${1:-}" == "serve" && "${2:-}" == "--help" && -n "${FAKE_SERVE_ADVERTISES:-}" ]]; then
+  # A release after v0.3.0: `serve` can advertise domains and proxied ports.
+  printf -- '      --domain <HOST>\n      --https-proxy <HOST:PORT>\n'
+  exit 0
+fi
 if [[ "${1:-}" == "generate-token" ]]; then
   # 43-char URL-safe token with per-invocation entropy
   LC_ALL=C tr -dc 'A-Za-z0-9_-' </dev/urandom | head -c 43 || true
@@ -896,6 +901,22 @@ assert_not_contains "${LOG10}" "ufw allow 9002" "loopback invite endpoint gets n
 run_install "${ROOT10}" "${RELEASE_DIR}" "${MOCK_CADDY}" --role server --https-proxy dnd.example.com:30000
 expect_success "Caddy proxy re-run succeeds"
 assert_eq "$(grep -cF 'import /etc/caddy/conf.d/*.caddy' "${ROOT10}/etc/caddy/Caddyfile")" "1" "managed import is not duplicated"
+
+# The v0.3.0 binary knows no advertising flags: passing them would stop it from starting.
+UNIT10="$(cat "${ROOT10}/etc/systemd/system/careless-tunnel-server.service")"
+assert_not_contains "${UNIT10}" "--https-proxy" "older binary: proxied port is not passed to serve"
+RUN_ENV=(FAKE_SERVE_ADVERTISES=1)
+run_install "${ROOT10}" "${RELEASE_DIR}" "${MOCK_CADDY}" --role server --https-proxy dnd.example.com:30000
+expect_success "Caddy proxy re-run with an advertising binary succeeds"
+UNIT10="$(cat "${ROOT10}/etc/systemd/system/careless-tunnel-server.service")"
+assert_contains "${UNIT10}" " --invite-public-url https://dnd.example.com --https-proxy dnd.example.com:30000" "newer binary: serve advertises the proxied port"
+assert_not_contains "${UNIT10}" "--domain" "proxy mode advertises no routed domain"
+
+ROOT10D="${WORK_DIR}/root10d"
+RUN_ENV=(FAKE_SERVE_ADVERTISES=1)
+run_install "${ROOT10D}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server --domain dnd.example.com --domain play.example.com
+expect_success "domain install with an advertising binary succeeds"
+assert_contains "$(cat "${ROOT10D}/etc/systemd/system/careless-tunnel-server.service")" "--tls-bind 0.0.0.0:443 --domain dnd.example.com --domain play.example.com" "newer binary: serve advertises the routed domains"
 
 ROOT10B="${WORK_DIR}/root10b"
 mkdir -p "${ROOT10B}/etc/caddy"

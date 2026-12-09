@@ -552,3 +552,19 @@ input[aria-invalid="true"] {
     scroll-behavior: auto !important;
   }
 }
+
+.field-warning {
+  margin: 0.35rem 0 0;
+  font-size: 0.85rem;
+  color: var(--warn, #d9a441);
+}
+
+.card.service.has-problem {
+  border-color: var(--bad, #e5534b);
+}
+
+.service-problem {
+  margin: 0.25rem 0 0.5rem;
+  font-size: 0.9rem;
+  color: var(--bad, #e5534b);
+}

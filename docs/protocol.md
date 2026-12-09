@@ -1,11 +1,23 @@
 # Protocol
 
-Everything here is protocol version 2. All integers are big endian. All of it
+Sealed records and UDP datagrams are protocol version 2. The handshake's Init
+frame is version 2 or 3. All integers are big endian. All of it
 rides inside a QUIC connection whose ALPN protocol is `careless-tunnel/1`, so a
 peer speaking anything else is rejected before a single frame is read.
 
-Version 2 has no negotiation. A version byte that is not 2 is an error, not a
-downgrade.
+There is no negotiation. A client states one Init version and the server either
+speaks it or drops the connection:
+
+| Init version | Sent by | Difference |
+| --- | --- | --- |
+| 2 | v0.3.0 and older clients | the acknowledgement ends after the domain mappings |
+| 3 | newer clients | the acknowledgement also carries a [server info](#server-info) block, and an owner Init may be empty to ask for that block alone |
+
+A newer server accepts both, so older clients keep working against it. A newer
+client needs a newer server: an older one rejects Init version 3 before
+authentication and closes the connection. **Update the server first.** Any other
+version byte is an error, not a downgrade. The version byte is covered by the
+client proof and by the transcript hash, so it cannot be rewritten in transit.
 
 ## Two envelopes
 
@@ -39,12 +51,12 @@ The first frame on the first bidirectional stream.
 | Offset | Size | Field |
 | --- | --- | --- |
 | 0 | 4 | magic `CTUN` |
-| 4 | 1 | version, 2 |
+| 4 | 1 | Init version, 2 or 3 |
 | 5 | 1 | role: 1 owner, 2 monitor |
 | 6 | 12 | client nonce |
 | 18 | 2 | port count, 0 to 128 |
 | 20 | 3 per port | protocol byte (1 tcp, 2 udp) then the port |
-| next | 2 | domain count, 0 to 64 (port count + domain count >= 1) |
+| next | 2 | domain count, 0 to 64 (port count + domain count >= 1, except for an info request) |
 | next | per domain | kind (1 http, 2 tls), host length (1..=253), normalized ASCII host, local port (u16 != 0) |
 | next | 1 | monitor policy present: 0 or 1 |
 | +1 | 4 | wake timeout in milliseconds, only when present |
@@ -55,6 +67,13 @@ The decoder rejects a monitor role without a policy, an owner role with one,
 empty requests (neither ports nor domains), duplicate ports or `(kind, host)`
 domain routes, non-normalized hostnames, and port 0. Trailing bytes are an
 error, so a frame has exactly one valid encoding.
+
+An **info request** is the one allowed empty request: Init version 3, owner
+role, no ports and no domains. The server answers with a signed acknowledgement
+that has no mappings and a server info block, claims nothing, and expects no
+`Ready`; the client closes the connection once it has read the answer. The
+dashboard sends one when it has nothing to share yet, so its form can explain
+what the server offers.
 
 ### Handshake response, server to client
 
@@ -68,6 +87,7 @@ One frame, discriminated by its first byte. Tag 1 is an acknowledgement.
 | 15 | 5 per mapping | mapping id, protocol byte, port |
 | next | 2 | domain mapping count, at most 64 |
 | next | per domain | mapping id (u16), kind (1 http, 2 tls), host length, host, local port |
+| next | n | server info, only in answer to Init version 3 |
 | end | 32 | HMAC-SHA256 ack proof |
 
 A mapping id is the 1-based position of that entry in the request, counted
@@ -75,6 +95,24 @@ separately for ports and domains. After the proof verifies, the client also
 checks that both lists repeat its request exactly: same length, same order, same
 specs, and ids `1..=n`. An acknowledgement that omits, adds, mutates, reorders,
 or duplicates an entry is rejected even though it is signed.
+
+#### Server info
+
+Appended to the acknowledgement of an Init version 3, inside the signed bytes.
+
+| Size | Field |
+| --- | --- |
+| 1 | flags: bit 0 HTTP domain routing enabled (`--http-bind`), bit 1 TLS domain routing enabled (`--tls-bind`); other bits must be 0 |
+| 2 | advertised domain count, at most 64 |
+| per domain | host length (1..=253), normalized ASCII host (`serve --domain`) |
+| 2 | proxied port count, at most 16 |
+| per proxy | host length, host, TCP port (u16 != 0) (`serve --https-proxy`) |
+
+A proxied port says that an HTTPS reverse proxy in front of the server publishes
+that TCP port as `https://<host>`. The whole block is advisory: it describes the
+server so a dashboard can warn early, and the server enforces none of it. The
+decoder rejects duplicate domains, duplicate proxied ports, non-normalized
+hostnames and unknown flag bits.
 
 Tag 2 is an error, and the session ends after it.
 

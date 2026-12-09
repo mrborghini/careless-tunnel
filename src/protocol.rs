@@ -12,7 +12,18 @@ use crate::{
 };
 
 pub const MAGIC: &[u8; 4] = b"CTUN";
+/// Record version: bound into every sealed record's associated data and into
+/// UDP datagram headers. Unchanged by Init version 3.
 pub const VERSION: u8 = 2;
+/// Oldest Init version a server still accepts. Its acknowledgement carries no
+/// [`ServerInfo`].
+pub const INIT_VERSION_LEGACY: u8 = 2;
+/// Init version sent by this build. The server answers it with an
+/// acknowledgement that ends in a [`ServerInfo`] block, and accepts an owner
+/// Init without mappings as a request for that information alone.
+pub const INIT_VERSION: u8 = 3;
+/// Most reverse-proxied ports a server may advertise in its [`ServerInfo`].
+pub const MAX_SERVER_PROXIES: usize = 16;
 pub const MAX_CONTROL_FRAME: usize = 64 * 1024;
 pub const MAX_ERROR_MESSAGE: usize = 256;
 /// Largest plaintext carried by one `KIND_TCP_DATA` record.
@@ -108,6 +119,7 @@ pub struct MonitorPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitFrame {
+    pub version: u8,
     pub role: SessionRole,
     pub client_nonce: [u8; 12],
     pub ports: Vec<PortSpec>,
@@ -118,6 +130,7 @@ pub struct InitFrame {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitUnsigned {
+    pub version: u8,
     pub role: SessionRole,
     pub client_nonce: [u8; 12],
     pub ports: Vec<PortSpec>,
@@ -130,7 +143,53 @@ pub struct HandshakeAck {
     pub server_nonce: [u8; 12],
     pub mappings: Vec<MappingAck>,
     pub domain_mappings: Vec<DomainMappingAck>,
+    /// Present exactly when the Init used [`INIT_VERSION`] or newer.
+    pub server_info: Option<ServerInfo>,
     pub mac: [u8; 32],
+}
+
+/// A TCP port that an HTTPS reverse proxy in front of the server publishes as
+/// `https://<host>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxiedPort {
+    pub host: String,
+    pub port: u16,
+}
+
+/// What the server tells an authenticated client about itself so a dashboard
+/// can explain what will work before a mapping is requested. Advisory only:
+/// the server does not enforce `domains`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerInfo {
+    /// `http:` routes are available (`--http-bind`).
+    pub http_enabled: bool,
+    /// `tls:` routes are available (`--tls-bind`).
+    pub tls_enabled: bool,
+    /// Hostnames the admin says point at this server (`serve --domain`).
+    pub domains: Vec<String>,
+    /// Ports published through an HTTPS reverse proxy (`serve --https-proxy`).
+    pub proxies: Vec<ProxiedPort>,
+}
+
+impl ServerInfo {
+    /// Checks that a client will accept this block: within the limits, with
+    /// normalized hostnames and no duplicate domain or proxied port.
+    pub fn validated(self) -> Result<Self> {
+        let mut encoded = Vec::new();
+        put_server_info(&mut encoded, &self)?;
+        let mut cursor = Cursor::new(&encoded);
+        cursor.server_info()?;
+        cursor.finish()?;
+        Ok(self)
+    }
+
+    /// The proxy hostname that publishes TCP `port`, if any.
+    pub fn proxy_host(&self, port: u16) -> Option<&str> {
+        self.proxies
+            .iter()
+            .find(|proxy| proxy.port == port)
+            .map(|proxy| proxy.host.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,15 +276,31 @@ pub enum TcpOpen {
     },
 }
 
-pub fn encode_init_unsigned(value: &InitUnsigned) -> Result<Vec<u8>> {
-    if value.ports.is_empty() && value.domains.is_empty() {
+/// An Init without mappings only asks for the server's [`ServerInfo`]. It needs
+/// Init version 3 and the owner role.
+fn check_init_shape(version: u8, role: SessionRole, is_empty: bool) -> Result<()> {
+    if !(INIT_VERSION_LEGACY..=INIT_VERSION).contains(&version) {
+        return Err(Error::Protocol(format!(
+            "unsupported protocol version {version}"
+        )));
+    }
+    if is_empty && (version < INIT_VERSION || role != SessionRole::Owner) {
         return Err(Error::Protocol(
             "request must contain at least one port or domain".into(),
         ));
     }
+    Ok(())
+}
+
+pub fn encode_init_unsigned(value: &InitUnsigned) -> Result<Vec<u8>> {
+    check_init_shape(
+        value.version,
+        value.role,
+        value.ports.is_empty() && value.domains.is_empty(),
+    )?;
     let mut output = Vec::new();
     output.extend_from_slice(MAGIC);
-    output.push(VERSION);
+    output.push(value.version);
     output.push(value.role as u8);
     output.extend_from_slice(&value.client_nonce);
     put_ports(&mut output, &value.ports)?;
@@ -248,6 +323,7 @@ pub fn encode_init_unsigned(value: &InitUnsigned) -> Result<Vec<u8>> {
 
 pub fn encode_init(value: &InitFrame) -> Result<Vec<u8>> {
     let mut bytes = encode_init_unsigned(&InitUnsigned {
+        version: value.version,
         role: value.role,
         client_nonce: value.client_nonce,
         ports: value.ports.clone(),
@@ -260,16 +336,12 @@ pub fn encode_init(value: &InitFrame) -> Result<Vec<u8>> {
 
 pub fn decode_init(bytes: &[u8]) -> Result<InitFrame> {
     let mut cursor = Cursor::new(bytes);
-    cursor.magic_version()?;
+    let version = cursor.magic_version()?;
     let role = SessionRole::from_byte(cursor.byte()?)?;
     let client_nonce = cursor.array()?;
     let ports = cursor.ports()?;
     let domains = cursor.domains()?;
-    if ports.is_empty() && domains.is_empty() {
-        return Err(Error::Protocol(
-            "request must contain at least one port or domain".into(),
-        ));
-    }
+    check_init_shape(version, role, ports.is_empty() && domains.is_empty())?;
     let monitor = match cursor.byte()? {
         0 => None,
         1 => Some(MonitorPolicy {
@@ -291,6 +363,7 @@ pub fn decode_init(bytes: &[u8]) -> Result<InitFrame> {
         ));
     }
     Ok(InitFrame {
+        version,
         role,
         client_nonce,
         ports,
@@ -320,7 +393,43 @@ pub fn encode_ack_unsigned(value: &HandshakeAck) -> Result<Vec<u8>> {
         output.extend_from_slice(&mapping.id.to_be_bytes());
         put_domain_spec(&mut output, &mapping.spec)?;
     }
+    if let Some(info) = &value.server_info {
+        put_server_info(&mut output, info)?;
+    }
     Ok(output)
+}
+
+fn put_host(output: &mut Vec<u8>, host: &str) -> Result<()> {
+    let bytes = host.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_DOMAIN_LEN {
+        return Err(Error::Protocol("domain hostname length is invalid".into()));
+    }
+    output.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    output.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn put_server_info(output: &mut Vec<u8>, info: &ServerInfo) -> Result<()> {
+    if info.domains.len() > MAX_DOMAINS {
+        return Err(Error::Protocol("too many advertised domains".into()));
+    }
+    if info.proxies.len() > MAX_SERVER_PROXIES {
+        return Err(Error::Protocol("too many advertised proxies".into()));
+    }
+    output.push(u8::from(info.http_enabled) | u8::from(info.tls_enabled) << 1);
+    output.extend_from_slice(&(info.domains.len() as u16).to_be_bytes());
+    for host in &info.domains {
+        put_host(output, host)?;
+    }
+    output.extend_from_slice(&(info.proxies.len() as u16).to_be_bytes());
+    for proxy in &info.proxies {
+        if proxy.port == 0 {
+            return Err(Error::Protocol("proxied port cannot be 0".into()));
+        }
+        put_host(output, &proxy.host)?;
+        output.extend_from_slice(&proxy.port.to_be_bytes());
+    }
+    Ok(())
 }
 
 pub fn encode_handshake_response(value: &HandshakeResponse) -> Result<Vec<u8>> {
@@ -374,7 +483,9 @@ pub fn encode_error_unsigned(value: &HandshakeError) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-pub fn decode_handshake_response(bytes: &[u8]) -> Result<HandshakeResponse> {
+/// Decodes the server's answer to an Init of `init_version`, which decides
+/// whether an acknowledgement carries a [`ServerInfo`] block.
+pub fn decode_handshake_response(bytes: &[u8], init_version: u8) -> Result<HandshakeResponse> {
     let mut cursor = Cursor::new(bytes);
     match cursor.byte()? {
         1 => {
@@ -406,12 +517,18 @@ pub fn decode_handshake_response(bytes: &[u8]) -> Result<HandshakeResponse> {
                     spec: cursor.domain_spec()?,
                 });
             }
+            let server_info = if init_version >= INIT_VERSION {
+                Some(cursor.server_info()?)
+            } else {
+                None
+            };
             let mac = cursor.array()?;
             cursor.finish()?;
             Ok(HandshakeResponse::Ack(HandshakeAck {
                 server_nonce,
                 mappings,
                 domain_mappings,
+                server_info,
                 mac,
             }))
         }
@@ -744,17 +861,57 @@ impl<'a> Cursor<'a> {
             .map_err(|_| Error::Protocol("invalid fixed-width field".into()))
     }
 
-    fn magic_version(&mut self) -> Result<()> {
+    fn magic_version(&mut self) -> Result<u8> {
         if self.take(4)? != MAGIC {
             return Err(Error::Protocol("invalid protocol magic".into()));
         }
         let version = self.byte()?;
-        if version != VERSION {
+        if !(INIT_VERSION_LEGACY..=INIT_VERSION).contains(&version) {
             return Err(Error::Protocol(format!(
                 "unsupported protocol version {version}"
             )));
         }
-        Ok(())
+        Ok(version)
+    }
+
+    fn server_info(&mut self) -> Result<ServerInfo> {
+        let flags = self.byte()?;
+        if flags & !0b11 != 0 {
+            return Err(Error::Protocol("unknown server info flags".into()));
+        }
+        let count = self.u16()? as usize;
+        if count > MAX_DOMAINS {
+            return Err(Error::Protocol("too many advertised domains".into()));
+        }
+        let mut domains = Vec::with_capacity(count);
+        for _ in 0..count {
+            let host = self.domain_host()?;
+            if domains.contains(&host) {
+                return Err(Error::Protocol("duplicate advertised domain".into()));
+            }
+            domains.push(host);
+        }
+        let count = self.u16()? as usize;
+        if count > MAX_SERVER_PROXIES {
+            return Err(Error::Protocol("too many advertised proxies".into()));
+        }
+        let mut proxies: Vec<ProxiedPort> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let host = self.domain_host()?;
+            let port = self.u16()?;
+            if port == 0 || proxies.iter().any(|proxy| proxy.port == port) {
+                return Err(Error::Protocol(
+                    "invalid or duplicate advertised proxy port".into(),
+                ));
+            }
+            proxies.push(ProxiedPort { host, port });
+        }
+        Ok(ServerInfo {
+            http_enabled: flags & 0b01 != 0,
+            tls_enabled: flags & 0b10 != 0,
+            domains,
+            proxies,
+        })
     }
 
     fn ports(&mut self) -> Result<Vec<PortSpec>> {
@@ -891,6 +1048,7 @@ mod tests {
 
     fn init() -> InitFrame {
         InitFrame {
+            version: INIT_VERSION,
             role: SessionRole::Monitor,
             client_nonce: [7; 12],
             ports: vec![PortSpec {
@@ -957,10 +1115,147 @@ mod tests {
                     local_port: 30000,
                 },
             }],
+            server_info: None,
             mac: [5; 32],
         });
         let encoded = encode_handshake_response(&response).unwrap();
-        assert_eq!(decode_handshake_response(&encoded).unwrap(), response);
+        assert_eq!(
+            decode_handshake_response(&encoded, INIT_VERSION_LEGACY).unwrap(),
+            response
+        );
+        // The version 2 layout is frozen: tag, nonce, one port, one domain, MAC.
+        assert_eq!(
+            encoded.len(),
+            1 + 12 + (2 + 5) + (2 + 2 + 1 + 2 + 15 + 2) + 32
+        );
+        // A version 3 client insists on the server info block.
+        assert!(decode_handshake_response(&encoded, INIT_VERSION).is_err());
+    }
+
+    fn server_info() -> ServerInfo {
+        ServerInfo {
+            http_enabled: false,
+            tls_enabled: true,
+            domains: vec!["dnd.example.com".into(), "play.example.com".into()],
+            proxies: vec![ProxiedPort {
+                host: "dnd.example.com".into(),
+                port: 30000,
+            }],
+        }
+    }
+
+    fn ack_with(info: ServerInfo) -> HandshakeAck {
+        HandshakeAck {
+            server_nonce: [3; 12],
+            mappings: Vec::new(),
+            domain_mappings: Vec::new(),
+            server_info: Some(info),
+            mac: [5; 32],
+        }
+    }
+
+    #[test]
+    fn handshake_ack_round_trips_server_info_for_version_3_only() {
+        assert_eq!(server_info().validated().unwrap(), server_info());
+        let response = HandshakeResponse::Ack(ack_with(server_info()));
+        let encoded = encode_handshake_response(&response).unwrap();
+        assert_eq!(
+            decode_handshake_response(&encoded, INIT_VERSION).unwrap(),
+            response
+        );
+        assert!(decode_handshake_response(&encoded, INIT_VERSION_LEGACY).is_err());
+        for length in 0..encoded.len() {
+            assert!(decode_handshake_response(&encoded[..length], INIT_VERSION).is_err());
+        }
+        // The info is part of the signed bytes, so the MAC covers it.
+        let HandshakeResponse::Ack(ack) = &response else {
+            unreachable!()
+        };
+        let mut other = ack.clone();
+        other.server_info.as_mut().unwrap().tls_enabled = false;
+        assert_ne!(
+            encode_ack_unsigned(ack).unwrap(),
+            encode_ack_unsigned(&other).unwrap()
+        );
+    }
+
+    #[test]
+    fn server_info_rejects_oversized_and_malformed_lists() {
+        let mut too_many_domains = server_info();
+        too_many_domains.domains = (0..=MAX_DOMAINS)
+            .map(|index| format!("h{index}.example.com"))
+            .collect();
+        let mut too_many_proxies = server_info();
+        too_many_proxies.proxies = (0..=MAX_SERVER_PROXIES)
+            .map(|index| ProxiedPort {
+                host: "dnd.example.com".into(),
+                port: 30000 + index as u16,
+            })
+            .collect();
+        let mut zero_port = server_info();
+        zero_port.proxies[0].port = 0;
+        let mut empty_host = server_info();
+        empty_host.domains[0].clear();
+        for bad in [too_many_domains, too_many_proxies, zero_port, empty_host] {
+            assert!(encode_ack_unsigned(&ack_with(bad)).is_err());
+        }
+
+        // Encodable but not acceptable: a hostname that is not normalized, a
+        // repeated name, a repeated proxied port, and unknown flag bits.
+        let mut upper = server_info();
+        upper.domains[0] = "DND.example.com".into();
+        let mut repeated = server_info();
+        repeated.domains[1] = repeated.domains[0].clone();
+        let mut repeated_port = server_info();
+        repeated_port.proxies.push(repeated_port.proxies[0].clone());
+        for bad in [upper, repeated, repeated_port] {
+            assert!(bad.clone().validated().is_err());
+            let encoded =
+                encode_handshake_response(&HandshakeResponse::Ack(ack_with(bad))).unwrap();
+            assert!(decode_handshake_response(&encoded, INIT_VERSION).is_err());
+        }
+        let mut encoded =
+            encode_handshake_response(&HandshakeResponse::Ack(ack_with(ServerInfo::default())))
+                .unwrap();
+        // tag, nonce, two empty counts, then the flags byte.
+        encoded[1 + 12 + 2 + 2] = 0b100;
+        assert!(decode_handshake_response(&encoded, INIT_VERSION).is_err());
+    }
+
+    #[test]
+    fn init_without_mappings_needs_version_3_and_the_owner_role() {
+        let mut value = init();
+        value.ports.clear();
+        value.domains.clear();
+        assert!(encode_init(&value).is_err(), "monitor");
+
+        value.role = SessionRole::Owner;
+        value.monitor = None;
+        let encoded = encode_init(&value).unwrap();
+        assert_eq!(decode_init(&encoded).unwrap(), value);
+
+        value.version = INIT_VERSION_LEGACY;
+        assert!(encode_init(&value).is_err(), "version 2");
+        // Rewriting the version byte of the encoded frame is refused too.
+        let mut downgraded = encoded.clone();
+        downgraded[4] = INIT_VERSION_LEGACY;
+        assert!(decode_init(&downgraded).is_err());
+        for version in [0, 1, 4, 255] {
+            let mut unknown = encoded.clone();
+            unknown[4] = version;
+            assert!(decode_init(&unknown).is_err(), "version {version}");
+        }
+    }
+
+    #[test]
+    fn init_round_trips_both_versions() {
+        for version in [INIT_VERSION_LEGACY, INIT_VERSION] {
+            let mut value = init();
+            value.version = version;
+            let encoded = encode_init(&value).unwrap();
+            assert_eq!(encoded[4], version);
+            assert_eq!(decode_init(&encoded).unwrap(), value);
+        }
     }
 
     #[test]

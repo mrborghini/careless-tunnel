@@ -80,6 +80,24 @@ logged and never stops the tunnel.
   UDP services cannot be checked this way.
 - An "Add service" form with one-click presets, a live preview of the address
   friends will use, and inline validation.
+- What the server offers, once it has said so (servers newer than v0.3.0). The
+  dashboard asks even when nothing is shared yet, and then:
+  - offers the hostnames from `serve --domain` and refuses any other name;
+  - greys out website sharing by domain name when the server has no
+    `--http-bind` / `--tls-bind`, and turns web presets such as Foundry VTT into
+    a TCP port instead;
+  - shows `https://<host>` as the address of a TCP port that the server
+    publishes through its HTTPS reverse proxy (`serve --https-proxy`).
+  Against an older server none of this is known and the form accepts anything,
+  as before.
+- A warning under the port field for ports below 1024, which most servers
+  refuse.
+- A red note on the card of the service the server refused. One refused
+  mapping takes the whole tunnel offline, so the header also says that the
+  other services stay offline until that one is changed or removed.
+
+The optional name of a service is only ever stored on this computer. It is not
+sent to the server, and friends never see it.
 
 The page refreshes every 3 seconds and pauses while the form is open or the tab
 is hidden.
@@ -139,7 +157,7 @@ as a stable integration point.
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /api/status` | State, mappings with live probe results, the current `revision`, and the CSRF token |
+| `GET /api/status` | State, mappings with live probe results and a `problem` when the server refused or cannot serve one, `server_info` (what the server offers), the current `revision`, and the CSRF token |
 | `POST /api/mappings` | Add `{ "spec": "tcp:25565", "label": "optional" }` |
 | `PUT /api/mappings/{spec-or-index}` | Edit one mapping: `{ "revision": n, "spec": "tcp:25566", "label": "optional" }`. A stale `revision` returns `409`, an unknown mapping `404` |
 | `PUT /api/mappings` | Replace the whole list `{ "revision": n, "mappings": [...] }`; a stale `revision` returns `409` |

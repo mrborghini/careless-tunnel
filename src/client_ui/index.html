@@ -55,17 +55,20 @@
             <option value="http">Website, plain HTTP only (domain name)</option>
             <option value="tls">Website, HTTPS passthrough only (domain name)</option>
           </select>
+          <p class="hint" id="hint-kind" hidden></p>
         </div>
         <div class="field" id="row-domain">
           <label for="f-domain">Domain name</label>
-          <input id="f-domain" type="text" inputmode="url" placeholder="play.example.com" spellcheck="false" autocapitalize="off">
-          <p class="hint">This name must already point at your tunnel server (ask the server admin).</p>
+          <input id="f-domain" type="text" inputmode="url" placeholder="play.example.com" spellcheck="false" autocapitalize="off" list="domain-list">
+          <datalist id="domain-list"></datalist>
+          <p class="hint" id="hint-domain">Only a name the server admin has already set up will work. To share a second app, a TCP port needs no new name.</p>
           <p class="field-error" id="err-domain" hidden></p>
         </div>
         <div class="field" id="row-port">
           <label for="f-port">Port</label>
           <input id="f-port" type="text" inputmode="numeric" placeholder="25565">
-          <p class="hint">The same port number is used on the server and on this computer.</p>
+          <p class="hint" id="hint-port">Each app needs its own port. The app on this computer must use the same port number.</p>
+          <p class="field-warning" id="warn-port" hidden></p>
           <p class="field-error" id="err-port" hidden></p>
         </div>
         <div class="field" id="row-local">
@@ -76,6 +79,7 @@
         <div class="field">
           <label for="f-label">Name <span class="muted">(optional)</span></label>
           <input id="f-label" type="text" maxlength="64" placeholder="Friday night game">
+          <p class="hint">Only shown on this dashboard, to help you tell services apart. Friends and the server admin never see it.</p>
           <p class="field-error" id="err-label" hidden></p>
         </div>
         <div class="preview" aria-live="polite">

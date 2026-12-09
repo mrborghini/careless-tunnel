@@ -55,7 +55,7 @@ use crate::{
     cli::OwnerConfig,
     domain::DomainSpec,
     error::{Error, Result},
-    protocol::PortSpec,
+    protocol::{PortProtocol, PortSpec, ServerInfo},
     tunnel,
 };
 use bounded::BoundedListener;
@@ -160,6 +160,10 @@ pub struct ClientUiState {
     pub mappings: Vec<Mapping>,
     /// Incremented on every mapping change (optimistic concurrency for PUT).
     pub revision: u64,
+    /// What the server last said about itself. Kept across disconnects.
+    pub server_info: Option<ServerInfo>,
+    /// The mapping the server refused when it last rejected the session.
+    pub refused: Option<OwnerSpec>,
 }
 
 struct Shared {
@@ -234,6 +238,17 @@ impl OwnerLink {
         state.connection = ConnectionState::Paused;
         state.connected_since = None;
         state.last_error = None;
+        state.refused = None;
+    }
+
+    /// Whether the server has already described itself.
+    pub fn knows_server(&self) -> bool {
+        self.shared.read().server_info.is_some()
+    }
+
+    /// Stores what the server said about itself outside of a session.
+    pub fn report_server_info(&self, info: ServerInfo) {
+        self.shared.write().server_info = Some(info);
     }
 
     pub fn report_connecting(&self) {
@@ -246,12 +261,17 @@ impl OwnerLink {
         state.connected_since = None;
     }
 
-    pub fn report_connected(&self) {
+    /// `info` is what the server said about itself in the acknowledgement.
+    pub fn report_connected(&self, info: Option<ServerInfo>) {
         let mut state = self.shared.write();
         state.connection = ConnectionState::Connected;
         state.connected_since = Some(SystemTime::now());
         state.ever_connected = true;
         state.last_error = None;
+        state.refused = None;
+        if info.is_some() {
+            state.server_info = info;
+        }
     }
 
     /// Records a failed or lost connection; the owner keeps retrying.
@@ -260,7 +280,62 @@ impl OwnerLink {
         state.connection = ConnectionState::Error;
         state.connected_since = None;
         state.last_error = Some(friendly_error(message));
+        state.refused = None;
     }
+
+    /// Like [`Self::report_error`], and when the server refused the session
+    /// also remembers which mapping it objected to.
+    pub fn report_failure(&self, error: &Error) {
+        let message = error.to_string();
+        let mut state = self.shared.write();
+        state.refused = match error {
+            Error::Rejected { spec, message, .. } => {
+                refused_mapping(&state.mappings, *spec, message)
+            }
+            _ => None,
+        };
+        state.connection = ConnectionState::Error;
+        state.connected_since = None;
+        let mut text = friendly_error(&message);
+        if state.refused.is_some() && state.mappings.len() > 1 {
+            text.push_str(
+                " Your other services stay offline until that one is changed or removed.",
+            );
+        }
+        state.last_error = Some(text);
+    }
+}
+
+/// Finds the mapping a signed server error is about. Port errors name the
+/// port; domain errors only mention the hostname in their text, so the longest
+/// hostname found there wins.
+fn refused_mapping(
+    mappings: &[Mapping],
+    spec: Option<PortSpec>,
+    message: &str,
+) -> Option<OwnerSpec> {
+    if let Some(port) = spec {
+        return mappings
+            .iter()
+            .map(|mapping| &mapping.spec)
+            .find(|candidate| match candidate {
+                OwnerSpec::Tcp(number) => {
+                    port.protocol == PortProtocol::Tcp && *number == port.port
+                }
+                OwnerSpec::Udp(number) => {
+                    port.protocol == PortProtocol::Udp && *number == port.port
+                }
+                _ => false,
+            })
+            .cloned();
+    }
+    let lower = message.to_ascii_lowercase();
+    mappings
+        .iter()
+        .map(|mapping| &mapping.spec)
+        .filter(|candidate| candidate.host().is_some_and(|host| lower.contains(host)))
+        .max_by_key(|candidate| candidate.host().map_or(0, str::len))
+        .cloned()
 }
 
 /// Adds a plain-language hint to common connection errors.
@@ -279,6 +354,14 @@ fn friendly_error(message: &str) -> String {
         "The server did not answer. It may be offline, or a firewall may be blocking UDP traffic to it."
     } else if lower.contains("already has an active owner") || lower.contains("already in use") {
         "Something else is already using one of these ports or domains. Remove it there, or choose a different one."
+    } else if lower.contains("privileged ports")
+        || lower.contains("permission denied while binding")
+    {
+        "This server does not allow that port (ports below 1024 are usually refused). Change the app to a port of 1024 or higher, for example 8443, and share that one."
+    } else if lower.contains("standby monitor") {
+        "Another standby monitor already watches one of these ports or domains."
+    } else if lower.contains("unsupported protocol version") || lower.contains("connection lost") {
+        "The server closed the connection during setup. It may be running an older careless-tunnel than this computer; ask the server admin to update it."
     } else if lower.contains("domain routing is disabled") {
         "The server is not set up for web domains. Ask the server admin to enable --http-bind / --tls-bind, or use a TCP port instead."
     } else {
@@ -343,6 +426,8 @@ impl ClientUi {
                 ever_connected: false,
                 mappings: settings.mappings,
                 revision: 1,
+                server_info: None,
+                refused: None,
             })),
             reload,
             edits: AsyncMutex::new(()),
@@ -829,7 +914,53 @@ struct StatusBody {
     last_error: Option<String>,
     revision: u64,
     mappings: Vec<MappingView>,
+    server_info: ServerInfoView,
     csrf_token: String,
+}
+
+/// What the server offers, so the form can explain it before a mapping is
+/// requested. Everything is permissive until `known`.
+#[derive(Debug, Serialize)]
+struct ServerInfoView {
+    known: bool,
+    http: bool,
+    tls: bool,
+    domains: Vec<String>,
+    proxies: Vec<ProxyView>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProxyView {
+    host: String,
+    port: u16,
+}
+
+impl ServerInfoView {
+    fn new(info: Option<&ServerInfo>) -> Self {
+        match info {
+            Some(info) => Self {
+                known: true,
+                http: info.http_enabled,
+                tls: info.tls_enabled,
+                domains: info.domains.clone(),
+                proxies: info
+                    .proxies
+                    .iter()
+                    .map(|proxy| ProxyView {
+                        host: proxy.host.clone(),
+                        port: proxy.port,
+                    })
+                    .collect(),
+            },
+            None => Self {
+                known: false,
+                http: true,
+                tls: true,
+                domains: Vec::new(),
+                proxies: Vec::new(),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -847,6 +978,8 @@ struct MappingView {
     public_address: String,
     /// Live TCP probe of `target_ip:local_port`; `null` for UDP.
     local_reachable: Option<bool>,
+    /// Set when the server refused this mapping, or is known not to offer it.
+    problem: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -910,9 +1043,22 @@ impl App {
                         .unwrap_or_else(|| spec.auto_label().to_owned()),
                     custom_label: mapping.label.is_some(),
                     from_command_line: mapping.from_command_line,
-                    public_address: spec.public_address(&shared.public_host),
+                    public_address: spec
+                        .public_address(&shared.public_host, state.server_info.as_ref()),
                     local_reachable: (!spec.is_udp())
                         .then(|| probes.get(&address).copied().unwrap_or(false)),
+                    problem: if state.refused.as_ref() == Some(spec) {
+                        Some(
+                            "The server refused this service. Change or remove it to bring the \
+                             tunnel back online."
+                                .into(),
+                        )
+                    } else {
+                        state
+                            .server_info
+                            .as_ref()
+                            .and_then(|info| spec.server_objection(info))
+                    },
                 }
             })
             .collect();
@@ -932,6 +1078,7 @@ impl App {
             last_error: state.last_error,
             revision: state.revision,
             mappings,
+            server_info: ServerInfoView::new(state.server_info.as_ref()),
             csrf_token: self.csrf_token.clone(),
         }
     }
@@ -977,6 +1124,17 @@ where
     }
     let specs: Vec<OwnerSpec> = next.iter().map(|mapping| mapping.spec.clone()).collect();
     spec::validate(&specs).map_err(ApiError::bad_request)?;
+    // Refuse what the server already said it cannot serve. Only new or changed
+    // mappings are checked, so an existing one never blocks unrelated edits.
+    if let Some(info) = &current.server_info {
+        let objection = specs
+            .iter()
+            .filter(|spec| !current.mappings.iter().any(|old| &old.spec == *spec))
+            .find_map(|spec| spec.server_objection(info));
+        if let Some(objection) = objection {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, objection));
+        }
+    }
     shared
         .reserved
         .check(shared.target_ip, &specs)
@@ -999,6 +1157,13 @@ where
         let mut state = shared.write();
         state.mappings = next;
         state.revision += 1;
+        if state
+            .refused
+            .as_ref()
+            .is_some_and(|refused| !specs.contains(refused))
+        {
+            state.refused = None;
+        }
     }
     // Only a different mapping list needs a new session; renaming a mapping
     // must not drop players or visitors.
@@ -1395,7 +1560,82 @@ mod tests {
         let conflict = friendly_error("Port 25565 is already in use by another process");
         assert!(conflict.contains("already using"), "{conflict}");
         assert_eq!(friendly_error("plain\nmessage"), "plainmessage");
+        let low = friendly_error("Privileged ports (<1024) require root capabilities");
+        assert!(low.contains("1024 or higher"), "{low}");
+        let old = friendly_error("connection failed: connection lost");
+        assert!(old.contains("older careless-tunnel"), "{old}");
         assert!(friendly_error(&"x".repeat(1000)).len() <= MAX_ERROR_CHARS);
+    }
+
+    #[tokio::test]
+    async fn link_remembers_the_refused_mapping_and_the_server_info() {
+        let (ui, link) = ClientUi::start(settings(
+            "127.0.0.1:0",
+            vec![
+                Mapping::new(parse("tcp:80")),
+                Mapping::new(parse("udp:80")),
+                Mapping::new(parse("domain:dnd.example.com:30000")),
+                Mapping::new(parse("http:long.dnd.example.com:30001")),
+            ],
+        ))
+        .await
+        .unwrap();
+        let rejected = |spec, message: &str| Error::Rejected {
+            status: crate::protocol::StatusCode::PermissionDenied,
+            spec,
+            message: message.to_owned(),
+        };
+
+        // A port error names the port and its protocol.
+        link.report_failure(&rejected(
+            Some(PortSpec {
+                protocol: PortProtocol::Udp,
+                port: 80,
+            }),
+            "Privileged ports (<1024) require root capabilities",
+        ));
+        let state = link.state();
+        assert_eq!(state.connection, ConnectionState::Error);
+        assert_eq!(state.refused, Some(parse("udp:80")));
+        let text = state.last_error.unwrap();
+        assert!(
+            text.contains("1024 or higher") && text.contains("other services"),
+            "{text}"
+        );
+
+        // A domain error only mentions the hostname; the longest match wins.
+        link.report_failure(&rejected(
+            None,
+            "HTTP domain routing is disabled on server (enable --http-bind) for long.dnd.example.com",
+        ));
+        assert_eq!(
+            link.state().refused,
+            Some(parse("http:long.dnd.example.com:30001"))
+        );
+        link.report_failure(&rejected(
+            None,
+            "request contains a duplicate port or domain route",
+        ));
+        assert_eq!(link.state().refused, None);
+
+        // Any other failure, and a successful connection, clear the marker.
+        link.report_failure(&rejected(None, "for dnd.example.com"));
+        assert!(link.state().refused.is_some());
+        link.report_failure(&Error::Connection("QUIC connection timed out".into()));
+        assert_eq!(link.state().refused, None);
+
+        assert!(!link.knows_server());
+        let info = ServerInfo {
+            tls_enabled: true,
+            ..ServerInfo::default()
+        };
+        link.report_connected(Some(info.clone()));
+        assert!(link.knows_server());
+        // A legacy acknowledgement without info keeps what was learned.
+        link.report_error("the tunnel connection was lost");
+        link.report_connected(None);
+        assert_eq!(link.state().server_info, Some(info));
+        ui.shutdown().await;
     }
 
     #[tokio::test]
@@ -1414,7 +1654,7 @@ mod tests {
         link.report_error("authentication failed");
         assert_eq!(link.state().connection, ConnectionState::Error);
         assert!(link.state().last_error.unwrap().contains("token"));
-        link.report_connected();
+        link.report_connected(None);
         let state = link.state();
         assert_eq!(state.connection, ConnectionState::Connected);
         assert!(state.connected_since.is_some() && state.last_error.is_none());

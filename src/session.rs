@@ -19,11 +19,11 @@ use crate::{
     error::{Error, Result},
     protocol::{
         ControlMessage, DomainMappingAck, HandshakeAck, HandshakeError, HandshakeResponse,
-        InitFrame, InitUnsigned, KIND_CONTROL, KIND_TCP_DATA, KIND_TCP_OPEN, KIND_TCP_OPEN_RESULT,
-        MAX_TCP_DATA_RECORD, MAX_TCP_OPEN_RECORD, MappingAck, MonitorPolicy, PortSpec, SessionRole,
-        bounded_message, decode_control, decode_handshake_response, decode_init, encode_control,
-        encode_handshake_response, encode_init, encode_init_unsigned, read_plain_frame,
-        write_plain_frame,
+        INIT_VERSION, InitFrame, InitUnsigned, KIND_CONTROL, KIND_TCP_DATA, KIND_TCP_OPEN,
+        KIND_TCP_OPEN_RESULT, MAX_TCP_DATA_RECORD, MAX_TCP_OPEN_RECORD, MappingAck, MonitorPolicy,
+        PortSpec, ServerInfo, SessionRole, bounded_message, decode_control,
+        decode_handshake_response, decode_init, encode_control, encode_handshake_response,
+        encode_init, encode_init_unsigned, read_plain_frame, write_plain_frame,
     },
     transport,
 };
@@ -70,6 +70,8 @@ pub struct ClientSession {
     pub crypto: SessionCrypto,
     pub mappings: Vec<MappingAck>,
     pub domain_mappings: Vec<DomainMappingAck>,
+    /// What the server said about itself in the acknowledgement.
+    pub server_info: Option<ServerInfo>,
 }
 
 pub struct ServerHello {
@@ -131,18 +133,8 @@ pub async fn connect_client(
     monitor: Option<MonitorPolicy>,
     token: &SecretString,
 ) -> Result<ClientSession> {
-    let addresses: Vec<SocketAddr> = lookup_host(server)
-        .await
-        .map_err(|error| Error::Connection(format!("cannot resolve {server}: {error}")))?
-        .collect();
-    if addresses.is_empty() {
-        return Err(Error::Connection(format!(
-            "{server} resolved to no addresses"
-        )));
-    }
-
     let mut last_error = None;
-    for address in addresses {
+    for address in resolve(server).await? {
         match connect_address(
             address,
             role,
@@ -160,6 +152,63 @@ pub async fn connect_client(
     Err(last_error.unwrap_or_else(|| Error::Connection("connection failed".into())))
 }
 
+/// Asks the server what it offers without claiming anything: an owner Init
+/// with no mappings, answered by a signed acknowledgement that carries the
+/// [`ServerInfo`]. Needs a server that speaks Init version 3.
+pub async fn fetch_server_info(server: &str, token: &SecretString) -> Result<ServerInfo> {
+    let mut last_error = None;
+    for address in resolve(server).await? {
+        match handshake(
+            address,
+            SessionRole::Owner,
+            Vec::new(),
+            Vec::new(),
+            None,
+            token,
+        )
+        .await
+        {
+            Ok(handshake) => {
+                handshake
+                    .connection
+                    .close(0_u32.into(), b"server info received");
+                // Let the close reach the server so it frees the handshake slot.
+                let _ = timeout(Duration::from_secs(1), handshake.endpoint.wait_idle()).await;
+                return handshake.ack.server_info.ok_or_else(|| {
+                    Error::Protocol("handshake acknowledgement has no server info".into())
+                });
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| Error::Connection("connection failed".into())))
+}
+
+async fn resolve(server: &str) -> Result<Vec<SocketAddr>> {
+    let addresses: Vec<SocketAddr> = lookup_host(server)
+        .await
+        .map_err(|error| Error::Connection(format!("cannot resolve {server}: {error}")))?
+        .collect();
+    if addresses.is_empty() {
+        return Err(Error::Connection(format!(
+            "{server} resolved to no addresses"
+        )));
+    }
+    Ok(addresses)
+}
+
+/// A verified acknowledgement and everything needed to derive session keys.
+struct Handshake {
+    endpoint: Endpoint,
+    connection: Connection,
+    send: SendStream,
+    recv: RecvStream,
+    client_nonce: [u8; 12],
+    exporter: [u8; 32],
+    transcript_hash: [u8; 32],
+    ack: HandshakeAck,
+}
+
 async fn connect_address(
     address: SocketAddr,
     role: SessionRole,
@@ -169,61 +218,16 @@ async fn connect_address(
     token: &SecretString,
 ) -> Result<ClientSession> {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let endpoint = transport::client_endpoint(address.ip())?;
-    let connection = timeout_at(
-        deadline,
-        endpoint
-            .connect(address, "careless-tunnel")
-            .map_err(|error| Error::Connection(error.to_string()))?,
-    )
-    .await
-    .map_err(|_| Error::Connection("QUIC connection timed out".into()))?
-    .map_err(|error| Error::Connection(error.to_string()))?;
-    let exporter = transport::exporter(&connection)?;
-    let (mut send, mut recv) = timeout_at(deadline, connection.open_bi())
-        .await
-        .map_err(|_| Error::Connection("opening client handshake stream timed out".into()))??;
-
-    let mut client_nonce = [0_u8; 12];
-    rand::rng().fill_bytes(&mut client_nonce);
-    let unsigned = InitUnsigned {
-        role,
+    let Handshake {
+        endpoint,
+        connection,
+        send,
+        recv,
         client_nonce,
-        ports,
-        domains,
-        monitor,
-    };
-    let unsigned_bytes = encode_init_unsigned(&unsigned)?;
-    let init = InitFrame {
-        role: unsigned.role,
-        client_nonce: unsigned.client_nonce,
-        ports: unsigned.ports,
-        domains: unsigned.domains,
-        monitor: unsigned.monitor,
-        mac: client_proof(token, &exporter, &unsigned_bytes),
-    };
-    let encoded_init = encode_init(&init)?;
-    let init_hash = sha256(&encoded_init);
-    timeout_at(deadline, write_plain_frame(&mut send, &encoded_init))
-        .await
-        .map_err(|_| Error::Connection("initial handshake write timed out".into()))??;
-
-    let response_bytes = timeout_at(deadline, read_plain_frame(&mut recv))
-        .await
-        .map_err(|_| Error::Connection("handshake response timed out".into()))??;
-    let response = decode_handshake_response(&response_bytes)?;
-    let ack = match response {
-        HandshakeResponse::Ack(ack) => {
-            verify_ack_proof(token, &exporter, &init_hash, &ack)?;
-            verify_acknowledged_mappings(&init.ports, &init.domains, &ack)?;
-            ack
-        }
-        HandshakeResponse::Error(error) => {
-            verify_error_proof(token, &exporter, &init_hash, &error)?;
-            return Err(Error::Other(error.message));
-        }
-    };
-    let transcript_hash = transcript_hash(&init_hash, &response_bytes);
+        exporter,
+        transcript_hash,
+        ack,
+    } = handshake(address, role, ports, domains, monitor, token).await?;
     let crypto = SessionCrypto::derive(
         token,
         &exporter,
@@ -250,6 +254,90 @@ async fn connect_address(
         crypto,
         mappings: ack.mappings,
         domain_mappings: ack.domain_mappings,
+        server_info: ack.server_info,
+    })
+}
+
+/// Sends the Init and verifies the server's signed answer, all within
+/// [`HANDSHAKE_TIMEOUT`].
+async fn handshake(
+    address: SocketAddr,
+    role: SessionRole,
+    ports: Vec<PortSpec>,
+    domains: Vec<DomainSpec>,
+    monitor: Option<MonitorPolicy>,
+    token: &SecretString,
+) -> Result<Handshake> {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let endpoint = transport::client_endpoint(address.ip())?;
+    let connection = timeout_at(
+        deadline,
+        endpoint
+            .connect(address, "careless-tunnel")
+            .map_err(|error| Error::Connection(error.to_string()))?,
+    )
+    .await
+    .map_err(|_| Error::Connection("QUIC connection timed out".into()))?
+    .map_err(|error| Error::Connection(error.to_string()))?;
+    let exporter = transport::exporter(&connection)?;
+    let (mut send, mut recv) = timeout_at(deadline, connection.open_bi())
+        .await
+        .map_err(|_| Error::Connection("opening client handshake stream timed out".into()))??;
+
+    let mut client_nonce = [0_u8; 12];
+    rand::rng().fill_bytes(&mut client_nonce);
+    let unsigned = InitUnsigned {
+        version: INIT_VERSION,
+        role,
+        client_nonce,
+        ports,
+        domains,
+        monitor,
+    };
+    let unsigned_bytes = encode_init_unsigned(&unsigned)?;
+    let init = InitFrame {
+        version: unsigned.version,
+        role: unsigned.role,
+        client_nonce: unsigned.client_nonce,
+        ports: unsigned.ports,
+        domains: unsigned.domains,
+        monitor: unsigned.monitor,
+        mac: client_proof(token, &exporter, &unsigned_bytes),
+    };
+    let encoded_init = encode_init(&init)?;
+    let init_hash = sha256(&encoded_init);
+    timeout_at(deadline, write_plain_frame(&mut send, &encoded_init))
+        .await
+        .map_err(|_| Error::Connection("initial handshake write timed out".into()))??;
+
+    let response_bytes = timeout_at(deadline, read_plain_frame(&mut recv))
+        .await
+        .map_err(|_| Error::Connection("handshake response timed out".into()))??;
+    let response = decode_handshake_response(&response_bytes, init.version)?;
+    let ack = match response {
+        HandshakeResponse::Ack(ack) => {
+            verify_ack_proof(token, &exporter, &init_hash, &ack)?;
+            verify_acknowledged_mappings(&init.ports, &init.domains, &ack)?;
+            ack
+        }
+        HandshakeResponse::Error(error) => {
+            verify_error_proof(token, &exporter, &init_hash, &error)?;
+            return Err(Error::Rejected {
+                status: error.status,
+                spec: error.spec,
+                message: error.message,
+            });
+        }
+    };
+    Ok(Handshake {
+        endpoint,
+        connection,
+        send,
+        recv,
+        client_nonce,
+        exporter,
+        transcript_hash: transcript_hash(&init_hash, &response_bytes),
+        ack,
     })
 }
 
@@ -303,6 +391,7 @@ pub async fn receive_server_hello(
         .map_err(|_| Error::Connection("client Init frame timed out".into()))??;
     let init = decode_init(&bytes)?;
     let unsigned = encode_init_unsigned(&InitUnsigned {
+        version: init.version,
         role: init.role,
         client_nonce: init.client_nonce,
         ports: init.ports.clone(),
@@ -346,6 +435,41 @@ pub async fn reject_server_hello(
     Ok(())
 }
 
+/// A version 2 client cannot parse the info block, so it gets none.
+fn info_for(init: &InitFrame, server_info: &ServerInfo) -> Option<ServerInfo> {
+    (init.version >= INIT_VERSION).then(|| server_info.clone())
+}
+
+/// Answers an Init that has no mappings: a signed acknowledgement carrying the
+/// server info, after which the connection is done. Nothing is claimed.
+pub async fn answer_info_request(
+    mut hello: ServerHello,
+    token: &SecretString,
+    server_info: &ServerInfo,
+    deadline: Instant,
+) -> Result<()> {
+    let mut ack = HandshakeAck {
+        server_nonce: [0; 12],
+        mappings: Vec::new(),
+        domain_mappings: Vec::new(),
+        server_info: info_for(&hello.init, server_info),
+        mac: [0; 32],
+    };
+    rand::rng().fill_bytes(&mut ack.server_nonce);
+    ack.mac = ack_proof(token, &hello.exporter, &hello.init_hash, &ack)?;
+    let bytes = encode_handshake_response(&HandshakeResponse::Ack(ack))?;
+    timeout_at(deadline, write_plain_frame(&mut hello.send, &bytes))
+        .await
+        .map_err(|_| Error::Connection("server info write timed out".into()))??;
+    hello
+        .send
+        .finish()
+        .map_err(|error| Error::Connection(error.to_string()))?;
+    // The client closes the connection once it has read the answer.
+    let _ = timeout_at(deadline, hello.connection.closed()).await;
+    Ok(())
+}
+
 /// Sends the signed acknowledgement and waits for the client's `Ready`, both
 /// bounded by the same handshake `deadline` as the Init.
 pub async fn accept_server_hello(
@@ -353,12 +477,14 @@ pub async fn accept_server_hello(
     token: &SecretString,
     mappings: Vec<MappingAck>,
     domain_mappings: Vec<DomainMappingAck>,
+    server_info: &ServerInfo,
     deadline: Instant,
 ) -> Result<ServerSession> {
     let mut ack = HandshakeAck {
         server_nonce: [0; 12],
         mappings,
         domain_mappings,
+        server_info: info_for(&hello.init, server_info),
         mac: [0; 32],
     };
     rand::rng().fill_bytes(&mut ack.server_nonce);
@@ -485,6 +611,7 @@ mod tests {
                     spec: spec.clone(),
                 })
                 .collect(),
+            server_info: None,
             mac: [0; 32],
         }
     }

@@ -39,8 +39,8 @@ header or TLS `ClientHello` SNI before replaying the exact unmodified bytes to
 the owner—zero TLS termination and zero header rewriting. See
 [why careless](architecture.md#why-careless) for details.
 
-The protocol is currently version 2 and the project should be treated as an
-early release.
+The protocol is currently version 2 (Init version 3) and the project should be
+treated as an early release.
 
 ## How it fits together
 
@@ -104,8 +104,9 @@ What this does automatically:
   sudo grep '^CARELESS_TUNNEL_TOKEN=' /etc/careless-tunnel/tunnel.env | cut -d= -f2-
   ```
 
-`--domain` only feeds the setup and the printed example; it is **not** a
-server-side allowlist. Any token holder may claim any hostname or port.
+`--domain` feeds the setup, the printed example and, in releases after v0.3.0,
+the names the owner dashboard offers; it is **not** a server-side allowlist.
+Any token holder may claim any hostname or port.
 
 ### HTTPS proxy (`--https-proxy`)
 
@@ -225,11 +226,11 @@ Server options (`--role server`):
 | Option | Meaning |
 | --- | --- |
 | `--bind <ip:port>` | QUIC server bind address (default: `0.0.0.0:9000`). |
-| `--domain <host>` | Example/setup hostname (repeatable; implies `--enable-domains`). This is **not** a server-side allowlist: any token holder may claim any hostname. |
+| `--domain <host>` | Hostname that points at this server (repeatable; implies `--enable-domains`). Releases after v0.3.0 pass it to `serve --domain`, so owner dashboards offer it. This is **not** a server-side allowlist: any token holder may claim any hostname. |
 | `--enable-domains` | Enable native HTTP (`:80`) and TLS SNI (`:443`) domain routing. |
 | `--http-bind <ip:port>` | HTTP Host routing bind address (default: `0.0.0.0:80` when enabled). |
 | `--tls-bind <ip:port>` | TLS SNI routing bind address (default: `0.0.0.0:443` when enabled). |
-| `--https-proxy <host:port>` | Configure Caddy, or Nginx + Certbot, as HTTPS proxy → `127.0.0.1:<port>` (repeatable). |
+| `--https-proxy <host:port>` | Configure Caddy, or Nginx + Certbot, as HTTPS proxy → `127.0.0.1:<port>` (repeatable). Releases after v0.3.0 also pass it to `serve --https-proxy`, so the dashboard of whoever shares `tcp:<port>` shows `https://<host>`. |
 | `--allow-low-ports` | Grant `CAP_NET_BIND_SERVICE` so owners may claim ports below 1024. |
 | `--ufw` | Allow the configured non-loopback listener ports via UFW. |
 | `--rotate-token` | Generate a new tunnel token and restart the server. |
@@ -485,6 +486,8 @@ apply to owner mode; putting them in front of a subcommand is an error. See
 | `--bind <ADDR>` | `0.0.0.0:9000` | QUIC listen address (UDP). |
 | `--http-bind <ADDR>` | off | Public TCP address for HTTP `Host`-header domain routing (for example `0.0.0.0:80`). |
 | `--tls-bind <ADDR>` | off | Public TCP address for TLS SNI domain routing (for example `0.0.0.0:443`). |
+| `--domain <HOST>` | none | Hostname that points at this server (repeatable, at most 64). Shown in owner dashboards as a name that can be shared; a dashboard refuses other names when at least one is given. Needs `--http-bind` or `--tls-bind`. Informational only, not an allowlist. |
+| `--https-proxy <HOST:PORT>` | none | Says that a reverse proxy in front of this server publishes TCP `PORT` as `https://HOST` (repeatable, at most 16, one per port). Owner dashboards show that address for `tcp:PORT`. Informational only: the server proxies nothing itself. |
 | `--status-bind <ADDR>` | off | Loopback address for the status and invite admin API (`/status`, `/admin/invites`), for example `127.0.0.1:9001`. Authenticated with the tunnel token. |
 | `--invite-bind <ADDR>` | off | Serves only the invite endpoints (`GET /_ct/bootstrap.sh`, `/_ct/bootstrap.ps1`, `POST /_ct/redeem`). Must be loopback unless `--allow-insecure-http-invite`. Requires `--status-bind`. |
 | `--invite-public-url <URL>` | none | Default public base URL for invite links, for example `https://dnd.example.com`. Requires `--invite-bind`. |
@@ -1048,7 +1051,9 @@ seconds.
 
 ## Current limits
 
-- Protocol version 2 does not provide backward-compatible version negotiation.
+- There is no version negotiation. A newer server still accepts v0.3.0 clients
+  (Init version 2), but a newer client needs a newer server: update the server
+  first. See [protocol versions](protocol.md).
 - A monitor uses one MAC/source/destination/wake policy for every declared
   mapping.
 - UDP reassembly reserves at most 8 MiB and tracks at most 4,096 incomplete

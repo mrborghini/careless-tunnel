@@ -59,6 +59,8 @@ fn invite_admin(public_url: Option<&str>) -> AdminConfig {
 
 async fn start(admin: AdminConfig) -> RunningServer {
     start_server(ServerConfig {
+        domains: Vec::new(),
+        proxies: Vec::new(),
         token: SecretString::from(TOKEN.to_owned()),
         bind: "127.0.0.1:0".parse().unwrap(),
         http_bind: None,
@@ -693,6 +695,8 @@ async fn invites_need_a_public_url_and_an_enabled_endpoint() {
 #[tokio::test]
 async fn unsafe_server_configurations_are_refused_at_startup() {
     let config = |admin: AdminConfig, token: &str| ServerConfig {
+        domains: Vec::new(),
+        proxies: Vec::new(),
         token: SecretString::from(token.to_owned()),
         bind: "127.0.0.1:0".parse().unwrap(),
         http_bind: None,

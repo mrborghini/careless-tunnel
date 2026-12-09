@@ -11,7 +11,7 @@ use crate::{
     cli::parse_mapping_specs,
     domain::{DomainRouteKind, DomainSpec},
     error::{Error, Result},
-    protocol::{PortProtocol, PortSpec},
+    protocol::{PortProtocol, PortSpec, ServerInfo},
 };
 
 /// Longest declaration accepted from the dashboard or a config file.
@@ -119,13 +119,60 @@ impl OwnerSpec {
         matches!(self, Self::Udp(_))
     }
 
-    /// What people type to reach this mapping, given the public server host.
-    pub fn public_address(&self, public_host: &str) -> String {
+    /// What people type to reach this mapping, given the public server host
+    /// and, once known, what the server said about itself: a TCP port behind
+    /// the server's HTTPS reverse proxy is reached through that proxy.
+    pub fn public_address(&self, public_host: &str, info: Option<&ServerInfo>) -> String {
         match self {
-            Self::Tcp(port) | Self::Udp(port) => format!("{public_host}:{port}"),
+            Self::Tcp(port) => match info.and_then(|info| info.proxy_host(*port)) {
+                Some(host) => format!("https://{host}"),
+                None => format!("{public_host}:{port}"),
+            },
+            Self::Udp(port) => format!("{public_host}:{port}"),
             Self::Domain { host, .. } | Self::Tls { host, .. } => format!("https://{host}"),
             Self::Http { host, .. } => format!("http://{host}"),
         }
+    }
+
+    /// Why the server cannot serve this mapping, judging by what it advertised.
+    /// `None` means nothing is known to be wrong; the server still has the
+    /// final say when the mapping is requested.
+    pub fn server_objection(&self, info: &ServerInfo) -> Option<String> {
+        let host = self.host()?;
+        let (needs_http, needs_tls) = match self {
+            Self::Domain { .. } => (true, true),
+            Self::Http { .. } => (true, false),
+            _ => (false, true),
+        };
+        if !info.http_enabled && !info.tls_enabled {
+            return Some(
+                "This server does not share websites by domain name. Share the app's TCP port \
+                 instead (choose \"Game or app (TCP port)\")."
+                    .into(),
+            );
+        }
+        if needs_http && !info.http_enabled {
+            return Some(
+                "This server only routes HTTPS domains. Choose \"Website, HTTPS passthrough \
+                 only\" (tls:), or share the app's TCP port."
+                    .into(),
+            );
+        }
+        if needs_tls && !info.tls_enabled {
+            return Some(
+                "This server only routes plain HTTP domains. Choose \"Website, plain HTTP \
+                 only\" (http:), or share the app's TCP port."
+                    .into(),
+            );
+        }
+        if !info.domains.is_empty() && !info.domains.iter().any(|served| served == host) {
+            return Some(format!(
+                "This server does not serve {host}. It only serves: {}. A new name has to be set \
+                 up by the server admin first; to share another app without one, use a TCP port.",
+                info.domains.join(", ")
+            ));
+        }
+        None
     }
 
     /// A friendly name derived from well-known ports.
@@ -465,9 +512,26 @@ mod tests {
         let address = |value: &str| {
             OwnerSpec::parse(value)
                 .unwrap()
-                .public_address("tunnel.example.com")
+                .public_address("tunnel.example.com", None)
         };
         assert_eq!(address("tcp:25565"), "tunnel.example.com:25565");
+
+        // A TCP port behind the server's HTTPS proxy is reached through it.
+        let proxied = ServerInfo {
+            proxies: vec![crate::protocol::ProxiedPort {
+                host: "dnd.example.com".into(),
+                port: 30000,
+            }],
+            ..ServerInfo::default()
+        };
+        let behind = |value: &str| {
+            OwnerSpec::parse(value)
+                .unwrap()
+                .public_address("tunnel.example.com", Some(&proxied))
+        };
+        assert_eq!(behind("tcp:30000"), "https://dnd.example.com");
+        assert_eq!(behind("tcp:27015"), "tunnel.example.com:27015");
+        assert_eq!(behind("udp:30000"), "tunnel.example.com:30000");
         assert_eq!(
             address("domain:dnd.example.com:30000"),
             "https://dnd.example.com"
@@ -568,5 +632,52 @@ mod tests {
         );
         assert!(normalize_label(Some(&"x".repeat(MAX_LABEL_CHARS + 1))).is_err());
         assert!(normalize_label(Some("bad\nname")).is_err());
+    }
+
+    #[test]
+    fn server_objections_follow_what_the_server_advertised() {
+        let info = |http_enabled, tls_enabled, domains: &[&str]| ServerInfo {
+            http_enabled,
+            tls_enabled,
+            domains: domains.iter().map(|host| (*host).to_owned()).collect(),
+            proxies: Vec::new(),
+        };
+        let objection =
+            |spec: &str, info: &ServerInfo| OwnerSpec::parse(spec).unwrap().server_objection(info);
+
+        // Raw ports are never judged here.
+        let closed = info(false, false, &[]);
+        assert_eq!(objection("tcp:80", &closed), None);
+        assert_eq!(objection("udp:19132", &closed), None);
+        for spec in [
+            "domain:a.example.com:1",
+            "http:a.example.com:1",
+            "tls:a.example.com:1",
+        ] {
+            let text = objection(spec, &closed).unwrap();
+            assert!(text.contains("TCP port"), "{spec}: {text}");
+        }
+
+        // `domain:` needs both listeners; `http:` and `tls:` need their own.
+        let http_only = info(true, false, &[]);
+        assert_eq!(objection("http:a.example.com:1", &http_only), None);
+        assert!(objection("domain:a.example.com:1", &http_only).is_some());
+        assert!(objection("tls:a.example.com:1", &http_only).is_some());
+        let tls_only = info(false, true, &[]);
+        assert_eq!(objection("tls:a.example.com:1", &tls_only), None);
+        assert!(objection("domain:a.example.com:1", &tls_only).is_some());
+        assert!(objection("http:a.example.com:1", &tls_only).is_some());
+
+        // No advertised list means any hostname may be tried.
+        let open = info(true, true, &[]);
+        assert_eq!(objection("domain:anything.example.com:1", &open), None);
+        let listed = info(true, true, &["dnd.example.com", "play.example.com"]);
+        assert_eq!(objection("domain:dnd.example.com:30000", &listed), None);
+        let text = objection("domain:warhammer.example.com:30001", &listed).unwrap();
+        assert!(
+            text.contains("warhammer.example.com")
+                && text.contains("dnd.example.com, play.example.com"),
+            "{text}"
+        );
     }
 }

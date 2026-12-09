@@ -39,13 +39,13 @@ use crate::{
     protocol::{
         ControlMessage, DomainMappingAck, HandshakeError, KIND_TCP_DATA, KIND_TCP_OPEN,
         KIND_TCP_OPEN_RESULT, KIND_UDP_FRAGMENT, MAX_TCP_DATA_RECORD, MappingAck, MonitorPolicy,
-        PortProtocol, PortSpec, SessionRole, StatusCode, TcpOpen, TriggerMode, bind_error,
-        bounded_message, decode_tcp_open, encode_tcp_open,
+        PortProtocol, PortSpec, ServerInfo, SessionRole, StatusCode, TcpOpen, TriggerMode,
+        bind_error, bounded_message, decode_tcp_open, encode_tcp_open,
     },
     session::{
         ClientSession, ControlWriter, HANDSHAKE_TIMEOUT, ServerSession, accept_server_hello,
-        connect_client, open_bi_with_timeout, read_encrypted_record, receive_server_hello,
-        reject_server_hello, write_encrypted_record,
+        answer_info_request, connect_client, fetch_server_info, open_bi_with_timeout,
+        read_encrypted_record, receive_server_hello, reject_server_hello, write_encrypted_record,
     },
     socket::{BoundSocket, bind_public, bind_status, bind_tcp_addr},
     transport,
@@ -574,6 +574,8 @@ struct ServerState {
     token: Arc<SecretString>,
     http_enabled: bool,
     tls_enabled: bool,
+    /// Sent to every client that speaks Init version 3.
+    info: ServerInfo,
     /// The one lock that serializes every claim, attach, rollback, and release
     /// across both raw port slots and domain slots.
     registry: Mutex<Registry>,
@@ -628,15 +630,15 @@ impl ServerState {
     fn new(
         bind_ip: IpAddr,
         token: SecretString,
-        http_enabled: bool,
-        tls_enabled: bool,
+        info: ServerInfo,
         limits: ServerLimits,
     ) -> Arc<Self> {
         Arc::new(Self {
             bind_ip,
             token: Arc::new(token),
-            http_enabled,
-            tls_enabled,
+            http_enabled: info.http_enabled,
+            tls_enabled: info.tls_enabled,
+            info,
             registry: Mutex::new(Registry::default()),
             next_session: AtomicU64::new(1),
             handshakes: Arc::new(Semaphore::new(limits.max_handshakes)),
@@ -991,6 +993,15 @@ async fn start_server_with_limits(
     config: ServerConfig,
     limits: ServerLimits,
 ) -> Result<RunningServer> {
+    // Refuse advertised details a client would reject in the acknowledgement,
+    // before anything is bound.
+    let info = ServerInfo {
+        http_enabled: config.http_bind.is_some(),
+        tls_enabled: config.tls_bind.is_some(),
+        domains: config.domains,
+        proxies: config.proxies,
+    }
+    .validated()?;
     let endpoint = transport::server_endpoint(config.bind)?;
     let quic_addr = endpoint.local_addr()?;
 
@@ -1020,13 +1031,7 @@ async fn start_server_with_limits(
         .as_ref()
         .and_then(|servers| servers.invite_addr);
 
-    let state = ServerState::new(
-        config.bind.ip(),
-        config.token,
-        http_addr.is_some(),
-        tls_addr.is_some(),
-        limits,
-    );
+    let state = ServerState::new(config.bind.ip(), config.token, info, limits);
 
     info!(
         address = %quic_addr,
@@ -1130,6 +1135,9 @@ async fn handle_incoming(
     }
 }
 
+/// How often a paused owner asks again what the server offers.
+const SERVER_INFO_RETRY: Duration = Duration::from_secs(30);
+
 struct EstablishedSession {
     claim: Claim,
     session: ServerSession,
@@ -1152,6 +1160,12 @@ async fn establish_session(
     let policy = hello.init.monitor.clone();
     let ports = hello.init.ports.clone();
     let domains = hello.init.domains.clone();
+    if ports.is_empty() && domains.is_empty() {
+        // Only a version 3 owner Init may be empty: it asks what this server
+        // offers and claims nothing.
+        answer_info_request(hello, &state.token, &state.info, deadline).await?;
+        return Ok(None);
+    }
     let claim = match state.claim(role, &ports, &domains) {
         Ok(claim) => claim,
         Err(error) => {
@@ -1175,8 +1189,15 @@ async fn establish_session(
             spec: spec.clone(),
         })
         .collect();
-    let session =
-        accept_server_hello(hello, &state.token, mappings, domain_mappings, deadline).await?;
+    let session = accept_server_hello(
+        hello,
+        &state.token,
+        mappings,
+        domain_mappings,
+        &state.info,
+        deadline,
+    )
+    .await?;
     Ok(Some(EstablishedSession {
         claim,
         session,
@@ -1597,6 +1618,16 @@ pub async fn run_owner_linked(mut config: OwnerConfig, mut link: Option<OwnerLin
             if config.ports.is_empty() && config.domains.is_empty() {
                 link.report_paused();
                 info!("no mappings configured; owner paused until one is added");
+                if !link.knows_server() {
+                    // Learn what the server offers so the dashboard's form can
+                    // explain it before the first service is added. A server
+                    // that is offline right now is asked again later.
+                    tokio::select! {
+                        info = await_server_info(&config) => link.report_server_info(info),
+                        _ = link.changed() => continue,
+                        _ = shutdown_signal() => return Ok(()),
+                    }
+                }
                 tokio::select! {
                     _ = link.changed() => continue,
                     _ = shutdown_signal() => return Ok(()),
@@ -1635,7 +1666,7 @@ pub async fn run_owner_linked(mut config: OwnerConfig, mut link: Option<OwnerLin
                 established = true;
                 delay = Duration::from_secs(1);
                 if let Some(link) = &link {
-                    link.report_connected();
+                    link.report_connected(session.server_info.clone());
                 }
                 info!(
                     server = %config.server,
@@ -1668,7 +1699,14 @@ pub async fn run_owner_linked(mut config: OwnerConfig, mut link: Option<OwnerLin
             Err(error) => {
                 warn!(%error, "connection attempt failed; retrying");
                 if let Some(link) = &link {
-                    link.report_error(&error.to_string());
+                    link.report_failure(&error);
+                    if matches!(error, Error::Rejected { .. }) && !link.knows_server() {
+                        // The server is reachable but refused the request: ask
+                        // what it does offer so the dashboard can say so.
+                        if let Some(info) = learn_server_info(&config).await {
+                            link.report_server_info(info);
+                        }
+                    }
                 }
             }
         }
@@ -1703,6 +1741,32 @@ async fn owner_link_changed(link: Option<&mut OwnerLink>) {
 
 /// Closes an owner session politely and waits briefly for the close to reach
 /// the server, so it releases the claims before the next session asks again.
+/// Best effort: an older server, or one that is offline, simply leaves the
+/// dashboard without server details.
+async fn learn_server_info(config: &OwnerConfig) -> Option<ServerInfo> {
+    match fetch_server_info(&config.server, &config.token).await {
+        Ok(info) => {
+            debug!(?info, "server described itself");
+            Some(info)
+        }
+        Err(error) => {
+            debug!(%error, "could not ask the server what it offers");
+            None
+        }
+    }
+}
+
+/// Asks until the server answers. Only used while the owner is paused, so an
+/// older server that cannot answer costs one short connection per interval.
+async fn await_server_info(config: &OwnerConfig) -> ServerInfo {
+    loop {
+        if let Some(info) = learn_server_info(config).await {
+            return info;
+        }
+        sleep(SERVER_INFO_RETRY).await;
+    }
+}
+
 async fn close_owner_session(session: &ClientSession, reason: &[u8]) {
     session.connection.close(0_u32.into(), reason);
     timeout(Duration::from_secs(1), session.endpoint.wait_idle())
@@ -2674,8 +2738,11 @@ mod tests {
         ServerState::new(
             IpAddr::from([127, 0, 0, 1]),
             token(),
-            true,
-            true,
+            ServerInfo {
+                http_enabled: true,
+                tls_enabled: true,
+                ..ServerInfo::default()
+            },
             ServerLimits::default(),
         )
     }
@@ -3013,6 +3080,8 @@ mod tests {
 
     fn limited_server_config() -> ServerConfig {
         ServerConfig {
+            domains: Vec::new(),
+            proxies: Vec::new(),
             token: token(),
             bind: "127.0.0.1:0".parse().unwrap(),
             http_bind: None,
@@ -3103,6 +3172,7 @@ mod tests {
         let exporter = transport::exporter(&connection).unwrap();
         let (mut send, mut recv) = connection.open_bi().await.unwrap();
         let unsigned = InitUnsigned {
+            version: crate::protocol::INIT_VERSION_LEGACY,
             role: SessionRole::Owner,
             client_nonce: [7; 12],
             ports: vec![port],
@@ -3110,6 +3180,7 @@ mod tests {
             monitor: None,
         };
         let init = InitFrame {
+            version: unsigned.version,
             role: unsigned.role,
             client_nonce: unsigned.client_nonce,
             ports: unsigned.ports.clone(),
@@ -3125,7 +3196,7 @@ mod tests {
         write_plain_frame(&mut send, &encoded).await.unwrap();
         let response = read_plain_frame(&mut recv).await.unwrap();
         assert!(matches!(
-            decode_handshake_response(&response).unwrap(),
+            decode_handshake_response(&response, init.version).unwrap(),
             HandshakeResponse::Ack(_)
         ));
 

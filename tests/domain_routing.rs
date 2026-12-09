@@ -114,6 +114,8 @@ fn free_local_port() -> u16 {
 #[tokio::test]
 async fn two_owners_share_server_over_http_host_and_tls_sni_unmodified() {
     let server = start_server(ServerConfig {
+        domains: Vec::new(),
+        proxies: Vec::new(),
         token: token(),
         bind: "127.0.0.1:0".parse().unwrap(),
         http_bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -238,6 +240,8 @@ async fn two_owners_share_server_over_http_host_and_tls_sni_unmodified() {
 #[tokio::test]
 async fn atomic_conflict_rejection_rolls_back_ports_and_domains() {
     let server = start_server(ServerConfig {
+        domains: Vec::new(),
+        proxies: Vec::new(),
         token: token(),
         bind: "127.0.0.1:0".parse().unwrap(),
         http_bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -346,6 +350,8 @@ async fn atomic_conflict_rejection_rolls_back_ports_and_domains() {
 #[tokio::test]
 async fn server_without_domain_listeners_rejects_domain_requests() {
     let server = start_server(ServerConfig {
+        domains: Vec::new(),
+        proxies: Vec::new(),
         token: token(),
         bind: "127.0.0.1:0".parse().unwrap(),
         http_bind: None,
@@ -384,6 +390,8 @@ async fn server_without_domain_listeners_rejects_domain_requests() {
 #[tokio::test]
 async fn mixed_domain_tcp_and_udp_forwarding_work_together() {
     let server = start_server(ServerConfig {
+        domains: Vec::new(),
+        proxies: Vec::new(),
         token: token(),
         bind: "127.0.0.1:0".parse().unwrap(),
         http_bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -497,6 +505,8 @@ async fn domain_standby_monitor_wakes_and_forwards_after_owner_connects() {
     use careless_tunnel::protocol::{ControlMessage, MonitorPolicy, TriggerMode};
 
     let server = start_server(ServerConfig {
+        domains: Vec::new(),
+        proxies: Vec::new(),
         token: token(),
         bind: "127.0.0.1:0".parse().unwrap(),
         http_bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -634,6 +644,8 @@ impl DomainFixture {
     /// `alpha.example.com` over HTTP and TLS from a tagged echo backend.
     async fn start() -> Self {
         let server = start_server(ServerConfig {
+            domains: Vec::new(),
+            proxies: Vec::new(),
             token: token(),
             bind: "127.0.0.1:0".parse().unwrap(),
             http_bind: Some("127.0.0.1:0".parse().unwrap()),
