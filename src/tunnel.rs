@@ -27,6 +27,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     Result,
+    auto_https::registry::HostRegistry,
     cli::{OwnerConfig, ServerConfig},
     client_ui::{OwnerLink, RESERVED_INHIBIT_API, ReservedSockets},
     crypto::SessionCrypto,
@@ -76,6 +77,11 @@ const UDP_ASSOCIATION_TIMEOUT: Duration = Duration::from_secs(120);
 const UDP_MAX_PAYLOAD: usize = 65_507;
 const UDP_HEADER_LEN: usize = 26;
 const UDP_CRYPTO_OVERHEAD: usize = 24;
+/// How often the hostnames of live sessions are noted as claimed again. A
+/// hostname is otherwise noted only when a session starts, so a session that
+/// outlives the retention of automatic HTTPS would lose its site while it is
+/// still serving it.
+const HELD_HOSTS_REFRESH: Duration = Duration::from_secs(6 * 60 * 60);
 
 type UdpAssociationMap = Arc<tokio::sync::Mutex<HashMap<(u16, u32), mpsc::Sender<Vec<u8>>>>>;
 type DomainKey = (DomainRouteKind, String);
@@ -574,8 +580,11 @@ struct ServerState {
     token: Arc<SecretString>,
     http_enabled: bool,
     tls_enabled: bool,
-    /// Sent to every client that speaks Init version 3.
+    /// What the server offers, as far as it never changes while the server
+    /// runs. Clients are sent [`ServerState::current_info`].
     info: ServerInfo,
+    /// Hostnames that get automatic HTTPS (`--auto-https-domain`).
+    auto_https: Option<Arc<HostRegistry>>,
     /// The one lock that serializes every claim, attach, rollback, and release
     /// across both raw port slots and domain slots.
     registry: Mutex<Registry>,
@@ -627,11 +636,23 @@ fn conflict_holder(role: SessionRole) -> &'static str {
 }
 
 impl ServerState {
+    /// A server without automatic HTTPS.
+    #[cfg(test)]
     fn new(
         bind_ip: IpAddr,
         token: SecretString,
         info: ServerInfo,
         limits: ServerLimits,
+    ) -> Arc<Self> {
+        Self::with_auto_https(bind_ip, token, info, limits, None)
+    }
+
+    fn with_auto_https(
+        bind_ip: IpAddr,
+        token: SecretString,
+        info: ServerInfo,
+        limits: ServerLimits,
+        auto_https: Option<Arc<HostRegistry>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             bind_ip,
@@ -639,12 +660,51 @@ impl ServerState {
             http_enabled: info.http_enabled,
             tls_enabled: info.tls_enabled,
             info,
+            auto_https,
             registry: Mutex::new(Registry::default()),
             next_session: AtomicU64::new(1),
             handshakes: Arc::new(Semaphore::new(limits.max_handshakes)),
             limits,
             handshake_log: LogLimiter::new(HANDSHAKE_LOG_INTERVAL),
         })
+    }
+
+    /// What an authenticated client is told right now: the static info plus
+    /// how far automatic HTTPS is for every hostname the server tracks.
+    fn current_info(&self) -> ServerInfo {
+        let mut info = self.info.clone();
+        if let Some(hosts) = &self.auto_https {
+            info.auto_https_hosts = hosts.statuses();
+        }
+        info
+    }
+
+    /// Tells automatic HTTPS which `http:` hostnames a session just claimed.
+    /// A name outside the approved domains is not refused here: it is routed
+    /// like any other and merely gets no certificate.
+    fn note_claimed(&self, domains: &[DomainSpec]) {
+        let Some(hosts) = &self.auto_https else {
+            return;
+        };
+        let claimed: Vec<String> = domains
+            .iter()
+            .filter(|spec| spec.kind == DomainRouteKind::Http)
+            .map(|spec| spec.host.clone())
+            .collect();
+        if !claimed.is_empty() {
+            hosts.note_claimed(&claimed);
+        }
+    }
+
+    /// `http:` hostnames that some session holds right now. A domain route is
+    /// published only while a session reserves or serves it.
+    fn held_http_hosts(&self) -> Vec<String> {
+        lock(&self.registry)
+            .domains
+            .keys()
+            .filter(|(kind, _)| *kind == DomainRouteKind::Http)
+            .map(|(_, host)| host.clone())
+            .collect()
     }
 
     fn lookup_domain(&self, kind: DomainRouteKind, host: &str) -> Option<Arc<DomainSlot>> {
@@ -1037,7 +1097,14 @@ async fn start_server_with_limits(
         .as_ref()
         .and_then(|servers| servers.invite_addr);
 
-    let state = ServerState::new(config.bind.ip(), config.token, info, limits);
+    let auto_https = config.auto_https.map(HostRegistry::load);
+    let state = ServerState::with_auto_https(
+        config.bind.ip(),
+        config.token,
+        info,
+        limits,
+        auto_https.clone(),
+    );
 
     info!(
         address = %quic_addr,
@@ -1066,6 +1133,16 @@ async fn start_server_with_limits(
         )));
     }
 
+    if let Some(hosts) = auto_https {
+        tasks.push(tokio::spawn(hosts.clone().run(cancel.clone())));
+        tasks.push(tokio::spawn(refresh_held_hosts(
+            state.clone(),
+            hosts,
+            HELD_HOSTS_REFRESH,
+            cancel.clone(),
+        )));
+    }
+
     tasks.push(tokio::spawn(run_quic_acceptor(
         state,
         endpoint.clone(),
@@ -1089,6 +1166,24 @@ async fn start_server_with_limits(
 
 pub async fn run_server(config: ServerConfig) -> Result<()> {
     start_server(config).await?.run_until_shutdown().await
+}
+
+/// Notes the hostnames of live sessions as claimed once per `every`
+/// ([`HELD_HOSTS_REFRESH`]), so that automatic HTTPS never expires a hostname
+/// that is in use.
+async fn refresh_held_hosts(
+    state: Arc<ServerState>,
+    hosts: Arc<HostRegistry>,
+    every: Duration,
+    cancel: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = sleep(every) => {}
+        }
+        hosts.note_claimed(&state.held_http_hosts());
+    }
 }
 
 /// Admits QUIC connection attempts. A bounded handshake permit is taken before
@@ -1169,7 +1264,7 @@ async fn establish_session(
     if ports.is_empty() && domains.is_empty() {
         // Only a version 3 owner Init may be empty: it asks what this server
         // offers and claims nothing.
-        answer_info_request(hello, &state.token, &state.info, deadline).await?;
+        answer_info_request(hello, &state.token, &state.current_info(), deadline).await?;
         return Ok(None);
     }
     let claim = match state.claim(role, &ports, &domains) {
@@ -1179,6 +1274,9 @@ async fn establish_session(
             return Ok(None);
         }
     };
+    // Before the acknowledgement is built, so that it already reports the
+    // hostnames this session brings.
+    state.note_claimed(&domains);
     let mappings = ports
         .iter()
         .enumerate()
@@ -1200,7 +1298,7 @@ async fn establish_session(
         &state.token,
         mappings,
         domain_mappings,
-        &state.info,
+        &state.current_info(),
         deadline,
     )
     .await?;
@@ -2727,10 +2825,12 @@ async fn run_local_udp_association(
 mod tests {
     use super::*;
     use crate::{
+        auto_https::AutoHttpsConfig,
         crypto::{Side, client_proof},
         protocol::{
-            HandshakeResponse, InitFrame, InitUnsigned, decode_handshake_response, encode_init,
-            encode_init_unsigned, read_plain_frame, write_plain_frame,
+            HandshakeResponse, HostState, HostStatus, InitFrame, InitUnsigned,
+            decode_handshake_response, encode_init, encode_init_unsigned, read_plain_frame,
+            write_plain_frame,
         },
     };
 
@@ -3051,6 +3151,104 @@ mod tests {
                 .is_err_and(|error| error.status == StatusCode::InvalidRequest)
         );
         assert_eq!(registry_len(&state), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn claimed_http_hostnames_under_an_approved_domain_are_reported() {
+        let directory = std::env::temp_dir().join(format!(
+            "careless-tunnel-server-state-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let config = AutoHttpsConfig {
+            domains: vec!["friend.example".into()],
+            requests_path: directory.join("requests.json"),
+            status_path: directory.join("status.json"),
+        };
+        let info = ServerInfo {
+            http_enabled: true,
+            tls_enabled: true,
+            auto_https_domains: config.domains.clone(),
+            ..ServerInfo::default()
+        };
+        let state = ServerState::with_auto_https(
+            IpAddr::from([127, 0, 0, 1]),
+            token(),
+            info.clone(),
+            ServerLimits::default(),
+            Some(HostRegistry::load(config)),
+        );
+        assert_eq!(state.current_info(), info);
+
+        // Only the `http:` route under the approved domain gets a certificate;
+        // the other two are claimed all the same.
+        let routes = [
+            http("dnd.friend.example"),
+            DomainSpec {
+                kind: DomainRouteKind::Tls,
+                host: "passthrough.friend.example".into(),
+                local_port: 30001,
+            },
+            http("other.example.net"),
+        ];
+        let claim = state.claim(SessionRole::Monitor, &[], &routes).unwrap();
+        state.note_claimed(&routes);
+        let current = state.current_info();
+        assert_eq!(
+            current.auto_https_hosts,
+            vec![HostStatus {
+                host: "dnd.friend.example".into(),
+                state: HostState::Pending,
+                detail: String::new(),
+            }]
+        );
+        assert_eq!(
+            ServerInfo {
+                auto_https_hosts: Vec::new(),
+                ..current.clone()
+            },
+            info
+        );
+        current.validated().expect("a client must accept the block");
+
+        let mut held = state.held_http_hosts();
+        held.sort();
+        assert_eq!(held, ["dnd.friend.example", "other.example.net"]);
+        drop(claim);
+        assert!(state.held_http_hosts().is_empty());
+        // The hostname keeps its site after the session is gone.
+        assert_eq!(state.current_info().auto_https_hosts.len(), 1);
+
+        // A server without automatic HTTPS reports nothing.
+        let plain = test_state();
+        plain.note_claimed(&routes);
+        assert!(plain.current_info().auto_https_hosts.is_empty());
+
+        // A session that stays connected is not noted again by a handshake;
+        // the refresh notes whatever is held, here a name that never was.
+        let hosts = state.auto_https.clone().unwrap();
+        let held = [http("maps.friend.example")];
+        let _claim = state.claim(SessionRole::Owner, &[], &held).unwrap();
+        let cancel = CancellationToken::new();
+        let refresh = tokio::spawn(refresh_held_hosts(
+            state.clone(),
+            hosts,
+            Duration::from_millis(10),
+            cancel.clone(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.current_info().auto_https_hosts.len() < 2 {
+            assert!(Instant::now() < deadline, "the held hostname was not noted");
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            state.current_info().auto_https_hosts[1].host,
+            "maps.friend.example"
+        );
+        cancel.cancel();
+        refresh.await.unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[tokio::test]
