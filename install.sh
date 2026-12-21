@@ -138,7 +138,8 @@ Server options (--role server):
   --tls-bind <ip:port>          TLS SNI routing bind address (default: 0.0.0.0:443 when enabled)
   --https-proxy <host:port>     Configure Caddy, or Nginx + Certbot, as HTTPS proxy -> 127.0.0.1:<port>
                                 (releases after v0.3.0 show https://<host> in the owner dashboard
-                                for whoever shares tcp:<port>)
+                                for whoever shares tcp:<port>; when several hosts use one
+                                port, the first one listed is shown)
   --allow-low-ports             Grant CAP_NET_BIND_SERVICE so owners may claim ports below 1024
   --ufw                         Allow the configured non-loopback listener ports via UFW
   --rotate-token                Generate a new tunnel token and restart the server
@@ -2210,7 +2211,15 @@ install_server() {
         exec_cmd+=" --domain ${advertised}"
       done
     fi
+    # Several hostnames may front one port (the proxy serves them all), but
+    # serve accepts a port under one name only: the first one listed wins.
+    local advertised_ports=" " advertised_port
     for advertised in ${HTTPS_PROXIES[@]+"${HTTPS_PROXIES[@]}"}; do
+      advertised_port="$((10#${advertised##*:}))"
+      case "${advertised_ports}" in
+        *" ${advertised_port} "*) continue ;;
+      esac
+      advertised_ports+="${advertised_port} "
       exec_cmd+=" --https-proxy ${advertised}"
     done
   fi

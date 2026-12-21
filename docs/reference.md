@@ -230,7 +230,7 @@ Server options (`--role server`):
 | `--enable-domains` | Enable native HTTP (`:80`) and TLS SNI (`:443`) domain routing. |
 | `--http-bind <ip:port>` | HTTP Host routing bind address (default: `0.0.0.0:80` when enabled). |
 | `--tls-bind <ip:port>` | TLS SNI routing bind address (default: `0.0.0.0:443` when enabled). |
-| `--https-proxy <host:port>` | Configure Caddy, or Nginx + Certbot, as HTTPS proxy → `127.0.0.1:<port>` (repeatable). Releases after v0.3.0 also pass it to `serve --https-proxy`, so the dashboard of whoever shares `tcp:<port>` shows `https://<host>`. |
+| `--https-proxy <host:port>` | Configure Caddy, or Nginx + Certbot, as HTTPS proxy → `127.0.0.1:<port>` (repeatable). Releases after v0.3.0 also pass it to `serve --https-proxy`, so the dashboard of whoever shares `tcp:<port>` shows `https://<host>`. Several hostnames may use the same port: the proxy serves all of them and the dashboard shows the first one listed. |
 | `--allow-low-ports` | Grant `CAP_NET_BIND_SERVICE` so owners may claim ports below 1024. |
 | `--ufw` | Allow the configured non-loopback listener ports via UFW. |
 | `--rotate-token` | Generate a new tunnel token and restart the server. |

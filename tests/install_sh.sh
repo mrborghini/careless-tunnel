@@ -918,6 +918,19 @@ run_install "${ROOT10D}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server --domain 
 expect_success "domain install with an advertising binary succeeds"
 assert_contains "$(cat "${ROOT10D}/etc/systemd/system/careless-tunnel-server.service")" "--tls-bind 0.0.0.0:443 --domain dnd.example.com --domain play.example.com" "newer binary: serve advertises the routed domains"
 
+# Two hostnames on one port: the proxy serves both, serve is told about the first only.
+ROOT10E="${WORK_DIR}/root10e"
+mkdir -p "${ROOT10E}/etc/caddy"
+printf '%s\n' "${STOCK_CADDYFILE}" > "${ROOT10E}/etc/caddy/Caddyfile"
+RUN_ENV=(FAKE_SERVE_ADVERTISES=1)
+run_install "${ROOT10E}" "${RELEASE_DIR}" "${MOCK_CADDY}" --role server \
+  --https-proxy dnd.example.com:30000 --https-proxy alt.example.com:30000 --https-proxy app.example.com:8080
+expect_success "two proxy hostnames on one port install"
+UNIT10E="$(cat "${ROOT10E}/etc/systemd/system/careless-tunnel-server.service")"
+assert_contains "${UNIT10E}" " --https-proxy dnd.example.com:30000 --https-proxy app.example.com:8080" "a shared port is advertised once, under the first hostname"
+assert_not_contains "${UNIT10E}" "alt.example.com" "the second hostname of a shared port is not passed to serve"
+assert_contains "$(cat "${ROOT10E}/etc/caddy/conf.d/careless-tunnel.caddy")" $'alt.example.com {\n    reverse_proxy 127.0.0.1:30000' "the proxy still serves the second hostname"
+
 ROOT10B="${WORK_DIR}/root10b"
 mkdir -p "${ROOT10B}/etc/caddy"
 printf '%s\n' "${STOCK_CADDYFILE}" > "${ROOT10B}/etc/caddy/Caddyfile"
