@@ -88,6 +88,9 @@ logged and never stops the tunnel.
     a TCP port instead;
   - shows `https://<host>` as the address of a TCP port that the server
     publishes through its HTTPS reverse proxy (`serve --https-proxy`).
+  - on a server that sets up HTTPS by itself (`serve --auto-https-domain`,
+    servers from v0.4.0), offers "Website on your own domain (automatic
+    HTTPS)"; see [Your own hostname with automatic HTTPS](#your-own-hostname-with-automatic-https).
   Against an older server none of this is known and the form accepts anything,
   as before.
 - A warning under the port field for ports below 1024, which most servers
@@ -101,6 +104,45 @@ sent to the server, and friends never see it.
 
 The page refreshes every 3 seconds and pauses while the form is open or the tab
 is hidden.
+
+## Your own hostname with automatic HTTPS
+
+When the server lists approved domains, sharing a website needs no admin: the
+owner creates a DNS record for a name under one of those domains, adds the name
+in the dashboard, and the server gets the certificate and serves
+`https://<name>` by itself. The mapping is an ordinary `http:<name>:<port>`.
+
+- **Form.** "Website on your own domain (automatic HTTPS)" is the default kind
+  and what web presets such as Foundry VTT select. The hint lists the approved
+  domains and the record to create: type `A` (or `AAAA`), the server's address,
+  proxy switched off ("DNS only" in Cloudflare). The address is the one the
+  server advertises (`serve --auto-https-address`, an IPv4 one for preference)
+  and otherwise the address this client reached the server at. It is
+  `server_ip` in `GET /api/status`.
+- **Refusal.** An `http:` name outside the approved domains is refused with the
+  list of domains, in the form and by the API (`400`). The server admin has to
+  approve another domain first.
+- **Card.** The address reads `https://<name>` from the start. Until the server
+  reports the name ready it is shown without Copy and Open, with what is going
+  on underneath. That is `setup` in the mapping, `null` for every mapping
+  automatic HTTPS does not apply to:
+
+  | `setup.state` | What the card says |
+  | --- | --- |
+  | `pending` | The secure address is being set up, usually about a minute. Also shown while the tunnel is not connected, because nothing is set up before that. |
+  | `ready` | Nothing; the address works. |
+  | `dns` | What the name points at instead of the server, and what the record has to be. |
+  | `conflict` | The name is already used by another website on the server; pick another. |
+  | `failed` | No certificate yet; the server tries again every few minutes. The server's reason is quoted when it gave one. |
+
+- **Following the setup.** While one of its own names is not ready, a connected
+  owner asks the server again over a short connection next to its session:
+  every 5 seconds for the first 3 minutes after connecting, then every 30
+  seconds, and not at all once every name is ready. A question that fails is
+  skipped. This only happens with a dashboard; `--no-ui` owners do not ask.
+
+The states come from the server's root helper; see
+[`careless-tunnel auto-https-sync`](reference.md#careless-tunnel-auto-https-sync).
 
 ## Hot reload
 
@@ -157,7 +199,7 @@ as a stable integration point.
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /api/status` | State, mappings with live probe results and a `problem` when the server refused or cannot serve one, `server_info` (what the server offers), the current `revision`, and the CSRF token |
+| `GET /api/status` | State, mappings with live probe results, a `problem` when the server refused or cannot serve one and the automatic HTTPS `setup`, `server_info` (what the server offers, with `auto_https.domains`), `server_ip`, the current `revision`, and the CSRF token |
 | `POST /api/mappings` | Add `{ "spec": "tcp:25565", "label": "optional" }` |
 | `PUT /api/mappings/{spec-or-index}` | Edit one mapping: `{ "revision": n, "spec": "tcp:25566", "label": "optional" }`. A stale `revision` returns `409`, an unknown mapping `404` |
 | `PUT /api/mappings` | Replace the whole list `{ "revision": n, "mappings": [...] }`; a stale `revision` returns `409` |

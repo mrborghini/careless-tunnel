@@ -1069,7 +1069,8 @@ impl SetupView {
         connected: bool,
         server_ip: Option<IpAddr>,
     ) -> Option<Self> {
-        let (state, detail) = spec.https_setup(info?)?;
+        let info = info?;
+        let (state, detail) = spec.https_setup(info)?;
         if !connected && state != HostState::Ready {
             return Some(Self {
                 state: HostState::Pending.as_str(),
@@ -1080,7 +1081,7 @@ impl SetupView {
         }
         Some(Self {
             state: state.as_str(),
-            text: setup_text(state, detail, server_ip),
+            text: setup_text(state, detail, server_ip, &info.auto_https_addresses),
         })
     }
 }
@@ -1088,7 +1089,12 @@ impl SetupView {
 /// Explains an automatic HTTPS state to someone who has never set up a
 /// website. `detail` comes from the server: it is only ever quoted, with
 /// control characters removed.
-fn setup_text(state: HostState, detail: &str, server_ip: Option<IpAddr>) -> String {
+fn setup_text(
+    state: HostState,
+    detail: &str,
+    server_ip: Option<IpAddr>,
+    advertised: &[IpAddr],
+) -> String {
     let detail: String = detail
         .chars()
         .filter(|character| !character.is_control())
@@ -1099,7 +1105,7 @@ fn setup_text(state: HostState, detail: &str, server_ip: Option<IpAddr>) -> Stri
         HostState::Pending => {
             "Setting up the secure address. This usually takes about a minute.".into()
         }
-        HostState::Dns => dns_text(detail, server_ip),
+        HostState::Dns => dns_text(detail, server_ip, advertised),
         HostState::Conflict => {
             "This name is already used by another website on the server. Pick a different name."
                 .into()
@@ -1144,7 +1150,9 @@ fn dns_target(info: Option<&ServerInfo>, reached_at: Option<IpAddr>) -> Option<I
 
 /// What is wrong with a name's DNS record. `found` lists the addresses the
 /// server saw the name resolve to, comma separated; empty means none at all.
-fn dns_text(found: &str, server_ip: Option<IpAddr>) -> String {
+/// `server_ip` is the address a record should point at and `advertised` every
+/// address the server says is its own, so that none of those is called wrong.
+fn dns_text(found: &str, server_ip: Option<IpAddr>, advertised: &[IpAddr]) -> String {
     const PROXY_OFF: &str = "switch off any proxy (\"DNS only\" in Cloudflare)";
     let found: Vec<&str> = found
         .split(',')
@@ -1171,18 +1179,23 @@ fn dns_text(found: &str, server_ip: Option<IpAddr>) -> String {
             record_type(server)
         );
     }
-    let is_server = |address: &&str| address.parse::<IpAddr>().ok() == Some(server);
+    let is_server = |address: &&str| {
+        address
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address == server || advertised.contains(&address))
+    };
     let others: Vec<&str> = found
         .iter()
         .copied()
         .filter(|address| !is_server(address))
         .collect();
     if others.is_empty() {
-        // The record matches the address this computer uses for the server,
-        // yet the server expects another one. Only its admin knows which.
+        // The record matches every address known here, yet the server's own
+        // check expects another one. Only its admin knows which.
         return format!(
-            "This name points to {server}, but the server expects a different address. Ask the \
-             server admin which address the DNS record has to point to."
+            "This name points to {}, but the server expects a different address. Ask the \
+             server admin which address the DNS record has to point to.",
+            found.join(", ")
         );
     }
     if others.len() < found.len() {
@@ -1786,6 +1799,33 @@ mod tests {
         let old = friendly_error("connection failed: connection lost");
         assert!(old.contains("older careless-tunnel"), "{old}");
         assert!(friendly_error(&"x".repeat(1000)).len() <= MAX_ERROR_CHARS);
+    }
+
+    #[test]
+    fn dns_text_knows_every_address_the_server_advertises() {
+        let v4: IpAddr = "203.0.113.7".parse().unwrap();
+        let v6: IpAddr = "2001:db8::7".parse().unwrap();
+        // The server's own IPv6 address is not a wrong record: only the
+        // stranger's address is named.
+        let text = dns_text("2001:db8::7, 198.51.100.99", Some(v4), &[v4, v6]);
+        assert!(
+            text.contains("also points to 198.51.100.99")
+                && text.contains("(203.0.113.7)")
+                && !text.contains("2001:db8::7"),
+            "{text}"
+        );
+        // Without the advertised list the same answer blames both.
+        let text = dns_text("2001:db8::7, 198.51.100.99", Some(v4), &[]);
+        assert!(
+            text.contains("points to 2001:db8::7, 198.51.100.99 instead"),
+            "{text}"
+        );
+        // Everything found is the server's, yet it said no: ask the admin.
+        let text = dns_text("2001:db8::7", Some(v4), &[v4, v6]);
+        assert!(
+            text.contains("points to 2001:db8::7, but the server expects a different address"),
+            "{text}"
+        );
     }
 
     #[test]
