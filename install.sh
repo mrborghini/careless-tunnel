@@ -660,15 +660,89 @@ add_auto_https_domain() {
   AUTO_HTTPS_DOMAINS+=("${domain}")
 }
 
-# `auto-https-sync --address` refuses loopback and unspecified addresses, in
-# whatever way an IPv6 one is written (::1, 0:0:0:0:0:0:0:1, ::0001, ...).
+# Prints the eight groups of an IPv6 address that is_ipv6_literal accepted, as
+# decimal numbers separated by spaces.
+ipv6_groups() {
+  local value="$1"
+  if [[ "${value}" == *.* ]]; then
+    local a b c d
+    IFS=. read -r a b c d <<< "${value##*:}"
+    value="${value%:*}:$(printf '%x:%x' $(( 10#${a} * 256 + 10#${b} )) $(( 10#${c} * 256 + 10#${d} )))"
+  fi
+  local left="${value}" right="" gap=0
+  if [[ "${value}" == *::* ]]; then
+    left="${value%%::*}"
+    right="${value#*::}"
+    gap=1
+  fi
+  local -a head=() tail=()
+  if [[ -n "${left}" ]]; then
+    IFS=: read -r -a head <<< "${left}"
+  fi
+  if [[ -n "${right}" ]]; then
+    IFS=: read -r -a tail <<< "${right}"
+  fi
+  local missing=0
+  if (( gap == 1 )); then
+    missing=$(( 8 - ${#head[@]} - ${#tail[@]} ))
+  fi
+  local group output=""
+  for group in ${head[@]+"${head[@]}"}; do
+    output+="$(( 16#${group} )) "
+  done
+  while (( missing > 0 )); do
+    output+="0 "
+    missing=$(( missing - 1 ))
+  done
+  for group in ${tail[@]+"${tail[@]}"}; do
+    output+="$(( 16#${group} )) "
+  done
+  printf '%s' "${output% }"
+}
+
+# Whether the server would refuse <address> as --auto-https-address: the rule
+# of `public_addresses` in src/cli.rs, which this must not be laxer than. A
+# value the server refuses would be written into its unit and keep it from
+# starting. Loopback, unspecified, link-local, multicast and broadcast
+# addresses, in whatever way they are written; an IPv4-mapped IPv6 address
+# (::ffff:127.0.0.1) counts as the IPv4 address it stands for.
+is_unusable_public_address() {
+  local value="$1" a b c d
+  if is_ipv4_literal "${value}"; then
+    IFS=. read -r a b c d <<< "${value}"
+    a=$(( 10#${a} )); b=$(( 10#${b} )); c=$(( 10#${c} )); d=$(( 10#${d} ))
+  else
+    local -a g=()
+    read -r -a g <<< "$(ipv6_groups "${value}")"
+    if (( g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 65535 )); then
+      a=$(( g[6] >> 8 )); b=$(( g[6] & 255 )); c=$(( g[7] >> 8 )); d=$(( g[7] & 255 ))
+    else
+      # :: and ::1
+      if (( g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] <= 1 )); then
+        return 0
+      fi
+      # fe80::/10 (link-local) and ff00::/8 (multicast)
+      if (( (g[0] & 65472) == 65152 || (g[0] & 65280) == 65280 )); then
+        return 0
+      fi
+      return 1
+    fi
+  fi
+  if (( a == 127 || (a == 0 && b == 0 && c == 0 && d == 0) || (a == 169 && b == 254) )); then
+    return 0
+  fi
+  if (( (a >= 224 && a <= 239) || (a == 255 && b == 255 && c == 255 && d == 255) )); then
+    return 0
+  fi
+  return 1
+}
+
 add_public_address() {
   local value="$1"
   reject_unsafe_chars "--public-address" "${value}"
   is_ip_literal "${value}" || die "--public-address is not a valid IPv4 or IPv6 address: ${value}"
   value="$(lower "${value}")"
-  local unreachable_v6_re='^[0:]*(:0{0,3}1)?$'
-  if [[ "${value}" == 127.* || "${value}" == "0.0.0.0" || "${value}" =~ ${unreachable_v6_re} ]]; then
+  if is_unusable_public_address "${value}"; then
     die "--public-address must be an address visitors reach this server at, not ${value}"
   fi
   local existing
@@ -2237,16 +2311,20 @@ write_auto_https_units() {
   # helper several times; systemd's default start limit (5 starts in 10s)
   # would fail the service and, with it, the path unit, which then stops
   # watching for good.
+  # After=time-sync.target: the helper gives a hostname up by the age of its
+  # last claim, which a clock that is not set yet would get wrong.
+  # TimeoutStartSec: a run starts no certificate request after 20 minutes and
+  # gives one request 5 minutes, so it ends by itself well before this.
   write_unit_file "${unit_dir}/${AUTO_HTTPS_UNIT}.service" "[Unit]
 Description=careless-tunnel automatic HTTPS: certificates and Nginx sites for claimed hostnames
 Wants=network-online.target
-After=network-online.target nginx.service
+After=network-online.target nginx.service time-sync.target
 StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
 ExecStart=${sync_cmd}
-TimeoutStartSec=15min
+TimeoutStartSec=30min
 ${sandbox}"
 
   write_unit_file "${unit_dir}/${AUTO_HTTPS_UNIT}.path" "[Unit]
@@ -2288,6 +2366,30 @@ pause_auto_https_triggers() {
       systemctl stop "${AUTO_HTTPS_UNIT}.${kind}" \
         || warn "Could not stop ${AUTO_HTTPS_UNIT}.${kind} while installing"
     fi
+  done
+  if [[ -f "${unit_dir}/${AUTO_HTTPS_UNIT}.service" ]]; then
+    wait_for_auto_https_helper
+  fi
+}
+
+# Stopping its triggers does not stop a helper that is already running, and it
+# may be in the middle of a certificate request. It gets a while to finish;
+# after that it is stopped (what it asked Let's Encrypt for is on record by
+# then, and its next run puts the site file in order).
+wait_for_auto_https_helper() {
+  local unit="${AUTO_HTTPS_UNIT}.service"
+  local limit=120 step=2 waited=0
+  while [[ "$(systemctl is-active "${unit}" 2>/dev/null || true)" == "activating" ]]; do
+    if (( waited == 0 )); then
+      log "Waiting for the running ${unit} to finish (at most ${limit} seconds)"
+    fi
+    if (( waited >= limit )); then
+      warn "${unit} is still running; stopping it. It runs again at the end of this install"
+      systemctl stop "${unit}" || warn "Could not stop ${unit} while installing"
+      return 0
+    fi
+    sleep "${step}"
+    waited=$(( waited + step ))
   done
 }
 
