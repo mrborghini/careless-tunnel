@@ -119,14 +119,17 @@ done
 # test asks for it with CARELESS_TEST_DASHBOARD_URL (a URL or `headless`).
 # CARELESS_TEST_SYSTEMCTL_FAIL makes the one call with exactly these arguments fail.
 # With CARELESS_TEST_HELPER_BUSY=<n> the automatic HTTPS helper is in the
-# middle of a run the first <n> times its state is asked for.
+# middle of a run the first <n> times its state is asked for, the last of
+# them winding down.
 cat > "${MOCK_SRC}/systemctl" <<'EOF'
 #!/usr/bin/env bash
 printf 'systemctl %s\n' "$*" >> "${CARELESS_TEST_LOG}"
 if [[ "$*" == "is-active careless-tunnel-auto-https.service" ]]; then
   asked="$(grep -cxF -- "systemctl $*" "${CARELESS_TEST_LOG}")"
-  if (( asked <= ${CARELESS_TEST_HELPER_BUSY:-0} )); then
+  if (( asked < ${CARELESS_TEST_HELPER_BUSY:-0} )); then
     echo activating
+  elif (( asked == ${CARELESS_TEST_HELPER_BUSY:-0} )); then
+    echo deactivating
   else
     echo inactive
   fi
@@ -1599,7 +1602,7 @@ run_install "${ROOT14}" "${RELEASE_DIR}" "${MOCK_AUTO_BUSY}" --role server --aut
 expect_success "a re-run next to a running helper succeeds"
 assert_contains "${OUT}" "Waiting for the running careless-tunnel-auto-https.service to finish" "the wait is announced"
 assert_eq "$(grep -cxF -- "systemctl is-active careless-tunnel-auto-https.service" "${MOCK_LOG}")" "3" "the helper is asked about until it has finished"
-assert_eq "$(grep -cxF -- "sleep 2" "${MOCK_LOG}")" "2" "the installer waits between looks"
+assert_eq "$(grep -cxF -- "sleep 2" "${MOCK_LOG}")" "2" "the installer waits between looks, also while the helper winds down"
 assert_not_contains "$(cat "${MOCK_LOG}")" "systemctl stop careless-tunnel-auto-https.service" "a helper that finishes in time is not stopped"
 WAITED14="$(grep -nxF -- "systemctl is-active careless-tunnel-auto-https.service" "${MOCK_LOG}" | tail -n 1 | cut -d: -f1)"
 SERVER14D="$(line_of "systemctl restart careless-tunnel-server" "${MOCK_LOG}")"

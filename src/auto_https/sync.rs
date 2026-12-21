@@ -40,8 +40,9 @@ use tokio::{
 use tracing::{info, warn};
 
 use super::{
-    RETENTION, RequestedHost, RequestsFile, StatusFile, SyncConfig, bounded_detail, eligible,
-    read_state_file, registry::HELD_HOSTS_REFRESH, unix_now, write_state_file,
+    BUDGET_EXHAUSTED, MAX_STATE_FILE_BYTES, RETENTION, RequestedHost, RequestsFile, StatusFile,
+    SyncConfig, bounded_detail, eligible, read_state_file, registry::HELD_HOSTS_REFRESH, unix_now,
+    write_state_file,
 };
 use crate::{
     domain::normalize_host,
@@ -54,26 +55,32 @@ use crate::{
 /// helper's own word.
 const STATE_FILE: &str = "sync-state.json";
 const STATE_VERSION: u32 = 1;
-/// Hostnames the helper remembers: the wanted ones and as many again whose
-/// site could not be removed yet.
-const MAX_STATE_HOSTS: usize = 2 * MAX_AUTO_HTTPS_HOSTS;
+/// Where the helper notes that Nginx may not have loaded its file as it is on
+/// disk, next to the state.
+const RELOAD_OWED_FILE: &str = "reload-owed";
+/// Hostnames the helper remembers: the wanted ones and the given-up ones
+/// whose certificate still waits to be deleted. Within a week those are at
+/// most the names that were wanted a week ago plus a week's budget of new
+/// certificates; room for twice the budget leaves some to spare.
+const MAX_STATE_HOSTS: usize = MAX_AUTO_HTTPS_HOSTS + 2 * REQUEST_BUDGET;
 
-/// After a failed certificate request the name waits this long. Let's Encrypt
-/// allows five failed validations per hostname and hour; with a pass every
-/// five minutes this comes to four requests an hour at most.
+/// After a failed certificate request the name waits this long, and twice as
+/// long after every further failure in a row, up to [`MAX_FAILURE_BACKOFF`].
+/// Let's Encrypt allows five failed validations per hostname and hour; with a
+/// pass every five minutes this comes to four requests an hour at most, and
+/// to a handful a day for a name that keeps failing.
 const FAILURE_BACKOFF: Duration = Duration::from_secs(15 * 60);
+const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(6 * 60 * 60);
 /// Most certificate requests in one pass; further names wait for the next.
 const MAX_CERTBOT_RUNS: usize = 5;
 /// Most passes of one run: a requests file that keeps changing must not keep
 /// the helper running for ever; the timer and the next change carry on.
 const MAX_PASSES: usize = 3;
-/// After this long a run starts no further certificate request and no further
-/// pass. With one request of [`CERTBOT_TIMEOUT`] under way it still ends well
-/// within the half hour the installer's unit allows it.
-const RUN_BUDGET: Duration = Duration::from_secs(20 * 60);
-/// Most certificate requests within [`BUDGET_WINDOW`], whatever the requests
+/// Most certificates obtained within [`BUDGET_WINDOW`], whatever the requests
 /// file asks for. Let's Encrypt issues 50 certificates per registered domain
-/// and week; this stays below that for all approved domains together.
+/// and week; this stays below that for all approved domains together. A
+/// request that ended without a certificate does not count: one name that
+/// keeps failing must not use up what the others need.
 const REQUEST_BUDGET: usize = 40;
 const BUDGET_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// A certificate the helper requested outlives its hostname by this long. A
@@ -81,10 +88,12 @@ const BUDGET_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// back without a new request, so claiming and abandoning names cannot be
 /// used to request one certificate over and over.
 const CERTIFICATE_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// When the helper has not run for this long (the server was off, or the
-/// clock jumped), claim times say little: owners have had no chance to claim
-/// again. No hostname is given up for its age for [`AGE_HOLD`] after that,
-/// which is long enough for the server to note again every name that is in
+/// When the time of the last pass and the clock are further apart than this,
+/// in either direction, the server was off or its clock was set. What the
+/// helper remembers is then not judged by the clock for [`AGE_HOLD`]: nothing
+/// is given up for its age, no certificate is deleted, nothing is forgotten,
+/// and the saved times are left as they are. That is long enough for a clock
+/// to be set right and for the server to note again every name that is in
 /// use ([`HELD_HOSTS_REFRESH`]).
 const LONG_PAUSE: Duration = Duration::from_secs(60 * 60);
 /// The time of the last pass is written down this often, not on every pass:
@@ -118,7 +127,6 @@ const CERTIFICATE_FAILED: &str = "certificate request failed";
 const NGINX_REJECTED: &str = "nginx rejected the site configuration";
 const RELOAD_FAILED: &str = "reloading nginx failed";
 const WRITE_FAILED: &str = "writing the site configuration failed";
-const BUDGET_EXHAUSTED: &str = "too many certificate requests this week";
 /// Detail of a conflict that is not about the hostname itself: no new name
 /// can be set up next to a site whose names cannot be read.
 const PATTERN_SITE: &str = "another site answers for a pattern of names";
@@ -133,18 +141,20 @@ const MANAGED_HEADER: &str = "# Managed by careless-tunnel auto-https-sync, do n
 /// while it is still running, so a hostname claimed during a pass (a
 /// certificate request can take a minute) would otherwise wait for the timer.
 ///
-/// After each pass the run pauses for `--min-interval` before it looks at the
-/// requests file again. Every write of that file starts the helper, and the
-/// server that writes it is not trusted: the pause bounds how often it can
-/// make root do a pass, without delaying the work itself.
+/// After each pass, a failed one too, the run pauses for `--min-interval`
+/// before it looks at the requests file again or ends. Every write of that
+/// file starts the helper, and the server that writes it is not trusted: the
+/// pause bounds how often it can make root do a pass, without delaying the
+/// work itself.
 pub async fn run(config: SyncConfig) -> Result<()> {
     let state_path = check_config(&config)?;
     let started = Instant::now();
     for _ in 0..MAX_PASSES {
         let seen = read_state_file(&config.requests_path).ok().flatten();
-        pass(&config, &state_path, started).await?;
+        let outcome = pass(&config, &state_path, started).await;
         sleep(config.min_interval).await;
-        if started.elapsed() >= RUN_BUDGET
+        outcome?;
+        if started.elapsed() >= config.run_budget
             || read_state_file(&config.requests_path).ok().flatten() == seen
         {
             break;
@@ -184,7 +194,7 @@ async fn pass(config: &SyncConfig, state_path: &Path, started: Instant) -> Resul
             )));
         }
     };
-    let state = load_state(state_path, now)?;
+    let mut state = load_state(state_path)?;
     for host in state.hosts.keys() {
         if !eligible(host, &config.domains) {
             info!(
@@ -193,25 +203,30 @@ async fn pass(config: &SyncConfig, state_path: &Path, started: Instant) -> Resul
             );
         }
     }
-    let mut site_file = SiteFile::open(&config.nginx_conf)?;
-    let mut ledger = Ledger::continued(&state, now);
-    let retire_by_age = now >= ledger.hold_until;
-    if ledger.hold_until != state.hold_until {
+    let mut site_file = SiteFile::open(
+        &config.nginx_conf,
+        state_path.with_file_name(RELOAD_OWED_FILE),
+    )?;
+    let mut ledger = Ledger::begin(&mut state, now);
+    if ledger.disturbed {
         info!(
-            "first pass after a long pause: no hostname is given up for its age in the next {} \
-             hours",
+            "the clock and the time of the last pass are more than an hour apart; for the next \
+             {} hours no hostname is given up for its age and no certificate is deleted",
             AGE_HOLD.as_secs() / 3600
         );
     }
     let Plan {
         mut wanted,
         mut retired,
-    } = plan_hosts(&requested, state, &config.domains, now, retire_by_age);
-    forget_settled(&mut retired, now);
+    } = plan_hosts(&requested, state, &config.domains, now, !ledger.holding);
+    adopt_unseen_certificates(config, &mut wanted, &mut retired);
+    if !ledger.holding {
+        forget_settled(&mut retired, now);
+    }
 
     // Nothing is served and nothing is asked for: no program needs to run.
-    let idle = wanted.is_empty() && site_file.original.is_none() && !certificate_due(&retired, now);
-    if idle {
+    let deleting = !ledger.holding && certificate_due(&retired, now);
+    if wanted.is_empty() && site_file.nothing_to_do() && !deleting {
         return record_outcome(config, state_path, &wanted, &retired, &ledger, Vec::new());
     }
 
@@ -292,10 +307,18 @@ async fn pass(config: &SyncConfig, state_path: &Path, started: Instant) -> Resul
         }
     }
 
-    if !request.is_empty() {
+    // First the names that have their certificate, so that Nginx serves
+    // exactly those it accepts before any challenge server is added. From
+    // here on a file Nginx refuses is the doing of the one name that was
+    // added to it. `broken` is trouble that is not one name's: nothing more
+    // is asked of Nginx in this pass then.
+    let mut broken = settle(config, &mut site_file, &mut serve, &mut verdicts)
+        .await
+        .err();
+
+    if broken.is_none() && !request.is_empty() {
         // No certificate is requested unless the attempt can be remembered:
         // without the backoff every pass would repeat a request that fails.
-        // Nothing has been changed yet, so the pass can still simply stop.
         write_state_file(state_path, &state_bytes(&wanted, &retired, &ledger)).map_err(
             |error| {
                 Error::Other(format!(
@@ -306,7 +329,7 @@ async fn pass(config: &SyncConfig, state_path: &Path, started: Instant) -> Resul
         )?;
     }
     for host in &request {
-        if started.elapsed() >= RUN_BUDGET {
+        if broken.is_some() || started.elapsed() >= config.run_budget {
             verdicts.insert(host.clone(), (HostState::Pending, String::new()));
             continue;
         }
@@ -316,40 +339,82 @@ async fn pass(config: &SyncConfig, state_path: &Path, started: Instant) -> Resul
         // Nginx refuses (one too long for its tables, say) must not stand in
         // the way of the others.
         let bootstrap = render(config, &serve, std::slice::from_ref(host));
-        if let Err(detail) = site_file.apply(bootstrap.as_deref()).await {
-            warn!(%host, "{detail}; the hostname is tried again later");
-            remember_failure(&mut wanted, host, detail);
-            verdicts.insert(host.clone(), (HostState::Failed, detail.into()));
-            if let Err(error) = save_state(state_path, &wanted, &retired, &ledger) {
-                warn!(%error, "cannot save {}", state_path.display());
+        match site_file.apply(bootstrap.as_deref()).await {
+            Ok(_) => {}
+            Err(NGINX_REJECTED) => {
+                warn!(%host, "{NGINX_REJECTED}; the hostname is tried again later");
+                if let Some(record) = wanted.get_mut(host) {
+                    record.fail(unix_now(), NGINX_REJECTED);
+                }
+                verdicts.insert(host.clone(), (HostState::Failed, NGINX_REJECTED.into()));
+                if let Err(error) = save_state(state_path, &wanted, &retired, &ledger) {
+                    warn!(%error, "cannot save {}", state_path.display());
+                }
+                continue;
             }
-            continue;
+            Err(detail) => {
+                broken = Some(detail);
+                verdicts.insert(host.clone(), (HostState::Pending, String::new()));
+                continue;
+            }
         }
         // The attempt is on record before it starts: if this run is stopped
-        // while Certbot works, the next one must not repeat a request that
-        // Let's Encrypt has already counted.
-        remember_failure(&mut wanted, host, CERTIFICATE_FAILED);
-        ledger.requests.push(unix_now());
+        // while Certbot works, the next one must neither repeat the request
+        // at once nor take the certificate for someone else's.
+        let began = unix_now();
+        if let Some(record) = wanted.get_mut(host) {
+            record.fail(began, CERTIFICATE_FAILED);
+            record.requested = true;
+        }
+        ledger.requests.push(began);
         if let Err(error) = save_state(state_path, &wanted, &retired, &ledger) {
-            site_file.restore(false).await;
+            // The challenge server goes again; nothing was asked for.
+            let _ = site_file
+                .apply(render(config, &serve, &[]).as_deref())
+                .await;
             return Err(Error::Other(format!(
                 "cannot write {}: {error}; no further certificate was requested",
                 state_path.display()
             )));
         }
-        let issued =
-            request_certificate(host).await && has_certificate(&config.letsencrypt_dir, host);
+        let ended_well = request_certificate(host).await;
         // Certbot edits the file while it validates and puts it back when it
         // is done. If it could not, what is on disk now is what counts.
         site_file.reread();
-        if issued {
-            info!(%host, "obtained a certificate");
-            if let Some(record) = wanted.get_mut(host) {
+        let issued = has_certificate(&config.letsencrypt_dir, host);
+        if let Some(record) = wanted.get_mut(host) {
+            record.requested = false;
+            if issued {
                 record.issued_here = true;
                 record.clear_failure();
             }
-            serve.insert(host.clone());
+        }
+        if issued {
+            if ended_well {
+                info!(%host, "obtained a certificate");
+            } else {
+                warn!(%host, "Certbot did not end well, but the certificate is there and is used");
+            }
+            // The name goes live at once, and if Nginx refuses its site,
+            // that is known to be this name's and not the next one's.
+            let mut with_host = serve.clone();
+            with_host.insert(host.clone());
+            match site_file
+                .apply(render(config, &with_host, &[]).as_deref())
+                .await
+            {
+                Ok(_) => serve = with_host,
+                Err(detail) => {
+                    verdicts.insert(host.clone(), (HostState::Failed, detail.into()));
+                    if detail != NGINX_REJECTED {
+                        broken = Some(detail);
+                    }
+                }
+            }
         } else {
+            // A request that ended without a certificate does not count
+            // against the week's budget; the name's own backoff bounds it.
+            ledger.requests.pop();
             warn!(%host, "the certificate request failed; it is retried later");
             verdicts.insert(host.clone(), (HostState::Failed, CERTIFICATE_FAILED.into()));
         }
@@ -358,24 +423,26 @@ async fn pass(config: &SyncConfig, state_path: &Path, started: Instant) -> Resul
         }
     }
 
-    let applied = site_file
-        .apply(render(config, &serve, &[]).as_deref())
-        .await;
-    if applied == Ok(true) {
-        info!(
-            sites = serve.len(),
-            "updated {}",
-            config.nginx_conf.display()
-        );
-    }
-    // After a refused change the file is back to what it was before the pass,
-    // so only the names it already served are still served.
+    // Takes out the challenge server of a request that failed.
+    let applied = match broken {
+        Some(detail) => Err(detail),
+        None => {
+            site_file
+                .apply(render(config, &serve, &[]).as_deref())
+                .await
+        }
+    };
+    let loaded = site_file.finish().await;
+    // After a refused change the file is back to what Nginx runs, so only
+    // the names that were served before still are. And while Nginx has not
+    // loaded the file, what it serves is not known.
     let live = site_file.current_text();
     for host in serve {
         let verdict = match applied {
             Err(detail) if !live.contains(&full_site(config, &host)) => {
                 (HostState::Failed, detail.to_owned())
             }
+            _ if !loaded => (HostState::Failed, RELOAD_FAILED.to_owned()),
             _ => (HostState::Ready, String::new()),
         };
         verdicts.insert(host, verdict);
@@ -386,9 +453,10 @@ async fn pass(config: &SyncConfig, state_path: &Path, started: Instant) -> Resul
     // it: Nginx would not start again without the file.
     for (host, record) in std::mem::take(&mut retired) {
         let waits = !record.issued_here
+            || ledger.holding
             || !grace_is_over(&record, now)
             || live.contains(&certificate_marker(&host))
-            || started.elapsed() >= RUN_BUDGET;
+            || started.elapsed() >= config.run_budget;
         if waits {
             retired.insert(host, record);
         } else if others.text.contains(&certificate_marker(&host)) {
@@ -421,12 +489,52 @@ async fn pass(config: &SyncConfig, state_path: &Path, started: Instant) -> Resul
     record_outcome(config, state_path, &wanted, &retired, &ledger, statuses)
 }
 
-/// Notes a failed attempt for `host`, which makes it wait [`FAILURE_BACKOFF`].
-fn remember_failure(wanted: &mut BTreeMap<String, HostRecord>, host: &str, detail: &str) {
-    if let Some(record) = wanted.get_mut(host) {
-        record.last_failure = Some(unix_now());
-        record.failure_detail = detail.into();
+/// Makes Nginx serve the names in `serve`, all of which have a certificate.
+///
+/// If Nginx refuses the file, the names it did not serve before the pass are
+/// tried one at a time on top of those it did; the ones it refuses are taken
+/// out of `serve` and get their verdict. An error is trouble that is not one
+/// new name's doing (the file is back to what Nginx runs then): Nginx cannot
+/// be reloaded, the file cannot be written, or Nginx refuses a file with
+/// nothing new in it.
+async fn settle(
+    config: &SyncConfig,
+    site_file: &mut SiteFile<'_>,
+    serve: &mut BTreeSet<String>,
+    verdicts: &mut BTreeMap<String, (HostState, String)>,
+) -> Result<(), &'static str> {
+    match site_file.apply(render(config, serve, &[]).as_deref()).await {
+        Ok(_) => return Ok(()),
+        Err(NGINX_REJECTED) => {}
+        Err(detail) => return Err(detail),
     }
+    let (mut accepted, added): (BTreeSet<String>, BTreeSet<String>) = serve
+        .iter()
+        .cloned()
+        .partition(|host| site_file.served_before(host));
+    if added.is_empty()
+        || !site_file
+            .test(render(config, &accepted, &[]).as_deref())
+            .await
+    {
+        return Err(NGINX_REJECTED);
+    }
+    for host in added {
+        accepted.insert(host.clone());
+        if !site_file
+            .test(render(config, &accepted, &[]).as_deref())
+            .await
+        {
+            accepted.remove(&host);
+            warn!(%host, "Nginx refuses the site of this hostname; the others are set up without it");
+            verdicts.insert(host, (HostState::Failed, NGINX_REJECTED.into()));
+        }
+    }
+    *serve = accepted;
+    site_file
+        .apply(render(config, serve, &[]).as_deref())
+        .await
+        .map(|_| ())
 }
 
 /// Whether the certificate of a given-up hostname has waited long enough to
@@ -447,12 +555,24 @@ fn certificate_due(retired: &BTreeMap<String, HostRecord>, now: u64) -> bool {
 /// Drops the given-up hostnames there is nothing left to remember about: no
 /// certificate of the helper's, and no failed request that still counts.
 fn forget_settled(retired: &mut BTreeMap<String, HostRecord>, now: u64) {
-    retired.retain(|_, record| {
-        record.issued_here
-            || record
-                .last_failure
-                .is_some_and(|at| now.saturating_sub(at) < FAILURE_BACKOFF.as_secs())
-    });
+    retired.retain(|_, record| record.issued_here || record.backing_off(now));
+}
+
+/// A certificate that is there for a name whose request the helper began but
+/// did not see end (the run was stopped while Certbot worked) is the
+/// helper's own. Whatever that request was, it is over by the time a pass
+/// starts: systemd runs one helper at a time and stops what it started.
+fn adopt_unseen_certificates(
+    config: &SyncConfig,
+    wanted: &mut BTreeMap<String, HostRecord>,
+    retired: &mut BTreeMap<String, HostRecord>,
+) {
+    for (host, record) in wanted.iter_mut().chain(retired.iter_mut()) {
+        if std::mem::take(&mut record.requested) && has_certificate(&config.letsencrypt_dir, host) {
+            info!(%host, "found the certificate of a request that was cut short");
+            record.issued_here = true;
+        }
+    }
 }
 
 /// Refuses settings the helper cannot work with safely and returns the path
@@ -470,11 +590,16 @@ fn check_config(config: &SyncConfig) -> Result<PathBuf> {
         .parent()
         .map(|directory| directory.join(STATE_FILE))
         .ok_or_else(|| Error::Cli("--status must name a file in a directory".into()))?;
-    if state_path == config.status_path || state_path == config.requests_path {
-        return Err(Error::Cli(format!(
-            "{} is where auto-https-sync keeps its own state; choose another file name",
-            state_path.display()
-        )));
+    for own in [
+        state_path.clone(),
+        state_path.with_file_name(RELOAD_OWED_FILE),
+    ] {
+        if own == config.status_path || own == config.requests_path || own == config.nginx_conf {
+            return Err(Error::Cli(format!(
+                "{} is where auto-https-sync keeps its own state; choose another file name",
+                own.display()
+            )));
+        }
     }
     Ok(state_path)
 }
@@ -556,34 +681,68 @@ struct HostRecord {
     /// The [`HostState::Failed`] detail reported while backing off.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     failure_detail: String,
+    /// How many requests failed in a row; each one makes the name wait longer.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    failures: u32,
     /// The helper obtained this certificate itself, so it deletes it when the
     /// name is given up. A certificate that was already there is never
     /// deleted.
     #[serde(default)]
     issued_here: bool,
+    /// A certificate request began and the helper has not seen it end. If the
+    /// run was stopped right then, a certificate that turns up for the name
+    /// is still the helper's own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    requested: bool,
     /// Unix seconds since when the name is given up. Its certificate, if the
     /// helper requested it, is deleted [`CERTIFICATE_GRACE`] later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retired_at: Option<u64>,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl HostRecord {
     fn clear_failure(&mut self) {
         self.last_failure = None;
         self.failure_detail.clear();
+        self.failures = 0;
     }
+
+    /// Notes a failed attempt at `now`, which makes the name wait.
+    fn fail(&mut self, now: u64, detail: &str) {
+        self.last_failure = Some(now);
+        self.failure_detail = detail.into();
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    /// Whether the last failure still keeps the name from being tried.
+    fn backing_off(&self, now: u64) -> bool {
+        self.last_failure
+            .is_some_and(|at| now.saturating_sub(at) < backoff(self.failures))
+    }
+}
+
+/// Seconds a name waits after its `failures`th failure in a row.
+fn backoff(failures: u32) -> u64 {
+    let doublings = failures.saturating_sub(1).min(16);
+    (FAILURE_BACKOFF.as_secs() << doublings).min(MAX_FAILURE_BACKOFF.as_secs())
 }
 
 impl SyncState {
     /// Parses a state file. `None` when it is not one this version wrote.
     ///
-    /// Times of failures, of requests and of the last pass that lie in the
-    /// future are pulled back to `now`: after a clock change they would
-    /// otherwise keep a name backing off, or the budget used up, for too
-    /// long. Claim times are left as they are. A pass that ran while the
-    /// clock was behind must not make every name look long forgotten once
-    /// the clock is right again; that would cost the names their sites.
-    fn parse(bytes: &[u8], now: u64) -> Option<Self> {
+    /// The times in it are taken as they are, whatever the clock says now:
+    /// [`Ledger::begin`] decides whether they can be judged by it.
+    fn parse(bytes: &[u8]) -> Option<Self> {
         let file = serde_json::from_slice::<Self>(bytes).ok()?;
         if file.version != STATE_VERSION {
             return None;
@@ -594,18 +753,15 @@ impl SyncState {
             .filter(|(host, _)| normalize_host(host).is_ok_and(|normalized| normalized == *host))
             .map(|(host, record)| {
                 let record = HostRecord {
-                    last_claimed: record.last_claimed,
-                    last_failure: record.last_failure.map(|at| at.min(now)),
                     failure_detail: bounded_detail(&record.failure_detail),
-                    issued_here: record.issued_here,
-                    retired_at: record.retired_at.map(|at| at.min(now)),
+                    ..record
                 };
                 (host, record)
             })
             .collect();
         hosts.sort_by(newest_claim_first);
         hosts.truncate(MAX_STATE_HOSTS);
-        let mut requests: Vec<u64> = file.requests.iter().map(|at| (*at).min(now)).collect();
+        let mut requests = file.requests;
         requests.sort_unstable();
         // Only the newest can still count; more than the budget never do.
         let surplus = requests.len().saturating_sub(2 * REQUEST_BUDGET);
@@ -614,8 +770,8 @@ impl SyncState {
             version: STATE_VERSION,
             hosts: hosts.into_iter().collect(),
             requests,
-            last_run: file.last_run.min(now),
-            hold_until: file.hold_until.min(now + AGE_HOLD.as_secs()),
+            last_run: file.last_run,
+            hold_until: file.hold_until,
         })
     }
 
@@ -636,10 +792,10 @@ fn newest_claim_first(a: &(String, HostRecord), b: &(String, HostRecord)) -> std
 /// with content this version cannot read (the next write replaces it). A file
 /// that is a link, not a regular file or too large fails the pass: something
 /// is wrong with a directory only root should write.
-fn load_state(path: &Path, now: u64) -> Result<SyncState> {
+fn load_state(path: &Path) -> Result<SyncState> {
     match read_state_file(path) {
         Ok(None) => Ok(SyncState::default()),
-        Ok(Some(bytes)) => Ok(SyncState::parse(&bytes, now).unwrap_or_else(|| {
+        Ok(Some(bytes)) => Ok(SyncState::parse(&bytes).unwrap_or_else(|| {
             warn!("{} is not readable and is started afresh", path.display());
             SyncState::default()
         })),
@@ -662,7 +818,8 @@ fn save_state(
 
 /// The state file for these hostnames: every wanted one and, as far as there
 /// is room, the given-up ones, those with a certificate of the helper's
-/// first: forgetting one of them would leave its certificate behind.
+/// first: forgetting one of them would leave its certificate behind. The
+/// file never gets larger than the helper is willing to read back.
 fn state_bytes(
     wanted: &BTreeMap<String, HostRecord>,
     retired: &BTreeMap<String, HostRecord>,
@@ -679,51 +836,81 @@ fn state_bytes(
             .then_with(|| newest_claim_first(a, b))
     });
     waiting.truncate(MAX_STATE_HOSTS.saturating_sub(wanted.len()));
-    let mut hosts = wanted.clone();
-    hosts.extend(waiting);
-    let state = SyncState {
-        version: STATE_VERSION,
-        hosts,
-        requests: ledger.requests.clone(),
-        last_run: ledger.last_run,
-        hold_until: ledger.hold_until,
-    };
-    state.to_bytes()
+    loop {
+        let mut hosts = wanted.clone();
+        hosts.extend(waiting.iter().cloned());
+        let state = SyncState {
+            version: STATE_VERSION,
+            hosts,
+            requests: ledger.requests.clone(),
+            last_run: ledger.last_run,
+            hold_until: ledger.hold_until,
+        };
+        let bytes = state.to_bytes();
+        if bytes.len() as u64 <= MAX_STATE_FILE_BYTES || waiting.pop().is_none() {
+            return bytes;
+        }
+    }
 }
 
 /// What a pass keeps count of besides the hostnames.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Ledger {
-    /// Unix seconds of every certificate request within [`BUDGET_WINDOW`].
+    /// Unix seconds of the certificate requests that count against
+    /// [`REQUEST_BUDGET`].
     requests: Vec<u64>,
     /// Unix seconds at which a pass last began, to within [`HEARTBEAT`].
     last_run: u64,
-    /// Unix seconds before which no hostname is given up for its age.
+    /// Unix seconds until which the clock is not trusted; 0 when it is.
     hold_until: u64,
+    /// The clock is not trusted in this pass; see [`LONG_PAUSE`].
+    holding: bool,
+    /// This pass found the clock and the last pass too far apart.
+    disturbed: bool,
 }
 
 impl Ledger {
-    /// The ledger of a pass that begins at `now`, after `state`.
-    fn continued(state: &SyncState, now: u64) -> Self {
-        let paused =
-            state.last_run != 0 && now.saturating_sub(state.last_run) > LONG_PAUSE.as_secs();
+    /// Starts the ledger of a pass that begins at `now` and decides whether
+    /// the times in `state` can be judged by the clock.
+    ///
+    /// If they can, times that lie further in the future than makes sense
+    /// are pulled back, so that what a clock that ran ahead left behind does
+    /// not stay for ever, and requests older than the budget's window are
+    /// dropped. If they cannot, `state` is left exactly as it was saved: a
+    /// pass that runs while the clock is wrong must not write that clock into
+    /// everything the helper remembers.
+    fn begin(state: &mut SyncState, now: u64) -> Self {
+        let last_run = state.last_run;
+        let disturbed = last_run != 0 && now.abs_diff(last_run) > LONG_PAUSE.as_secs();
+        let hold_until = if disturbed {
+            now + AGE_HOLD.as_secs()
+        } else {
+            state.hold_until.min(now + AGE_HOLD.as_secs())
+        };
+        let holding = now < hold_until;
+        if !holding {
+            let grace = CERTIFICATE_GRACE.as_secs();
+            let window = BUDGET_WINDOW.as_secs();
+            for record in state.hosts.values_mut() {
+                record.last_claimed = record.last_claimed.min(now);
+                record.last_failure = record.last_failure.map(|at| at.min(now));
+                record.retired_at = record.retired_at.map(|at| at.min(now + grace));
+            }
+            for at in &mut state.requests {
+                *at = (*at).min(now + window);
+            }
+            state.requests.retain(|at| now.saturating_sub(*at) < window);
+        }
         Self {
-            hold_until: if paused {
-                now + AGE_HOLD.as_secs()
-            } else {
-                state.hold_until
-            },
-            requests: state
-                .requests
-                .iter()
-                .copied()
-                .filter(|at| now.saturating_sub(*at) < BUDGET_WINDOW.as_secs())
-                .collect(),
-            last_run: if now.saturating_sub(state.last_run) >= HEARTBEAT.as_secs() {
+            requests: state.requests.clone(),
+            last_run: if disturbed || now.saturating_sub(last_run) >= HEARTBEAT.as_secs() {
                 now
             } else {
-                state.last_run
+                last_run
             },
+            hold_until: if holding { hold_until } else { 0 },
+            holding,
+            disturbed,
         }
     }
 }
@@ -739,9 +926,11 @@ struct Plan {
 }
 
 /// Merges the requests with the helper's memory. A hostname stays wanted
-/// until its newest claim is older than [`RETENTION`] (not checked without
-/// `retire_by_age`); over [`MAX_AUTO_HTTPS_HOSTS`] the most recently claimed
-/// names win, as in the requests file. Names that are no longer under an
+/// until its newest claim is older than [`RETENTION`]; over
+/// [`MAX_AUTO_HTTPS_HOSTS`] the most recently claimed names win, as in the
+/// requests file. Without `retire_by_age` the clock is not trusted: no name
+/// is given up for its age, and one that was given up before returns only
+/// for a claim made since, because how old its last claim is cannot be told. Names that are no longer under an
 /// approved domain are neither wanted nor retired, so that no program is ever
 /// started for them.
 ///
@@ -767,8 +956,12 @@ fn plan_hosts(
     known.sort_by(newest_claim_first);
     let mut plan = Plan::default();
     for (host, mut record) in known {
-        let claimed_lately =
-            !retire_by_age || now.saturating_sub(record.last_claimed) <= RETENTION.as_secs();
+        let recent = now.saturating_sub(record.last_claimed) <= RETENTION.as_secs();
+        let claimed_lately = match record.retired_at {
+            Some(given_up) if !retire_by_age => record.last_claimed > given_up,
+            Some(_) => recent,
+            None => !retire_by_age || recent,
+        };
         if claimed_lately && plan.wanted.len() < MAX_AUTO_HTTPS_HOSTS {
             record.retired_at = None;
             plan.wanted.insert(host, record);
@@ -1031,10 +1224,7 @@ fn decide(
     if let Some(found) = dns_problem(&facts.resolved, addresses) {
         return Decision::Dns(found);
     }
-    let backing_off = record
-        .last_failure
-        .is_some_and(|at| now.saturating_sub(at) < FAILURE_BACKOFF.as_secs());
-    if backing_off {
+    if record.backing_off(now) {
         let detail = if record.failure_detail.is_empty() {
             CERTIFICATE_FAILED.to_owned()
         } else {
@@ -1272,19 +1462,32 @@ fn bootstrap_site(config: &SyncConfig, host: &str) -> String {
 /// The helper's Nginx file during one pass.
 struct SiteFile<'a> {
     path: &'a Path,
-    /// Its content before the pass, which a refused change goes back to.
-    original: Option<Vec<u8>>,
+    /// A note that exists while Nginx may not have loaded the file as it is
+    /// on disk. It is written before the file is touched and removed once
+    /// the two are known to agree, so a run that is stopped in between
+    /// leaves it behind for the next one.
+    owed: PathBuf,
+    /// What Nginx runs: the file as the pass found it, or what Nginx loaded
+    /// last since. A change that does not work out goes back to it.
+    running: Option<Vec<u8>>,
     /// Its content now; `None` while it does not exist.
     current: Option<Vec<u8>>,
-    /// Nginx loaded something other than `original` during this pass.
-    loaded: bool,
+    /// Nginx is known to run `running`. Not so after a reload failed, and
+    /// not while a reload is owed from an earlier run.
+    certain: bool,
+    /// A reload is owed from before this pass, or since the file was taken
+    /// away without one. [`Self::finish`] makes up for it unless a change of
+    /// this pass already did.
+    stale: bool,
+    /// The last content Nginx refused; it is not asked about it twice.
+    refused: Option<Vec<u8>>,
     /// Its text when the pass began, whatever became of the file since.
     at_start: String,
 }
 
 impl<'a> SiteFile<'a> {
-    fn open(path: &'a Path) -> Result<Self> {
-        let original = match fs::read(path) {
+    fn open(path: &'a Path, owed: PathBuf) -> Result<Self> {
+        let running = match fs::read(path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => {
@@ -1294,12 +1497,16 @@ impl<'a> SiteFile<'a> {
                 )));
             }
         };
+        let stale = owed.exists();
         Ok(Self {
             path,
-            at_start: String::from_utf8_lossy(original.as_deref().unwrap_or_default()).into_owned(),
-            current: original.clone(),
-            original,
-            loaded: false,
+            owed,
+            at_start: String::from_utf8_lossy(running.as_deref().unwrap_or_default()).into_owned(),
+            current: running.clone(),
+            running,
+            certain: !stale,
+            stale,
+            refused: None,
         })
     }
 
@@ -1307,55 +1514,174 @@ impl<'a> SiteFile<'a> {
         String::from_utf8_lossy(self.current.as_deref().unwrap_or_default()).into_owned()
     }
 
-    /// Whether the file had a site for `host` when the pass began.
+    /// There is no file and Nginx knows: a pass without hostnames has no
+    /// program to run.
+    fn nothing_to_do(&self) -> bool {
+        self.current.is_none() && !self.stale
+    }
+
+    /// Whether the file served `host` over HTTPS when the pass began. A
+    /// challenge server an earlier run left behind does not count.
     fn served_before(&self, host: &str) -> bool {
-        self.at_start
-            .contains(&format!("    server_name {host};\n"))
+        self.at_start.contains(&certificate_marker(host))
     }
 
     /// Takes what is on disk for the current content, after a program other
-    /// than the helper may have changed the file.
+    /// than the helper may have changed the file. If it did, what Nginx has
+    /// loaded is not known any more: the program may have reloaded it.
     fn reread(&mut self) {
-        match fs::read(self.path) {
-            Ok(bytes) => self.current = Some(bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => self.current = None,
-            // Left as it was: the next write replaces the file in any case.
-            Err(error) => warn!(%error, "cannot read {}", self.path.display()),
+        let found = match fs::read(self.path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                // Left as it was: the next write replaces the file in any case.
+                warn!(%error, "cannot read {}", self.path.display());
+                return;
+            }
+        };
+        if found == self.current {
+            return;
+        }
+        self.current = found;
+        self.certain = false;
+        self.stale = true;
+        if let Err(error) = self.note_owed() {
+            warn!(%error, "cannot write {}", self.owed.display());
+        }
+    }
+
+    /// Notes that file and Nginx are about to differ.
+    fn note_owed(&self) -> io::Result<()> {
+        if self.owed.exists() {
+            return Ok(());
+        }
+        write_state_file(
+            &self.owed,
+            b"The Nginx site file was changed and Nginx may not have loaded it yet.\n",
+        )
+    }
+
+    /// Nginx runs what is in the file: nothing is owed any more.
+    fn in_line(&mut self) {
+        self.certain = true;
+        self.stale = false;
+        match fs::remove_file(&self.owed) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                // The next pass reloads once more than it has to.
+                warn!(%error, "cannot remove {}", self.owed.display());
+            }
+            _ => {}
         }
     }
 
     /// Makes Nginx serve `desired` (`None`: no file). `Ok(false)` when the
     /// file already says so, in which case nothing is written or reloaded.
     /// On an error, which is the detail to report, the file is back to what
-    /// it was before the pass.
+    /// Nginx runs.
     async fn apply(&mut self, desired: Option<&str>) -> Result<bool, &'static str> {
         let desired = desired.map(str::as_bytes);
         if self.current.as_deref() == desired {
             return Ok(false);
         }
+        if let Err(error) = self.note_owed() {
+            warn!(%error, "cannot write {}", self.owed.display());
+            return Err(WRITE_FAILED);
+        }
         if let Err(error) = put(self.path, desired) {
             warn!(%error, "cannot write {}", self.path.display());
-            self.restore(false).await;
+            self.put_back();
             return Err(WRITE_FAILED);
         }
         self.current = desired.map(<[u8]>::to_vec);
         let problem = if !nginx_accepts().await {
+            self.refused.clone_from(&self.current);
             Some(NGINX_REJECTED)
         } else if !reload_nginx().await {
+            // Whether Nginx took any of it is not known.
+            self.certain = false;
             Some(RELOAD_FAILED)
         } else {
             None
         };
         match problem {
             None => {
-                self.loaded = true;
+                self.running.clone_from(&self.current);
+                self.in_line();
                 Ok(true)
             }
             Some(detail) => {
                 warn!("{detail}; restoring the previous {}", self.path.display());
-                self.restore(true).await;
+                self.put_back();
                 Err(detail)
             }
+        }
+    }
+
+    /// Whether Nginx accepts `desired`, without loading it. Afterwards the
+    /// file is what it was.
+    async fn test(&mut self, desired: Option<&str>) -> bool {
+        let desired = desired.map(str::as_bytes);
+        // What Nginx runs it has accepted: `nginx -T` read it in this pass.
+        if self.running.as_deref() == desired {
+            return true;
+        }
+        if desired.is_some() && self.refused.as_deref() == desired {
+            return false;
+        }
+        if let Err(error) = self.note_owed().and_then(|()| put(self.path, desired)) {
+            warn!(%error, "cannot write {}", self.path.display());
+            self.put_back();
+            return false;
+        }
+        self.current = desired.map(<[u8]>::to_vec);
+        let accepted = nginx_accepts().await;
+        if !accepted {
+            self.refused.clone_from(&self.current);
+        }
+        self.put_back();
+        accepted
+    }
+
+    /// Puts the file back to what Nginx runs. What is on disk otherwise was
+    /// refused or never loaded: if the old content cannot be written back,
+    /// the file is removed instead, because the next pass would take it for
+    /// what Nginx serves and a refused file would keep Nginx from starting.
+    fn put_back(&mut self) {
+        if self.current != self.running {
+            if let Err(error) = put(self.path, self.running.as_deref()) {
+                warn!(%error, "cannot restore {}", self.path.display());
+                if put(self.path, None).is_ok() {
+                    self.current = None;
+                }
+                // File and Nginx differ; the note says so to the next pass.
+                return;
+            }
+            self.current.clone_from(&self.running);
+        }
+        if self.certain {
+            self.in_line();
+        }
+    }
+
+    /// Makes up for a reload that is still owed when no change of this pass
+    /// did: an earlier run was stopped between writing the file and
+    /// reloading, or a reload failed. Until then Nginx serves something
+    /// other than the file says. Returns whether that is settled.
+    async fn finish(&mut self) -> bool {
+        if !self.stale {
+            return true;
+        }
+        if nginx_accepts().await && reload_nginx().await {
+            info!(
+                "reloaded Nginx, which had not loaded {} yet",
+                self.path.display()
+            );
+            self.running.clone_from(&self.current);
+            self.in_line();
+            true
+        } else {
+            warn!("Nginx could not be reloaded; the next run tries again");
+            false
         }
     }
 
@@ -1368,10 +1694,10 @@ impl<'a> SiteFile<'a> {
     /// trouble is somewhere else.
     ///
     /// Taking the file away reloads nothing: Nginx keeps serving what it
-    /// loaded last until the pass has a file it accepts.
+    /// loaded last until the pass has a file it accepts, or until its end.
     async fn rebuild_if_broken(&mut self) -> Option<String> {
-        let original = self.original.clone()?;
-        if let Err(error) = put(self.path, None) {
+        let before = self.current.clone()?;
+        if let Err(error) = self.note_owed().and_then(|()| put(self.path, None)) {
             warn!(%error, "cannot remove {}", self.path.display());
             return None;
         }
@@ -1382,43 +1708,24 @@ impl<'a> SiteFile<'a> {
                     "Nginx cannot read its configuration with {}; the file is built again",
                     self.path.display()
                 );
-                self.original = None;
+                // Nginx still runs the sites of the file that is gone now.
+                self.running = None;
+                self.certain = false;
+                self.stale = true;
                 Some(dump)
             }
             Err(_) => {
-                match put(self.path, Some(&original)) {
-                    Ok(()) => self.current = Some(original),
+                match put(self.path, Some(&before)) {
+                    Ok(()) => {
+                        self.current = Some(before);
+                        if self.certain {
+                            self.in_line();
+                        }
+                    }
                     Err(error) => warn!(%error, "cannot put {} back", self.path.display()),
                 }
                 None
             }
-        }
-    }
-
-    /// Puts the file back to its content before the pass. With
-    /// `never_loaded`, the content on disk is one Nginx refused or never
-    /// loaded: if the old content cannot be written back, the file is removed
-    /// instead, because the next pass would take it for what Nginx serves and
-    /// a refused file would keep Nginx from starting.
-    async fn restore(&mut self, never_loaded: bool) {
-        if self.current != self.original {
-            match put(self.path, self.original.as_deref()) {
-                Ok(()) => self.current = self.original.clone(),
-                Err(error) => {
-                    warn!(%error, "cannot restore {}", self.path.display());
-                    if never_loaded && put(self.path, None).is_ok() {
-                        self.current = None;
-                    }
-                }
-            }
-        }
-        // Nginx still runs a version from earlier in this pass; bring it back
-        // in line with the file.
-        if self.loaded {
-            if nginx_accepts().await {
-                reload_nginx().await;
-            }
-            self.loaded = false;
         }
     }
 }
@@ -1587,6 +1894,8 @@ async fn execute(program: &str, arguments: &[&str], limit: Duration, keep: usize
     let mut stdout_chunk = [0_u8; 4096];
     let mut stderr_chunk = [0_u8; 4096];
     let mut exit = None;
+    // Out of time, the program was asked to end.
+    let mut asked = false;
     let deadline = sleep(limit);
     tokio::pin!(deadline);
     while exit.is_none() || stdout.is_some() || stderr.is_some() {
@@ -1607,21 +1916,33 @@ async fn execute(program: &str, arguments: &[&str], limit: Duration, keep: usize
                 exit = Some(status);
                 deadline.as_mut().reset(Instant::now() + DRAIN_GRACE);
             }
-            () = &mut deadline => break,
+            () = &mut deadline => {
+                // It gets a moment to clean up after itself (Certbot takes
+                // its changes to the Nginx configuration back), during
+                // which its output is still read, and is killed after that.
+                if exit.is_none() && !asked && ask_to_end(&child).await {
+                    asked = true;
+                    deadline.as_mut().reset(Instant::now() + TERMINATE_GRACE);
+                    continue;
+                }
+                break;
+            }
         }
     }
+    let out_of_time = format!(
+        "did not finish within {} seconds and was stopped",
+        limit.as_secs()
+    );
     match exit {
+        Some(Ok(_)) if asked => outcome.ending = out_of_time,
         Some(Ok(status)) => {
             outcome.success = status.success();
             outcome.ending = format!("ended with {status}");
         }
         Some(Err(error)) => outcome.ending = format!("could not be waited for: {error}"),
         None => {
-            stop(&mut child).await;
-            outcome.ending = format!(
-                "did not finish within {} seconds and was stopped",
-                limit.as_secs()
-            );
+            let _ = child.kill().await;
+            outcome.ending = out_of_time;
         }
     }
     // Whatever still holds the pipe open may have had more to say.
@@ -1630,25 +1951,19 @@ async fn execute(program: &str, arguments: &[&str], limit: Duration, keep: usize
     outcome
 }
 
-/// Stops a program that ran out of time: asks it to end, so that it can
-/// clean up after itself (Certbot takes its changes to the Nginx
-/// configuration back), and kills it if it has not ended a moment later.
-async fn stop(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id() {
-        let asked = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        if asked.is_ok_and(|status| status.success())
-            && timeout(TERMINATE_GRACE, child.wait()).await.is_ok()
-        {
-            return;
-        }
-    }
-    let _ = child.kill().await;
+/// Asks a running program to end (SIGTERM). Whether it could be asked.
+async fn ask_to_end(child: &tokio::process::Child) -> bool {
+    let Some(pid) = child.id() else {
+        return false;
+    };
+    Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
 }
 
 /// Reads the next piece of a program's output; 0 at its end or on an error.
@@ -1679,6 +1994,7 @@ mod tests {
             letsencrypt_dir: "/etc/letsencrypt".into(),
             resolve_overrides: Vec::new(),
             min_interval: Duration::ZERO,
+            run_budget: Duration::from_secs(900),
         }
     }
 
@@ -1786,13 +2102,34 @@ mod tests {
             HostRecord {
                 last_claimed: later,
                 retired_at: None,
-                ..given_up
+                ..given_up.clone()
             }
         );
 
-        // After a long pause age alone gives no name up.
+        // While the clock is not trusted, age alone gives no name up.
         let plan = plan_hosts(&[], remembered, &domains, NOW, false);
         assert!(plan.wanted.contains_key("old.friend.example"));
+        assert!(plan.retired.is_empty());
+        // A name that was given up before is not taken back for that: its
+        // site would return and its certificate's week would start again.
+        let gone = state(&[("old.friend.example", given_up.clone())]);
+        let plan = plan_hosts(&[], gone.clone(), &domains, NOW + 600, false);
+        assert!(plan.wanted.is_empty());
+        assert_eq!(plan.retired["old.friend.example"], given_up);
+        // Nor because a clock that was set back makes its last claim look
+        // recent: only a claim made after it was given up brings it back.
+        let recent_looking = state(&[(
+            "old.friend.example",
+            HostRecord {
+                last_claimed: NOW - 60,
+                ..given_up.clone()
+            },
+        )]);
+        let plan = plan_hosts(&[], recent_looking, &domains, NOW - 30, false);
+        assert!(plan.wanted.is_empty());
+        let claim = [requested("old.friend.example", NOW + 500)];
+        let plan = plan_hosts(&claim, gone, &domains, NOW + 600, false);
+        assert_eq!(plan.wanted["old.friend.example"].retired_at, None);
         assert!(plan.retired.is_empty());
 
         // Without any requests the remembered names stay.
@@ -1852,14 +2189,14 @@ mod tests {
                 HostRecord {
                     last_failure: Some(NOW - 60),
                     failure_detail: CERTIFICATE_FAILED.into(),
+                    failures: 3,
+                    requested: true,
+                    retired_at: Some(NOW - 5),
                     ..claimed(20)
                 },
             ),
         ]);
-        assert_eq!(
-            SyncState::parse(&written.to_bytes(), NOW),
-            Some(written.clone())
-        );
+        assert_eq!(SyncState::parse(&written.to_bytes()), Some(written.clone()));
 
         let odd = serde_json::json!({
             "version": 1,
@@ -1870,16 +2207,17 @@ mod tests {
                 "long.friend.example": {"last_claimed": 5, "failure_detail": "x".repeat(500)},
             }
         });
-        let parsed = SyncState::parse(odd.to_string().as_bytes(), NOW).unwrap();
+        let parsed = SyncState::parse(odd.to_string().as_bytes()).unwrap();
         assert_eq!(
             names(&parsed.hosts),
             ["dnd.friend.example", "long.friend.example"]
         );
-        // A failure from the future is one from now. A claim time is kept:
-        // pulled back by a pass with a wrong clock, it would make the name
-        // look long forgotten once the clock is right again.
+        // Times are read as they were saved, whatever the clock says.
         let dnd = &parsed.hosts["dnd.friend.example"];
-        assert_eq!((dnd.last_claimed, dnd.last_failure), (NOW + 500, Some(NOW)));
+        assert_eq!(
+            (dnd.last_claimed, dnd.last_failure),
+            (NOW + 500, Some(NOW + 900))
+        );
         assert!(!dnd.issued_here);
         assert_eq!(
             parsed.hosts["long.friend.example"].failure_detail.len(),
@@ -1887,7 +2225,7 @@ mod tests {
         );
 
         for unreadable in [&b"not json"[..], br#"{"version":2,"hosts":{}}"#, b""] {
-            assert_eq!(SyncState::parse(unreadable, NOW), None);
+            assert_eq!(SyncState::parse(unreadable), None);
         }
 
         // More names than the helper ever keeps: the newest claims stay.
@@ -1897,68 +2235,160 @@ mod tests {
         let crowded = SyncState {
             version: STATE_VERSION,
             hosts: crowded,
-            // Far more requests than can still count, and times ahead of the
-            // clock.
+            // Far more requests than can still count.
             requests: (0..200).map(|index| NOW - 1000 + index * 10).collect(),
             last_run: NOW + 77,
             hold_until: u64::MAX,
         };
-        let parsed = SyncState::parse(&crowded.to_bytes(), NOW).unwrap();
+        let parsed = SyncState::parse(&crowded.to_bytes()).unwrap();
         assert_eq!(parsed.hosts.len(), MAX_STATE_HOSTS);
         assert!(parsed.hosts.contains_key("h000.friend.example"));
-        assert!(!parsed.hosts.contains_key("h064.friend.example"));
+        assert!(
+            !parsed
+                .hosts
+                .contains_key(&format!("h{:03}.friend.example", MAX_STATE_HOSTS))
+        );
         assert_eq!(parsed.requests.len(), 2 * REQUEST_BUDGET);
-        assert_eq!(parsed.requests.last(), Some(&NOW));
-        assert_eq!(parsed.last_run, NOW);
-        assert_eq!(parsed.hold_until, NOW + AGE_HOLD.as_secs());
+        assert_eq!(parsed.requests.last(), Some(&(NOW + 990)));
+        assert_eq!((parsed.last_run, parsed.hold_until), (NOW + 77, u64::MAX));
+    }
+
+    /// A state as a pass finds it, with one given-up name.
+    fn remembered_at(last_run: u64, hold_until: u64) -> SyncState {
+        SyncState {
+            version: STATE_VERSION,
+            hosts: [(
+                "dnd.friend.example".to_owned(),
+                HostRecord {
+                    last_claimed: NOW + 50,
+                    last_failure: Some(NOW + 60),
+                    retired_at: Some(NOW + 3 * CERTIFICATE_GRACE.as_secs()),
+                    ..HostRecord::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            requests: vec![
+                NOW - BUDGET_WINDOW.as_secs() - 1,
+                NOW - BUDGET_WINDOW.as_secs() + 1,
+                NOW - 5,
+                NOW + 3 * BUDGET_WINDOW.as_secs(),
+            ],
+            last_run,
+            hold_until,
+        }
     }
 
     #[test]
-    fn the_ledger_counts_the_requests_of_the_last_week_only() {
+    fn with_a_clock_it_can_trust_a_pass_tidies_the_times_it_remembers() {
         let week = BUDGET_WINDOW.as_secs();
-        let before = SyncState {
-            requests: vec![NOW - week - 1, NOW - week, NOW - week + 1, NOW - 5],
-            last_run: NOW - 300,
-            ..SyncState::default()
-        };
+        let mut state = remembered_at(NOW - 300, 0);
+        let ledger = Ledger::begin(&mut state, NOW);
         assert_eq!(
-            Ledger::continued(&before, NOW),
+            ledger,
             Ledger {
-                requests: vec![NOW - week + 1, NOW - 5],
+                // The one from more than a week ago no longer counts; the one
+                // from a future that never came counts for a week from now.
+                requests: vec![NOW - week + 1, NOW - 5, NOW + week],
                 last_run: NOW - 300,
                 hold_until: 0,
+                holding: false,
+                disturbed: false,
             }
         );
+        assert_eq!(state.requests, ledger.requests);
+        // Claims and failures cannot be newer than now; a name cannot have
+        // been given up later than a week from now.
+        assert_eq!(
+            state.hosts["dnd.friend.example"],
+            HostRecord {
+                last_claimed: NOW,
+                last_failure: Some(NOW),
+                retired_at: Some(NOW + CERTIFICATE_GRACE.as_secs()),
+                ..HostRecord::default()
+            }
+        );
+
         // The time of the last pass moves on in steps.
-        let last_run = |last_run| {
-            let state = SyncState {
-                last_run,
-                ..SyncState::default()
-            };
-            Ledger::continued(&state, NOW).last_run
-        };
+        let last_run = |last_run| Ledger::begin(&mut remembered_at(last_run, 0), NOW).last_run;
         let beat = HEARTBEAT.as_secs();
         assert_eq!(last_run(NOW - beat + 1), NOW - beat + 1);
         assert_eq!(last_run(NOW - beat), NOW);
         assert_eq!(last_run(0), NOW);
+        // A hold that is over is not kept.
+        assert_eq!(
+            Ledger::begin(&mut remembered_at(NOW - 300, NOW - 1), NOW).hold_until,
+            0
+        );
+    }
 
-        // After a long pause, hostnames are not given up for their age for a
-        // while; the hold then stays as it is until it is over.
+    #[test]
+    fn with_a_clock_it_cannot_trust_a_pass_leaves_the_times_alone() {
         let pause = LONG_PAUSE.as_secs();
         let hold = AGE_HOLD.as_secs();
-        let after = |last_run, hold_until| {
-            let state = SyncState {
-                last_run,
-                hold_until,
-                ..SyncState::default()
-            };
-            Ledger::continued(&state, NOW).hold_until
-        };
-        assert_eq!(after(NOW - pause, 0), 0);
-        assert_eq!(after(NOW - pause - 1, 0), NOW + hold);
-        assert_eq!(after(NOW - 300, NOW + 4000), NOW + 4000);
-        // The very first pass has nothing to wait for.
-        assert_eq!(after(0, 0), 0);
+        // The server was off, the clock was set forward, or it was set back:
+        // either way the last pass and the clock are too far apart.
+        for last_run in [NOW - pause - 1, NOW + pause + 1, NOW + 40 * 365 * 86400] {
+            let before = remembered_at(last_run, 0);
+            let mut state = before.clone();
+            let ledger = Ledger::begin(&mut state, NOW);
+            assert!(ledger.disturbed && ledger.holding, "{last_run}");
+            assert_eq!(ledger.hold_until, NOW + hold);
+            assert_eq!(ledger.last_run, NOW);
+            // Nothing is pulled back and nothing is dropped, so every
+            // request on record keeps counting.
+            assert_eq!(state.hosts, before.hosts, "{last_run}");
+            assert_eq!(state.requests, before.requests);
+            assert_eq!(ledger.requests, before.requests);
+        }
+        // Within the hour nothing is wrong.
+        for last_run in [NOW - pause, NOW + pause, 0] {
+            let ledger = Ledger::begin(&mut remembered_at(last_run, 0), NOW);
+            assert!(!ledger.disturbed && !ledger.holding, "{last_run}");
+        }
+
+        // The hold lasts across passes, with the state still left alone ...
+        let before = remembered_at(NOW - 300, NOW + 4000);
+        let mut state = before.clone();
+        let ledger = Ledger::begin(&mut state, NOW);
+        assert!(ledger.holding && !ledger.disturbed);
+        assert_eq!(
+            (ledger.hold_until, ledger.last_run),
+            (NOW + 4000, NOW - 300)
+        );
+        assert_eq!(state, before);
+        // ... but never longer than a hold is, whatever was saved.
+        let ledger = Ledger::begin(&mut remembered_at(NOW - 300, u64::MAX), NOW);
+        assert_eq!(ledger.hold_until, NOW + hold);
+    }
+
+    #[test]
+    fn a_name_waits_longer_after_each_failure_in_a_row() {
+        let quarter = FAILURE_BACKOFF.as_secs();
+        assert_eq!(backoff(0), quarter);
+        assert_eq!(backoff(1), quarter);
+        assert_eq!(backoff(2), 2 * quarter);
+        assert_eq!(backoff(3), 4 * quarter);
+        assert_eq!(backoff(5), 16 * quarter);
+        assert_eq!(backoff(6), MAX_FAILURE_BACKOFF.as_secs());
+        assert_eq!(backoff(u32::MAX), MAX_FAILURE_BACKOFF.as_secs());
+
+        let mut record = claimed(10);
+        assert!(!record.backing_off(NOW));
+        record.fail(NOW - quarter, CERTIFICATE_FAILED);
+        assert_eq!(record.failures, 1);
+        assert!(!record.backing_off(NOW));
+        assert!(record.backing_off(NOW - 1));
+        record.fail(NOW - quarter, NGINX_REJECTED);
+        assert_eq!(
+            (record.failures, record.failure_detail.as_str()),
+            (2, NGINX_REJECTED)
+        );
+        assert!(record.backing_off(NOW));
+        assert!(!record.backing_off(NOW + quarter));
+        // A success starts the count again.
+        record.clear_failure();
+        assert_eq!(record, claimed(10));
     }
 
     #[test]
@@ -1968,6 +2398,7 @@ mod tests {
         let given_up = |issued_here, failed_ago: Option<u64>, retired_ago| HostRecord {
             issued_here,
             last_failure: failed_ago.map(|ago| NOW - ago),
+            failures: u32::from(failed_ago.is_some()),
             retired_at: Some(NOW - retired_ago),
             ..claimed(RETENTION.as_secs() + 1)
         };
@@ -1996,16 +2427,80 @@ mod tests {
         assert!(certificate_due(&retired, NOW));
         retired.remove("due.friend.example");
         assert!(!certificate_due(&retired, NOW));
+    }
 
-        // When there is not room for every given-up name, the ones with a
-        // certificate to delete are the ones kept.
-        let wanted: BTreeMap<String, HostRecord> = (0..MAX_STATE_HOSTS as u64 - 1)
+    #[test]
+    fn the_state_has_room_for_every_certificate_that_waits_to_be_deleted() {
+        let wanted: BTreeMap<String, HostRecord> = (0..MAX_AUTO_HTTPS_HOSTS as u64)
             .map(|index| (format!("w{index:02}.friend.example"), claimed(index)))
             .collect();
-        let bytes = state_bytes(&wanted, &retired, &Ledger::default());
-        let kept = SyncState::parse(&bytes, NOW).unwrap();
-        assert!(kept.hosts.contains_key("fresh.friend.example"));
-        assert!(!kept.hosts.contains_key("failed.friend.example"));
+        let given_up = |issued_here, age| HostRecord {
+            issued_here,
+            retired_at: Some(NOW - 5),
+            last_failure: Some(NOW - 5),
+            failures: 1,
+            ..claimed(age)
+        };
+        // Every name that was wanted a week ago was pushed out, and a whole
+        // week's budget of certificates was obtained and given up since.
+        let with_certificate = MAX_AUTO_HTTPS_HOSTS + REQUEST_BUDGET;
+        let mut retired: BTreeMap<String, HostRecord> = (0..with_certificate as u64)
+            .map(|index| {
+                (
+                    format!("c{index:02}.friend.example"),
+                    given_up(true, 500 + index),
+                )
+            })
+            .collect();
+        // Names that only have a failure to remember are claimed more
+        // recently than all of them.
+        retired.extend((0..20).map(|index| {
+            (
+                format!("f{index:02}.friend.example"),
+                given_up(false, index),
+            )
+        }));
+        let kept = SyncState::parse(&state_bytes(&wanted, &retired, &Ledger::default())).unwrap();
+        assert_eq!(kept.hosts.len(), MAX_STATE_HOSTS);
+        let kept_with_certificate = kept
+            .hosts
+            .values()
+            .filter(|record| record.retired_at.is_some() && record.issued_here)
+            .count();
+        assert_eq!(kept_with_certificate, with_certificate);
+        assert!(wanted.keys().all(|host| kept.hosts.contains_key(host)));
+
+        // However long the names are, the file stays one the helper reads
+        // back, and the wanted names are all in it.
+        let long = |prefix: &str, index: usize| {
+            let label = format!("{prefix}{index:03}{}", "x".repeat(54));
+            format!("{label}.{label}.{label}.{label}.friend.example")
+        };
+        let wanted: BTreeMap<String, HostRecord> = (0..MAX_AUTO_HTTPS_HOSTS)
+            .map(|index| (long("w", index), given_up(true, 5)))
+            .collect();
+        let retired: BTreeMap<String, HostRecord> = (0..2 * REQUEST_BUDGET)
+            .map(|index| {
+                let record = HostRecord {
+                    failure_detail: "x".repeat(MAX_HOST_DETAIL),
+                    ..given_up(true, 500)
+                };
+                (long("c", index), record)
+            })
+            .collect();
+        let ledger = Ledger {
+            requests: vec![NOW; 2 * REQUEST_BUDGET],
+            ..Ledger::default()
+        };
+        let bytes = state_bytes(&wanted, &retired, &ledger);
+        assert!(
+            bytes.len() as u64 <= MAX_STATE_FILE_BYTES,
+            "{}",
+            bytes.len()
+        );
+        let kept = SyncState::parse(&bytes).unwrap();
+        assert!(wanted.keys().all(|host| kept.hosts.contains_key(host)));
+        assert!(kept.hosts.len() > wanted.len());
     }
 
     const DUMP: &str = r#"# configuration file /etc/nginx/nginx.conf:
@@ -2470,7 +2965,10 @@ server {
             std::process::id()
         ));
         let _ = fs::remove_file(&marker);
-        let cleans_up = r#"trap 'touch "$0"; exit 0' TERM; sleep 30 >/dev/null 2>&1 & wait"#;
+        // What it says while it does so is still heard.
+        let cleans_up = r#"trap 'kill $!; touch "$0"; echo tidied up; exit 0' TERM
+            sleep 30 >/dev/null 2>&1 &
+            wait"#;
         let outcome = execute(
             "sh",
             &["-c", cleans_up, marker.to_str().unwrap()],
@@ -2480,13 +2978,19 @@ server {
         .await;
         assert!(!outcome.success);
         assert!(marker.exists(), "{}", outcome.ending);
+        assert_eq!(outcome.stdout.bytes, b"tidied up\n");
+        assert!(
+            outcome.ending.contains("did not finish"),
+            "{}",
+            outcome.ending
+        );
         let _ = fs::remove_file(&marker);
 
         // Something left behind that keeps the output open does not hold up
         // the caller for long after the program itself ended. What was read
         // counts as incomplete: more could have followed.
         let started = std::time::Instant::now();
-        let outcome = execute("sh", &["-c", "sleep 30 & echo done"], second, 1024).await;
+        let outcome = execute("sh", &["-c", "sleep 4 & echo done"], second, 1024).await;
         assert!(outcome.success, "{}", outcome.ending);
         assert_eq!(outcome.stdout.bytes, b"done\n");
         assert!(outcome.stdout.truncated);

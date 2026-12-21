@@ -141,6 +141,12 @@ pub struct AutoHttpsSyncArgs {
     /// file once more. Bounds how often the server can make this command work.
     #[arg(long, value_name = "SECONDS", default_value_t = 5, hide = true)]
     pub min_interval: u64,
+
+    /// Seconds after which a run starts no further certificate request. With
+    /// one request of five minutes under way, a run still ends well within
+    /// the half hour the installer's unit allows it.
+    #[arg(long, value_name = "SECONDS", default_value_t = 900, hide = true)]
+    pub run_budget: u64,
 }
 
 #[derive(Debug, Args)]
@@ -778,6 +784,7 @@ fn parse_sync_config(args: AutoHttpsSyncArgs) -> Result<SyncConfig> {
         letsencrypt_dir: absolute_path("--letsencrypt-dir", args.letsencrypt_dir)?,
         resolve_overrides,
         min_interval: Duration::from_secs(args.min_interval.min(60)),
+        run_budget: Duration::from_secs(args.run_budget.min(900)),
     })
 }
 

@@ -273,29 +273,48 @@ the only component of careless-tunnel that runs as root after installation,
   own state live in a directory only root can write. The relay reads the status
   file; it never chooses where root writes.
 - **Certificate requests are rationed.** A name must resolve to this server's
-  addresses before Certbot is run, a failed name waits fifteen minutes, one
-  pass requests at most five certificates and all passes of a week at most 40,
-  whatever the requests file asks for. A request is written down before it
-  starts, so a run that is stopped in the middle does not repeat it. That
-  keeps a misbehaving token holder, a compromised relay, or a typo, away from
-  Let's Encrypt's rate limits.
+  addresses before Certbot is run. A name whose request failed waits fifteen
+  minutes, and twice as long after every further failure in a row, up to six
+  hours. One pass requests at most five certificates, and at most 40
+  certificates are obtained in any seven days, whatever the requests file asks
+  for. A request that ended without a certificate does not count towards the
+  40, so one name that keeps failing cannot use up what the others need. A
+  request is written down before it starts: a run that is stopped in the
+  middle does not repeat it, and a certificate that turns up for it later is
+  known to be the helper's own. That keeps a misbehaving token holder, a
+  compromised relay, or a typo, away from Let's Encrypt's rate limits.
 - **Giving a name up does not cost its certificate at once.** A hostname that
   is pushed out of the list or not claimed for 30 days loses its site, but a
   certificate the helper requested is kept for another week and used again if
   the name comes back. Filling the list with other names and letting the real
   ones return therefore requests nothing. A failed request is remembered
   across that as well.
-- **A wrong clock does not empty the list.** Hostnames are given up by the age
-  of their last claim. After the helper has not run for an hour (the server
-  was off, or its clock jumped), no name is given up for its age for seven
-  hours, in which the relay notes every name in use again. The helper's unit
-  is ordered after `time-sync.target`.
+- **A wrong clock costs nothing.** Hostnames are given up by the age of their
+  last claim, certificates are deleted a week after that, and requests count
+  for a week. When the clock and the time of the helper's last pass are more
+  than an hour apart, in either direction (the server was off, or its clock
+  was set), the helper does not judge anything by the clock for seven hours,
+  in which the relay notes every name in use again: no name is given up for
+  its age, no certificate is deleted, every request on record keeps counting,
+  a name that was given up returns only for a new claim, and the times it has
+  saved are left as they are. A pass that runs while the clock is wrong
+  therefore cannot free the week's requests or shorten a certificate's week.
+  The helper's unit is ordered after `time-sync.target`.
+- **Nginx serves what the status says.** Before the helper touches its site
+  file it leaves a note in its own directory, and removes it once Nginx has
+  loaded the file. A run that is stopped in between (the installer does that
+  to a run that takes too long) leaves the note, and the next run reloads
+  Nginx before it reports any name as ready.
 - **One hostname cannot block the others.** Each name gets its challenge
   server on its own; a name Nginx refuses (one too long for its hash tables,
-  say) waits fifteen minutes like a failed request while the rest are set up.
+  say) waits like a failed request while the rest are set up. The same goes
+  for a name that has its certificate: when Nginx refuses the site file, the
+  helper tries the new names one at a time on top of what Nginx serves and
+  leaves out the ones it refuses.
 - **The relay cannot keep root busy.** A run pauses for a few seconds before
-  it ends, so rewriting the requests file starts at most one pass every few
-  seconds, and a run starts no certificate request after twenty minutes.
+  it ends, whether it worked or not, so rewriting the requests file starts at
+  most one pass every few seconds, and a run starts no certificate request
+  after fifteen minutes.
 - **The hostname list can be filled.** The server tracks at most 32 hostnames.
   A full list drops the name claimed longest ago for a new one, but never one
   claimed within the last twelve hours, which covers every name a connected

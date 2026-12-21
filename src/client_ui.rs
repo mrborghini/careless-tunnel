@@ -52,6 +52,7 @@ pub use spec::{
 };
 
 use crate::{
+    auto_https::BUDGET_EXHAUSTED,
     cli::OwnerConfig,
     domain::DomainSpec,
     error::{Error, Result},
@@ -1166,9 +1167,15 @@ fn setup_text(
              answers for a whole pattern of names. Ask the server admin to look at it."
                 .into()
         }
+        HostState::Failed if detail == BUDGET_EXHAUSTED => {
+            "The server has set up as many new names as it may in one week. It sets this one up \
+             by itself as soon as there is room again, which can take a few days."
+                .into()
+        }
         HostState::Failed => {
-            let mut text = "The server could not get a certificate for this name yet. It tries \
-                            again every few minutes."
+            let mut text = "The server could not set up the secure address for this name yet. \
+                            It keeps trying by itself and waits a little longer after each \
+                            failed attempt."
                 .to_owned();
             if !detail.is_empty() {
                 text.push_str(&format!(" (Details: {detail})"));
@@ -2173,8 +2180,16 @@ mod tests {
         assert_eq!(failed.state, "failed");
         assert_eq!(
             failed.text,
-            "The server could not get a certificate for this name yet. It tries again every \
-             few minutes."
+            "The server could not set up the secure address for this name yet. It keeps trying \
+             by itself and waits a little longer after each failed attempt."
+        );
+        // Out of certificates for the week is a wait of days, said as such.
+        let rationed = setup_for(HostState::Failed, "too many certificate requests this week");
+        assert_eq!(rationed.state, "failed");
+        assert!(
+            rationed.text.ends_with("which can take a few days."),
+            "{}",
+            rationed.text
         );
         // The server's own reason is quoted after the explanation, never
         // with control characters.
@@ -2182,7 +2197,7 @@ mod tests {
         assert!(
             reason
                 .text
-                .ends_with("every few minutes. (Details: certbot: too manyrequests[0m)"),
+                .ends_with("failed attempt. (Details: certbot: too manyrequests[0m)"),
             "{}",
             reason.text
         );

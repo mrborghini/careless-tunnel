@@ -41,6 +41,10 @@ pub const RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub const MAX_STATE_FILE_BYTES: u64 = 64 * 1024;
 /// `version` of both file formats.
 pub const FILE_VERSION: u32 = 1;
+/// The [`HostState::Failed`] detail of a hostname that waits because the
+/// server obtained as many certificates as it may in one week. The dashboard
+/// knows it, to say that this is a matter of days and not of minutes.
+pub const BUDGET_EXHAUSTED: &str = "too many certificate requests this week";
 
 /// Automatic HTTPS settings of `serve`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +81,9 @@ pub struct SyncConfig {
     pub resolve_overrides: Vec<(String, Vec<IpAddr>)>,
     /// How long a run pauses after each pass (`--min-interval`).
     pub min_interval: Duration,
+    /// After this long a run starts no further certificate request, deletes
+    /// no further certificate and begins no further pass (`--run-budget`).
+    pub run_budget: Duration,
 }
 
 /// Whether `host` is one of the approved `domains` or below one of them.

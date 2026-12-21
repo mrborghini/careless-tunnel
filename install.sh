@@ -2372,14 +2372,23 @@ pause_auto_https_triggers() {
   fi
 }
 
+# Whether the helper is in the middle of a run. A oneshot unit is "activating"
+# while its program runs and "deactivating" while systemd cleans up after it.
+auto_https_helper_is_running() {
+  case "$(systemctl is-active "${AUTO_HTTPS_UNIT}.service" 2>/dev/null || true)" in
+    activating|deactivating) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # Stopping its triggers does not stop a helper that is already running, and it
 # may be in the middle of a certificate request. It gets a while to finish;
 # after that it is stopped (what it asked Let's Encrypt for is on record by
-# then, and its next run puts the site file in order).
+# then, and its next run reloads Nginx and puts the site file in order).
 wait_for_auto_https_helper() {
   local unit="${AUTO_HTTPS_UNIT}.service"
   local limit=120 step=2 waited=0
-  while [[ "$(systemctl is-active "${unit}" 2>/dev/null || true)" == "activating" ]]; do
+  while auto_https_helper_is_running; do
     if (( waited == 0 )); then
       log "Waiting for the running ${unit} to finish (at most ${limit} seconds)"
     fi

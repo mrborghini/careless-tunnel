@@ -133,7 +133,7 @@ in the dashboard, and the server gets the certificate and serves
   | `ready` | Nothing; the address works. |
   | `dns` | What the name points at instead of the server, and what the record has to be. Only IP addresses are repeated from the server's answer. |
   | `conflict` | The name is already used by another website on the server; pick another. When the server gave a reason, the trouble is not this name (it cannot tell which names are free) and the card says to ask the server admin. |
-  | `failed` | No certificate yet; the server tries again every few minutes. The server's reason is quoted when it gave one, plain ASCII only. Also shown when the server's list of hostnames is full and it did not take this one on. |
+  | `failed` | Not set up yet; the server keeps trying by itself and waits longer after each failed attempt (fifteen minutes at first, six hours at most). The server's reason is quoted when it gave one, plain ASCII only. When the server has obtained as many certificates as it may in one week, the text says that the wait can be days. Also shown when the server's list of hostnames is full and it did not take this one on. |
 
 - **Following the setup.** While one of its own names is not ready, a connected
   owner asks the server again over a short connection next to its session:

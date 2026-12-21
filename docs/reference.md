@@ -199,9 +199,10 @@ Rules worth knowing:
   name takes the place of the one claimed longest ago, unless that one was
   claimed within the last twelve hours (names of connected owners always
   were); then the new name waits and its dashboard says so. A failed
-  certificate request is retried after
-  fifteen minutes at the earliest, one pass requests at most five
-  certificates, and at most 40 are requested in any seven days. A name nobody
+  certificate request is retried after fifteen minutes at the earliest, and
+  after twice as long for every further failure in a row, up to six hours.
+  One pass requests at most five certificates, and at most 40 certificates
+  are obtained in any seven days (failed requests do not count). A name nobody
   has claimed for 30 days loses its site. Its certificate, if the helper
   requested it, is deleted a week later; a name that comes back before that
   gets its site again without a new request. A connected owner counts as
@@ -605,8 +606,10 @@ Nginx when something changed and writes the status file. It runs commands with
 fixed argument lists and never through a shell. A change Nginx refuses is taken
 back, so the other sites of the server keep working. When the requests file
 changed while it ran, it goes through it once more before it ends (three times
-at most). A run starts no certificate request after twenty minutes and gives
-one request five minutes; the installer's unit stops a run after thirty.
+at most). A run starts no certificate request after fifteen minutes and gives
+one request five minutes; the installer's unit stops a run after thirty. A run
+that was stopped before Nginx loaded a change is made up for by the next one,
+which reloads Nginx.
 `nginx`, `certbot` and `systemctl` are found through `PATH`.
 
 Its messages are in the journal: `journalctl -u careless-tunnel-auto-https`.
