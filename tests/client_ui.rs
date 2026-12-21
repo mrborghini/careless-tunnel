@@ -1849,6 +1849,84 @@ async fn approved_names_get_an_https_address_and_show_their_setup() {
     server.shutdown().await;
 }
 
+/// The whole path: the server tracks the claimed name, the helper's verdict
+/// (written here by hand, as `auto-https-sync` would) reaches the dashboard
+/// through the owner's refreshes, first as a DNS problem and then as ready.
+#[tokio::test]
+async fn dashboard_follows_a_name_from_setup_to_ready() {
+    use careless_tunnel::{
+        auto_https::{StatusFile, write_state_file},
+        protocol::{HostState, HostStatus},
+    };
+
+    let temp = TempDir::new("auto-https-ready");
+    let mut config = auto_https_server_config(&temp);
+    let status_path = temp.file("status.json");
+    config.auto_https.as_mut().unwrap().addresses = vec!["198.51.100.7".parse().unwrap()];
+    let server = start_server(config).await.unwrap();
+    let (owner, ui_addr) = start_paused_owner(server.quic_addr(), &temp).await;
+
+    // What the server says its public address is wins over how it was reached.
+    assert_eq!(status(ui_addr).await["server_ip"], "198.51.100.7");
+
+    let response = add(ui_addr, "http:dnd.friend.example:3000").await;
+    assert_eq!(response.status, 201, "{}", response.body);
+    wait_for_state(ui_addr, "connected").await;
+    assert_eq!(
+        status(ui_addr).await["mappings"][0]["setup"]["state"],
+        "pending"
+    );
+
+    let report = |state, detail: &str| {
+        let statuses = [HostStatus {
+            host: "dnd.friend.example".into(),
+            state,
+            detail: detail.into(),
+        }];
+        write_state_file(
+            &status_path,
+            &StatusFile::from_statuses(&statuses).to_bytes(),
+        )
+        .unwrap();
+    };
+    let wait_for_setup = |expected: &'static str| async move {
+        let started = Instant::now();
+        loop {
+            let body = status(ui_addr).await;
+            let setup = body["mappings"][0]["setup"].clone();
+            if setup["state"] == expected {
+                return setup;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "setup never became {expected}: {body}"
+            );
+            sleep(Duration::from_millis(200)).await;
+        }
+    };
+
+    report(HostState::Dns, "203.0.113.9");
+    let setup = wait_for_setup("dns").await;
+    let text = setup["text"].as_str().unwrap();
+    assert!(
+        text.contains("203.0.113.9") && text.contains("198.51.100.7"),
+        "{text}"
+    );
+
+    report(HostState::Ready, "");
+    wait_for_setup("ready").await;
+    let body = status(ui_addr).await;
+    assert_eq!(
+        body["mappings"][0]["public_address"],
+        "https://dnd.friend.example"
+    );
+    assert_eq!(body["mappings"][0]["problem"], Value::Null);
+
+    owner.abort();
+    let _ = owner.await;
+    server.shutdown().await;
+}
+
 /// Forwards UDP between clients and `server` and reports every new client
 /// address. Each QUIC connection an owner opens comes from a port of its own,
 /// so the reported addresses count its connections.
