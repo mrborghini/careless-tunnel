@@ -21,8 +21,8 @@ use crate::{
         validate_repo, validate_ttl,
     },
     protocol::{
-        MAX_AUTO_HTTPS_DOMAINS, MAX_SERVER_PROXIES, PortProtocol, PortSpec, ProxiedPort,
-        TriggerMode,
+        MAX_AUTO_HTTPS_ADDRESSES, MAX_AUTO_HTTPS_DOMAINS, MAX_SERVER_PROXIES, PortProtocol,
+        PortSpec, ProxiedPort, TriggerMode,
     },
 };
 
@@ -174,6 +174,12 @@ pub struct ServeArgs {
     /// --http-bind, --auto-https-requests and --auto-https-status.
     #[arg(long = "auto-https-domain", value_name = "DOMAIN")]
     pub auto_https_domains: Vec<String>,
+
+    /// Public address of this server (repeatable), told to owner dashboards
+    /// as the address a hostname's DNS record has to point at. Give the same
+    /// addresses as `auto-https-sync --address`.
+    #[arg(long = "auto-https-address", value_name = "IP")]
+    pub auto_https_addresses: Vec<IpAddr>,
 
     /// File this server writes the claimed hostnames to, for `auto-https-sync`.
     #[arg(long, value_name = "FILE")]
@@ -618,6 +624,24 @@ fn absolute_path(flag: &str, path: PathBuf) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Drops repeated addresses and refuses ones that cannot be a server's public
+/// address.
+fn public_addresses(flag: &str, raw: &[IpAddr]) -> Result<Vec<IpAddr>> {
+    let mut addresses = Vec::new();
+    for address in raw {
+        let address = address.to_canonical();
+        if address.is_unspecified() || address.is_loopback() {
+            return Err(Error::Cli(format!(
+                "{flag} {address} is not a public address of this server"
+            )));
+        }
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    Ok(addresses)
+}
+
 /// Validates `serve`'s automatic HTTPS flags: all three or none, and only
 /// with the HTTP listener the sites forward to.
 fn parse_auto_https(args: &ServeArgs) -> Result<Option<AutoHttpsConfig>> {
@@ -627,6 +651,11 @@ fn parse_auto_https(args: &ServeArgs) -> Result<Option<AutoHttpsConfig>> {
         args.auto_https_status.is_some(),
     ];
     if given == [false; 3] {
+        if !args.auto_https_addresses.is_empty() {
+            return Err(Error::Cli(
+                "--auto-https-address requires --auto-https-domain".into(),
+            ));
+        }
         return Ok(None);
     }
     let (Some(requests), Some(status), true) = (
@@ -653,8 +682,15 @@ fn parse_auto_https(args: &ServeArgs) -> Result<Option<AutoHttpsConfig>> {
             "--auto-https-requests and --auto-https-status must be different files".into(),
         ));
     }
+    let addresses = public_addresses("--auto-https-address", &args.auto_https_addresses)?;
+    if addresses.len() > MAX_AUTO_HTTPS_ADDRESSES {
+        return Err(Error::Cli(format!(
+            "at most {MAX_AUTO_HTTPS_ADDRESSES} --auto-https-address values may be given"
+        )));
+    }
     Ok(Some(AutoHttpsConfig {
         domains: parse_auto_https_domains("--auto-https-domain", &args.auto_https_domains)?,
+        addresses,
         requests_path,
         status_path,
     }))
@@ -668,17 +704,7 @@ fn parse_sync_config(args: AutoHttpsSyncArgs) -> Result<SyncConfig> {
             "--upstream must be a loopback address with a port (the server's --http-bind)".into(),
         ));
     }
-    let mut addresses = Vec::new();
-    for address in args.addresses {
-        if address.is_unspecified() || address.is_loopback() {
-            return Err(Error::Cli(format!(
-                "--address {address} is not a public address of this server"
-            )));
-        }
-        if !addresses.contains(&address) {
-            addresses.push(address);
-        }
-    }
+    let addresses = public_addresses("--address", &args.addresses)?;
     if let Some(limit) = &args.body_limit {
         let digits = limit.trim_end_matches(['k', 'K', 'm', 'M', 'g', 'G']);
         let unit = limit.len() - digits.len();

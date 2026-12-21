@@ -126,13 +126,18 @@ In answer to Init version 4 the block continues:
 | --- | --- |
 | 2 | approved domain count, at most 16 |
 | per domain | host length, normalized ASCII host (`serve --auto-https-domain`) |
+| 1 | public address count, at most 4 |
+| per address | family (1 byte: 4 or 6), then 4 or 16 address bytes (`serve --auto-https-address`) |
 | 2 | hostname state count, at most 32 |
 | per hostname | host length, host, state (1 byte), detail length (u16, at most 120), detail (UTF-8) |
 
 An approved domain says that the server sets up HTTPS by itself for any `http:`
 hostname equal to or below it that an owner claims. No approved domain means
-the server does not do that. The hostname states say how far that setup is for
-every hostname the server tracks, not only the asking client's:
+the server does not do that. The public addresses are what the DNS record of
+such a hostname has to point at; the list may be empty, and a dashboard then
+goes by the address it reached the server at. The hostname states say how far
+the setup is for every hostname the server tracks, not only the asking
+client's:
 
 | State | Meaning | Detail |
 | --- | --- | --- |
@@ -142,8 +147,9 @@ every hostname the server tracks, not only the asking client's:
 | 3 conflict | another site on the server uses the name | empty |
 | 4 failed | setting it up failed; the server retries | a short reason |
 
-The decoder rejects duplicate approved domains, duplicate hostnames, hostnames
-that are not normalized, an unknown state and a detail over 120 bytes. A
+The decoder rejects duplicate approved domains, duplicate addresses, an
+unknown address family, duplicate hostnames, hostnames that are not normalized,
+an unknown state and a detail over 120 bytes. A
 version 3 client is never sent these lists: its block ends after the proxied
 ports, byte for byte as before.
 
@@ -317,7 +323,7 @@ Every one of these is enforced in code, not documentation.
 | Concurrent connections per domain listener | 2048 | `DOMAIN_LISTENER_CONNECTIONS` |
 | Of those, still in the Host/SNI peek | 512 | `DOMAIN_CLASSIFYING_CONNECTIONS` |
 | Stream frame | 64 KiB | `MAX_CONTROL_FRAME` |
-| Automatic HTTPS: approved domains, tracked hostnames, state detail | 16, 32, 120 bytes | `MAX_AUTO_HTTPS_DOMAINS`, `MAX_AUTO_HTTPS_HOSTS`, `MAX_HOST_DETAIL` |
+| Automatic HTTPS: approved domains, public addresses, tracked hostnames, state detail | 16, 4, 32, 120 bytes | `MAX_AUTO_HTTPS_DOMAINS`, `MAX_AUTO_HTTPS_ADDRESSES`, `MAX_AUTO_HTTPS_HOSTS`, `MAX_HOST_DETAIL` |
 | Sealed record | 1 MiB; TCP data 16 KiB, TCP open/result 1 KiB (plus 24 bytes) | `MAX_ENCRYPTED_RECORD`, `MAX_TCP_DATA_RECORD`, `MAX_TCP_OPEN_RECORD` |
 | Error and control message text | 256 bytes | `MAX_ERROR_MESSAGE` |
 | Whole handshake, QUIC through `Ready` | 10 s total | `HANDSHAKE_TIMEOUT` |

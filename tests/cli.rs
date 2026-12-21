@@ -233,6 +233,30 @@ fn server_validates_automatic_https_flags() {
     ));
     with("friend.example", "/a/state.json", "/a/state.json")
         .stderr(predicate::str::contains("must be different files"));
+
+    // Advertised public addresses only make sense with the rest.
+    serve(&["--auto-https-address", "203.0.113.7"]).stderr(predicate::str::contains(
+        "--auto-https-address requires --auto-https-domain",
+    ));
+    let with_addresses = |addresses: &[&str]| {
+        let mut arguments = complete.to_vec();
+        for address in addresses {
+            arguments.extend_from_slice(&["--auto-https-address", address]);
+        }
+        serve(&arguments)
+    };
+    with_addresses(&["203.0.113.7", "2001:db8::7", "203.0.113.7"]).stderr(
+        predicate::str::contains("token must contain at least 32 bytes"),
+    );
+    with_addresses(&["127.0.0.1"]).stderr(predicate::str::contains("not a public address"));
+    with_addresses(&[
+        "203.0.113.1",
+        "203.0.113.2",
+        "203.0.113.3",
+        "203.0.113.4",
+        "203.0.113.5",
+    ])
+    .stderr(predicate::str::contains("at most 4 --auto-https-address"));
 }
 
 #[test]

@@ -1785,6 +1785,7 @@ fn auto_https_server_config(temp: &TempDir) -> ServerConfig {
     ServerConfig {
         auto_https: Some(AutoHttpsConfig {
             domains: vec!["friend.example".into()],
+            addresses: Vec::new(),
             requests_path: temp.file("requests.json"),
             status_path: temp.file("status.json"),
         }),

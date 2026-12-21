@@ -1066,6 +1066,11 @@ async fn start_server_with_limits(
             .as_ref()
             .map(|auto| auto.domains.clone())
             .unwrap_or_default(),
+        auto_https_addresses: config
+            .auto_https
+            .as_ref()
+            .map(|auto| auto.addresses.clone())
+            .unwrap_or_default(),
         auto_https_hosts: Vec::new(),
     }
     .validated()?;
@@ -3220,6 +3225,7 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let config = AutoHttpsConfig {
             domains: vec!["friend.example".into()],
+            addresses: Vec::new(),
             requests_path: directory.join("requests.json"),
             status_path: directory.join("status.json"),
         };

@@ -47,6 +47,8 @@ pub const FILE_VERSION: u32 = 1;
 pub struct AutoHttpsConfig {
     /// Approved domains, normalized (`--auto-https-domain`).
     pub domains: Vec<String>,
+    /// Public addresses advertised to clients (`--auto-https-address`).
+    pub addresses: Vec<IpAddr>,
     /// Requests file the server writes (`--auto-https-requests`).
     pub requests_path: PathBuf,
     /// Status file the helper writes (`--auto-https-status`).

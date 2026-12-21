@@ -51,6 +51,7 @@ impl TempDir {
     fn config(&self) -> AutoHttpsConfig {
         AutoHttpsConfig {
             domains: vec!["friend.example".into()],
+            addresses: Vec::new(),
             requests_path: self.0.join("requests.json"),
             status_path: self.0.join("status.json"),
         }

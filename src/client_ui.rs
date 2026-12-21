@@ -1124,6 +1124,24 @@ fn record_type(address: IpAddr) -> &'static str {
     }
 }
 
+/// The address a DNS record for a new hostname should point at: what the
+/// server says its public address is, an IPv4 one for preference (a name with
+/// only an IPv6 record is out of reach for visitors without IPv6), otherwise
+/// the address this client reached the server at. The two differ when the
+/// client comes in over IPv6, a VPN or the server's own network.
+fn dns_target(info: Option<&ServerInfo>, reached_at: Option<IpAddr>) -> Option<IpAddr> {
+    let advertised = info.map(|info| info.auto_https_addresses.as_slice());
+    advertised
+        .and_then(|addresses| {
+            addresses
+                .iter()
+                .find(|address| address.is_ipv4())
+                .or_else(|| addresses.first())
+        })
+        .copied()
+        .or(reached_at)
+}
+
 /// What is wrong with a name's DNS record. `found` lists the addresses the
 /// server saw the name resolve to, comma separated; empty means none at all.
 fn dns_text(found: &str, server_ip: Option<IpAddr>) -> String {
@@ -1222,6 +1240,7 @@ impl App {
         let probes = shared.prober.probe(addresses).await;
         let target_text = target_ip.to_string();
         let connected = state.connection == ConnectionState::Connected;
+        let dns_target = dns_target(state.server_info.as_ref(), state.server_ip);
         let mappings = state
             .mappings
             .iter()
@@ -1259,12 +1278,7 @@ impl App {
                             .as_ref()
                             .and_then(|info| spec.server_objection(info))
                     },
-                    setup: SetupView::new(
-                        spec,
-                        state.server_info.as_ref(),
-                        connected,
-                        state.server_ip,
-                    ),
+                    setup: SetupView::new(spec, state.server_info.as_ref(), connected, dns_target),
                 }
             })
             .collect();
@@ -1275,7 +1289,7 @@ impl App {
             server: shared.server.clone(),
             public_host: shared.public_host.clone(),
             target_ip: target_text,
-            server_ip: state.server_ip.map(|address| address.to_string()),
+            server_ip: dns_target.map(|address| address.to_string()),
             connected_since: state.connected_since.map(unix_seconds),
             persisted: shared.store.is_some(),
             config_path: shared
@@ -1772,6 +1786,31 @@ mod tests {
         let old = friendly_error("connection failed: connection lost");
         assert!(old.contains("older careless-tunnel"), "{old}");
         assert!(friendly_error(&"x".repeat(1000)).len() <= MAX_ERROR_CHARS);
+    }
+
+    #[test]
+    fn dns_target_prefers_what_the_server_advertises() {
+        let reached: IpAddr = "2001:db8::99".parse().unwrap();
+        let info = |addresses: &[&str]| ServerInfo {
+            auto_https_addresses: addresses
+                .iter()
+                .map(|address| address.parse().unwrap())
+                .collect(),
+            ..ServerInfo::default()
+        };
+        // Nothing advertised, or nothing known: the address the client used.
+        assert_eq!(dns_target(None, Some(reached)), Some(reached));
+        assert_eq!(dns_target(Some(&info(&[])), Some(reached)), Some(reached));
+        assert_eq!(dns_target(Some(&info(&[])), None), None);
+        // Advertised addresses win, IPv4 first whatever their order.
+        assert_eq!(
+            dns_target(Some(&info(&["2001:db8::7", "203.0.113.7"])), Some(reached)),
+            Some("203.0.113.7".parse().unwrap())
+        );
+        assert_eq!(
+            dns_target(Some(&info(&["2001:db8::7"])), None),
+            Some("2001:db8::7".parse().unwrap())
+        );
     }
 
     #[tokio::test]

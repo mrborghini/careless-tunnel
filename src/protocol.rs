@@ -30,6 +30,8 @@ pub const INIT_VERSION: u8 = 4;
 pub const MAX_SERVER_PROXIES: usize = 16;
 /// Most approved domains a server may advertise for automatic HTTPS.
 pub const MAX_AUTO_HTTPS_DOMAINS: usize = 16;
+/// Most public addresses a server may advertise for automatic HTTPS.
+pub const MAX_AUTO_HTTPS_ADDRESSES: usize = 4;
 /// Most hostnames whose automatic HTTPS state a server tracks and reports.
 pub const MAX_AUTO_HTTPS_HOSTS: usize = 32;
 /// Longest [`HostStatus::detail`], in bytes.
@@ -186,6 +188,11 @@ pub struct ServerInfo {
     /// hostname an owner claims (`serve --auto-https-domain`). Empty when the
     /// server does not do that. Only sent to Init version 4 clients.
     pub auto_https_domains: Vec<String>,
+    /// Public addresses of the server, which the DNS record of such a
+    /// hostname has to point at (`serve --auto-https-address`). May be empty:
+    /// a client then goes by the address it reached the server at. Only sent
+    /// to Init version 4 clients.
+    pub auto_https_addresses: Vec<IpAddr>,
     /// How far that setup is for each hostname the server tracks. Only sent
     /// to Init version 4 clients.
     pub auto_https_hosts: Vec<HostStatus>,
@@ -277,6 +284,7 @@ impl ServerInfo {
         let mut info = self.clone();
         if version < INIT_VERSION {
             info.auto_https_domains.clear();
+            info.auto_https_addresses.clear();
             info.auto_https_hosts.clear();
         }
         Some(info)
@@ -558,9 +566,25 @@ fn put_server_info(output: &mut Vec<u8>, info: &ServerInfo, version: u8) -> Resu
     if info.auto_https_hosts.len() > MAX_AUTO_HTTPS_HOSTS {
         return Err(Error::Protocol("too many automatic HTTPS hostnames".into()));
     }
+    if info.auto_https_addresses.len() > MAX_AUTO_HTTPS_ADDRESSES {
+        return Err(Error::Protocol("too many automatic HTTPS addresses".into()));
+    }
     output.extend_from_slice(&(info.auto_https_domains.len() as u16).to_be_bytes());
     for domain in &info.auto_https_domains {
         put_host(output, domain)?;
+    }
+    output.push(info.auto_https_addresses.len() as u8);
+    for address in &info.auto_https_addresses {
+        match address {
+            IpAddr::V4(address) => {
+                output.push(4);
+                output.extend_from_slice(&address.octets());
+            }
+            IpAddr::V6(address) => {
+                output.push(6);
+                output.extend_from_slice(&address.octets());
+            }
+        }
     }
     output.extend_from_slice(&(info.auto_https_hosts.len() as u16).to_be_bytes());
     for status in &info.auto_https_hosts {
@@ -1051,6 +1075,7 @@ impl<'a> Cursor<'a> {
             proxies.push(ProxiedPort { host, port });
         }
         let mut auto_https_domains = Vec::new();
+        let mut auto_https_addresses = Vec::new();
         let mut auto_https_hosts: Vec<HostStatus> = Vec::new();
         if version >= INIT_VERSION {
             let count = self.u16()? as usize;
@@ -1063,6 +1088,23 @@ impl<'a> Cursor<'a> {
                     return Err(Error::Protocol("duplicate automatic HTTPS domain".into()));
                 }
                 auto_https_domains.push(domain);
+            }
+            let count = self.byte()? as usize;
+            if count > MAX_AUTO_HTTPS_ADDRESSES {
+                return Err(Error::Protocol("too many automatic HTTPS addresses".into()));
+            }
+            for _ in 0..count {
+                let address = match self.byte()? {
+                    4 => IpAddr::V4(Ipv4Addr::from(self.array::<4>()?)),
+                    6 => IpAddr::V6(Ipv6Addr::from(self.array::<16>()?)),
+                    family => {
+                        return Err(Error::Protocol(format!("unknown address family {family}")));
+                    }
+                };
+                if auto_https_addresses.contains(&address) {
+                    return Err(Error::Protocol("duplicate automatic HTTPS address".into()));
+                }
+                auto_https_addresses.push(address);
             }
             let count = self.u16()? as usize;
             if count > MAX_AUTO_HTTPS_HOSTS {
@@ -1093,6 +1135,7 @@ impl<'a> Cursor<'a> {
             domains,
             proxies,
             auto_https_domains,
+            auto_https_addresses,
             auto_https_hosts,
         })
     }
@@ -1336,6 +1379,10 @@ mod tests {
         ServerInfo {
             http_enabled: true,
             auto_https_domains: vec!["friend.example".into(), "example.org".into()],
+            auto_https_addresses: vec![
+                "203.0.113.7".parse().unwrap(),
+                "2001:db8::7".parse().unwrap(),
+            ],
             auto_https_hosts: vec![
                 HostStatus {
                     host: "dnd.friend.example".into(),
@@ -1472,6 +1519,11 @@ mod tests {
                 detail: String::new(),
             })
             .collect();
+        let mut too_many_addresses = auto_https_info();
+        too_many_addresses.auto_https_addresses = (0..=MAX_AUTO_HTTPS_ADDRESSES as u8)
+            .map(|index| IpAddr::from([203, 0, 113, index]))
+            .collect();
+        assert!(encode_ack_unsigned(&ack_with(too_many_addresses)).is_err());
         let mut long_detail = auto_https_info();
         long_detail.auto_https_hosts[0].detail = "x".repeat(MAX_HOST_DETAIL + 1);
         let mut empty_host = auto_https_info();
@@ -1495,7 +1547,9 @@ mod tests {
             .push(repeated_host.auto_https_hosts[0].clone());
         let mut upper = auto_https_info();
         upper.auto_https_hosts[0].host = "DND.friend.example".into();
-        for bad in [repeated_domain, repeated_host, upper] {
+        let mut repeated_address = auto_https_info();
+        repeated_address.auto_https_addresses[1] = repeated_address.auto_https_addresses[0];
+        for bad in [repeated_domain, repeated_host, upper, repeated_address] {
             assert!(bad.clone().validated().is_err());
             let encoded =
                 encode_handshake_response(&HandshakeResponse::Ack(ack_with(bad))).unwrap();
@@ -1510,6 +1564,18 @@ mod tests {
         let state_at = encoded.len() - 32 - 2 - 1;
         assert_eq!(encoded[state_at], HostState::Dns as u8);
         encoded[state_at] = 9;
+        assert!(decode_handshake_response(&encoded, INIT_VERSION).is_err());
+        // An unknown address family: with no hostname states, the only
+        // address sits right before their (empty) count and the MAC.
+        let info = ServerInfo {
+            auto_https_addresses: vec!["203.0.113.7".parse().unwrap()],
+            ..ServerInfo::default()
+        };
+        let mut encoded =
+            encode_handshake_response(&HandshakeResponse::Ack(ack_with(info))).unwrap();
+        let family_at = encoded.len() - 32 - 2 - 4 - 1;
+        assert_eq!(encoded[family_at], 4);
+        encoded[family_at] = 5;
         assert!(decode_handshake_response(&encoded, INIT_VERSION).is_err());
     }
 
