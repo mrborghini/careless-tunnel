@@ -64,6 +64,9 @@ const MAX_STATE_HOSTS: usize = 2 * MAX_AUTO_HTTPS_HOSTS;
 const FAILURE_BACKOFF: Duration = Duration::from_secs(15 * 60);
 /// Most certificate requests in one pass; further names wait for the next.
 const MAX_CERTBOT_RUNS: usize = 5;
+/// Most passes of one run: a requests file that keeps changing must not keep
+/// the helper running for ever; the timer and the next change carry on.
+const MAX_PASSES: usize = 3;
 
 const CERTBOT_TIMEOUT: Duration = Duration::from_secs(300);
 /// For the programs that only read or reload configuration.
@@ -92,13 +95,30 @@ const WRITE_FAILED: &str = "writing the site configuration failed";
 const MANAGED_HEADER: &str = "# Managed by careless-tunnel auto-https-sync, do not edit: \
      this file is rewritten whenever the claimed hostnames change.\n";
 
+/// Runs the helper: one synchronization pass, and another one when the
+/// requests file changed in the meantime.
+///
+/// systemd does not start a oneshot unit again for a change that arrives
+/// while it is still running, so a hostname claimed during a pass (a
+/// certificate request can take a minute) would otherwise wait for the timer.
+pub async fn run(config: SyncConfig) -> Result<()> {
+    for _ in 0..MAX_PASSES {
+        let seen = read_state_file(&config.requests_path).ok().flatten();
+        pass(&config).await?;
+        if read_state_file(&config.requests_path).ok().flatten() == seen {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Runs one synchronization pass.
 ///
 /// Fails without changing anything when its input cannot be trusted or read
 /// (the requests file, its own state, `nginx -T`). Trouble with one hostname
 /// is not a failure of the pass: it ends up in that name's status.
-pub async fn run(config: SyncConfig) -> Result<()> {
-    let state_path = check_config(&config)?;
+async fn pass(config: &SyncConfig) -> Result<()> {
+    let state_path = check_config(config)?;
     let now = unix_now();
 
     let requested = match read_state_file(&config.requests_path) {
@@ -133,7 +153,7 @@ pub async fn run(config: SyncConfig) -> Result<()> {
         && site_file.original.is_none()
         && retired.values().all(|record| !record.issued_here);
     if idle {
-        return record_outcome(&config, &state_path, &wanted, &BTreeMap::new(), Vec::new());
+        return record_outcome(config, &state_path, &wanted, &BTreeMap::new(), Vec::new());
     }
 
     let dump = match nginx_dump().await {
@@ -161,7 +181,7 @@ pub async fn run(config: SyncConfig) -> Result<()> {
         .filter(|(_, facts)| !facts.conflict && !facts.certificate)
         .map(|(host, _)| host.clone())
         .collect();
-    for (host, addresses) in resolve_all(&config, unresolved).await {
+    for (host, addresses) in resolve_all(config, unresolved).await {
         if let Some(facts) = facts.get_mut(&host) {
             facts.resolved = addresses;
         }
@@ -207,7 +227,7 @@ pub async fn run(config: SyncConfig) -> Result<()> {
         // Certbot's Nginx authenticator needs a port 80 server for the name it
         // validates. Until the certificate exists that server answers 404, so
         // nothing is ever proxied in plaintext.
-        let bootstrap = render(&config, &serve, &request);
+        let bootstrap = render(config, &serve, &request);
         match site_file.apply(bootstrap.as_deref()).await {
             Ok(_) => {
                 for host in &request {
@@ -247,7 +267,7 @@ pub async fn run(config: SyncConfig) -> Result<()> {
     }
 
     let applied = site_file
-        .apply(render(&config, &serve, &[]).as_deref())
+        .apply(render(config, &serve, &[]).as_deref())
         .await;
     if applied == Ok(true) {
         info!(
@@ -261,7 +281,7 @@ pub async fn run(config: SyncConfig) -> Result<()> {
     let live = site_file.current_text();
     for host in serve {
         let verdict = match applied {
-            Err(detail) if !live.contains(&full_site(&config, &host)) => {
+            Err(detail) if !live.contains(&full_site(config, &host)) => {
                 (HostState::Failed, detail.to_owned())
             }
             _ => (HostState::Ready, String::new()),
@@ -305,7 +325,7 @@ pub async fn run(config: SyncConfig) -> Result<()> {
             }
         })
         .collect();
-    record_outcome(&config, &state_path, &wanted, &retired, statuses)
+    record_outcome(config, &state_path, &wanted, &retired, statuses)
 }
 
 /// Refuses settings the helper cannot work with safely and returns the path

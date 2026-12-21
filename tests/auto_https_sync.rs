@@ -74,6 +74,10 @@ while [ $# -gt 0 ]; do
 done
 case "$action" in
   certonly)
+    # A hostname that is claimed while a certificate is being requested.
+    if [ -n "$FAKE_NEXT_REQUESTS" ] && [ -f "$FAKE_NEXT_REQUESTS" ]; then
+      mv "$FAKE_NEXT_REQUESTS" "$FAKE_REQUESTS"
+    fi
     case " $FAKE_CERTBOT_FAILS " in
       *" $name "*)
         echo "Saving debug log to /var/log/letsencrypt/letsencrypt.log"
@@ -256,6 +260,7 @@ impl Server {
             .env("FAKE_LOG", &log)
             .env("FAKE_DIR", &self.root)
             .env("FAKE_SITE", self.site_path())
+            .env("FAKE_REQUESTS", self.requests())
             .env("FAKE_LETSENCRYPT", self.path("letsencrypt"))
             .env_remove("RUST_LOG")
             .arg("auto-https-sync")
@@ -995,6 +1000,43 @@ fn no_certificate_is_requested_when_the_attempt_cannot_be_remembered() {
     assert_eq!(pass.programs, [DUMP]);
     assert_eq!(server.site(), None);
     assert!(!server.has_certificate("dnd.friend.example"));
+}
+
+/// systemd does not start the helper again for a change that arrives while it
+/// runs, so the helper looks at the requests file once more before it ends.
+#[test]
+fn a_name_claimed_during_a_pass_is_set_up_by_the_same_run() {
+    let mut server = Server::new("claimed-meanwhile");
+    server.claim(&["first.friend.example", "second.friend.example"]);
+    let next = server.path("next-requests.json");
+    fs::rename(server.requests(), &next).unwrap();
+    server.claim(&["first.friend.example"]);
+
+    let pass = server.pass_with(&[], &[("FAKE_NEXT_REQUESTS", next.to_str().unwrap())]);
+    assert!(pass.success, "{}", pass.stderr);
+    assert_eq!(
+        pass.programs,
+        [
+            DUMP,
+            TEST,
+            RELOAD,
+            &certonly("first.friend.example"),
+            TEST,
+            RELOAD,
+            DUMP,
+            TEST,
+            RELOAD,
+            &certonly("second.friend.example"),
+            TEST,
+            RELOAD
+        ]
+    );
+    assert_eq!(
+        server.status(),
+        json!({"first.friend.example": ready(), "second.friend.example": ready()})
+    );
+    // Nothing changed during that last pass, so the run ended there.
+    assert_eq!(server.pass(), [DUMP]);
 }
 
 /// Someone deleted a certificate the helper's file names. Nginx then refuses
