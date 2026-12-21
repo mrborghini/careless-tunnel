@@ -63,6 +63,13 @@ const RELOAD_OWED_FILE: &str = "reload-owed";
 /// most the names that were wanted a week ago plus a week's budget of new
 /// certificates; room for twice the budget leaves some to spare.
 const MAX_STATE_HOSTS: usize = MAX_AUTO_HTTPS_HOSTS + 2 * REQUEST_BUDGET;
+/// Most certificates the helper holds at a time, those of given-up hostnames
+/// that wait to be deleted included. A given-up name that is claimed again
+/// starts its week anew when it is given up again, so the week's budget alone
+/// does not bound how many wait. With this many, all of them and every
+/// wanted name fit into the state: a certificate the helper forgot would
+/// never be deleted.
+const MAX_OWN_CERTIFICATES: usize = MAX_STATE_HOSTS - MAX_AUTO_HTTPS_HOSTS;
 
 /// After a failed certificate request the name waits this long, and twice as
 /// long after every further failure in a row, up to [`MAX_FAILURE_BACKOFF`].
@@ -274,7 +281,14 @@ async fn pass(config: &SyncConfig, state_path: &Path, started: Instant) -> Resul
     let mut verdicts: BTreeMap<String, (HostState, String)> = BTreeMap::new();
     let mut serve = BTreeSet::new();
     let mut request = Vec::new();
-    let budget_left = REQUEST_BUDGET.saturating_sub(ledger.requests.len());
+    let held = wanted
+        .values()
+        .chain(retired.values())
+        .filter(|record| record.issued_here)
+        .count();
+    let budget_left = REQUEST_BUDGET
+        .saturating_sub(ledger.requests.len())
+        .min(MAX_OWN_CERTIFICATES.saturating_sub(held));
     for (host, decision) in decide_all(&wanted, &facts, &config.addresses, now, budget_left) {
         match decision {
             Decision::Conflict => {
@@ -465,10 +479,13 @@ async fn pass(config: &SyncConfig, state_path: &Path, started: Instant) -> Resul
             if delete_certificate(&host).await {
                 info!(%host, "deleted the certificate of a hostname nobody claims any more");
             } else {
+                // Certbot may only have been busy (renewing, say).
                 warn!(
                     %host,
-                    "cannot delete the certificate; remove it with `certbot delete --cert-name {host}`"
+                    "cannot delete the certificate; the next run tries again. By hand: \
+                     `certbot delete --cert-name {host}`"
                 );
+                retired.insert(host, record);
             }
         }
     }
@@ -511,7 +528,7 @@ async fn settle(
     let (mut accepted, added): (BTreeSet<String>, BTreeSet<String>) = serve
         .iter()
         .cloned()
-        .partition(|host| site_file.served_before(host));
+        .partition(|host| site_file.accepted_before(host));
     if added.is_empty()
         || !site_file
             .test(render(config, &accepted, &[]).as_deref())
@@ -876,9 +893,10 @@ impl Ledger {
     /// If they can, times that lie further in the future than makes sense
     /// are pulled back, so that what a clock that ran ahead left behind does
     /// not stay for ever, and requests older than the budget's window are
-    /// dropped. If they cannot, `state` is left exactly as it was saved: a
-    /// pass that runs while the clock is wrong must not write that clock into
-    /// everything the helper remembers.
+    /// dropped. If they cannot, `state` is left as it was saved: a pass that
+    /// runs while the clock is wrong must not write that clock into
+    /// everything the helper remembers. The one exception is what an earlier
+    /// pass wrote down during a hold before the clock moved forward.
     fn begin(state: &mut SyncState, now: u64) -> Self {
         let last_run = state.last_run;
         let disturbed = last_run != 0 && now.abs_diff(last_run) > LONG_PAUSE.as_secs();
@@ -888,6 +906,24 @@ impl Ledger {
             state.hold_until.min(now + AGE_HOLD.as_secs())
         };
         let holding = now < hold_until;
+        if disturbed && state.hold_until != 0 && now > last_run {
+            // The clock moved forward while it was not trusted. Whatever was
+            // written down since that hold began may have been timed by the
+            // clock as it was, and would look older now than it is: it counts
+            // from now. After a pause with a right clock that only errs on
+            // the late side.
+            let since = state.hold_until.saturating_sub(AGE_HOLD.as_secs());
+            let from_now = |at: &mut u64| {
+                if (since..now).contains(at) {
+                    *at = now;
+                }
+            };
+            for record in state.hosts.values_mut() {
+                record.retired_at.iter_mut().for_each(from_now);
+                record.last_failure.iter_mut().for_each(from_now);
+            }
+            state.requests.iter_mut().for_each(from_now);
+        }
         if !holding {
             let grace = CERTIFICATE_GRACE.as_secs();
             let window = BUDGET_WINDOW.as_secs();
@@ -1481,6 +1517,8 @@ struct SiteFile<'a> {
     stale: bool,
     /// The last content Nginx refused; it is not asked about it twice.
     refused: Option<Vec<u8>>,
+    /// Nginx could not read the file the pass found, which was taken away.
+    rebuilt: bool,
     /// Its text when the pass began, whatever became of the file since.
     at_start: String,
 }
@@ -1507,6 +1545,7 @@ impl<'a> SiteFile<'a> {
             certain: !stale,
             stale,
             refused: None,
+            rebuilt: false,
         })
     }
 
@@ -1524,6 +1563,13 @@ impl<'a> SiteFile<'a> {
     /// challenge server an earlier run left behind does not count.
     fn served_before(&self, host: &str) -> bool {
         self.at_start.contains(&certificate_marker(host))
+    }
+
+    /// Whether Nginx is known to accept the site of `host`: it served it when
+    /// the pass began. Not so when Nginx could not read the file the pass
+    /// found; any of its names may be the reason.
+    fn accepted_before(&self, host: &str) -> bool {
+        !self.rebuilt && self.served_before(host)
     }
 
     /// Takes what is on disk for the current content, after a program other
@@ -1712,6 +1758,7 @@ impl<'a> SiteFile<'a> {
                 self.running = None;
                 self.certain = false;
                 self.stale = true;
+                self.rebuilt = true;
                 Some(dump)
             }
             Err(_) => {
@@ -2360,6 +2407,65 @@ mod tests {
         // ... but never longer than a hold is, whatever was saved.
         let ledger = Ledger::begin(&mut remembered_at(NOW - 300, u64::MAX), NOW);
         assert_eq!(ledger.hold_until, NOW + hold);
+    }
+
+    #[test]
+    fn what_was_noted_during_a_hold_counts_from_now_once_the_clock_moved_forward() {
+        let hold = AGE_HOLD.as_secs();
+        let eight_days = 8 * 24 * 60 * 60;
+        // A hold began at `began` by the clock of that time. A pass in it
+        // noted a request, a failure and a name it gave up at `at`.
+        let noted = |began: u64, at: u64| SyncState {
+            version: STATE_VERSION,
+            hosts: [(
+                "dnd.friend.example".to_owned(),
+                HostRecord {
+                    last_claimed: began - 50,
+                    last_failure: Some(at),
+                    retired_at: Some(at),
+                    ..HostRecord::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            requests: vec![began - 100, at, at + eight_days + 5],
+            last_run: began + 10,
+            hold_until: began + hold,
+        };
+
+        // The clock was eight days behind then and is right now. What was
+        // noted would look eight days old; it counts from now instead. What
+        // is older than that hold, or ahead of the clock, is left alone.
+        let began = NOW - eight_days;
+        let mut state = noted(began, began + 20);
+        let ledger = Ledger::begin(&mut state, NOW);
+        assert!(ledger.disturbed && ledger.holding);
+        assert_eq!(state.requests, [began - 100, NOW, NOW + 25]);
+        assert_eq!(ledger.requests, state.requests);
+        assert_eq!(
+            state.hosts["dnd.friend.example"],
+            HostRecord {
+                last_claimed: began - 50,
+                last_failure: Some(NOW),
+                retired_at: Some(NOW),
+                ..HostRecord::default()
+            }
+        );
+
+        // A clock that moved back: what was noted lies ahead, which only
+        // makes it count for longer. Nothing is touched.
+        let before = noted(NOW + eight_days, NOW + eight_days + 20);
+        let mut state = before.clone();
+        assert!(Ledger::begin(&mut state, NOW).disturbed);
+        assert_eq!(state, before);
+        // Nor without a hold that was on: those times were not in doubt.
+        let before = SyncState {
+            hold_until: 0,
+            ..noted(began, began + 20)
+        };
+        let mut state = before.clone();
+        assert!(Ledger::begin(&mut state, NOW).disturbed);
+        assert_eq!(state, before);
     }
 
     #[test]

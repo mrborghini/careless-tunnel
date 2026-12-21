@@ -201,8 +201,9 @@ Rules worth knowing:
   were); then the new name waits and its dashboard says so. A failed
   certificate request is retried after fifteen minutes at the earliest, and
   after twice as long for every further failure in a row, up to six hours.
-  One pass requests at most five certificates, and at most 40 certificates
-  are obtained in any seven days (failed requests do not count). A name nobody
+  One pass requests at most five certificates, at most 40 certificates
+  are obtained in any seven days (failed requests do not count), and the
+  helper holds at most 80 certificates of its own at a time. A name nobody
   has claimed for 30 days loses its site. Its certificate, if the helper
   requested it, is deleted a week later; a name that comes back before that
   gets its site again without a new request. A connected owner counts as

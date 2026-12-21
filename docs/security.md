@@ -283,6 +283,11 @@ the only component of careless-tunnel that runs as root after installation,
   middle does not repeat it, and a certificate that turns up for it later is
   known to be the helper's own. That keeps a misbehaving token holder, a
   compromised relay, or a typo, away from Let's Encrypt's rate limits.
+- **The helper does not lose track of a certificate.** It holds at most 80
+  certificates of its own at a time, those of given-up names that wait out
+  their week included; with 80, new names wait until one has been deleted.
+  That is as many as it keeps a record of whatever names come and go. A
+  certificate Certbot could not delete is tried again on every run.
 - **Giving a name up does not cost its certificate at once.** A hostname that
   is pushed out of the list or not claimed for 30 days loses its site, but a
   certificate the helper requested is kept for another week and used again if
@@ -299,7 +304,8 @@ the only component of careless-tunnel that runs as root after installation,
   a name that was given up returns only for a new claim, and the times it has
   saved are left as they are. A pass that runs while the clock is wrong
   therefore cannot free the week's requests or shorten a certificate's week.
-  The helper's unit is ordered after `time-sync.target`.
+  What such a pass writes down itself counts from the moment the clock has
+  moved forward again. The helper's unit is ordered after `time-sync.target`.
 - **Nginx serves what the status says.** Before the helper touches its site
   file it leaves a note in its own directory, and removes it once Nginx has
   loaded the file. A run that is stopped in between (the installer does that
@@ -310,7 +316,9 @@ the only component of careless-tunnel that runs as root after installation,
   say) waits like a failed request while the rest are set up. The same goes
   for a name that has its certificate: when Nginx refuses the site file, the
   helper tries the new names one at a time on top of what Nginx serves and
-  leaves out the ones it refuses.
+  leaves out the ones it refuses. When Nginx cannot even read the file the
+  helper finds, every name is tried that way, so the ones Nginx takes are
+  served again by the end of the same run.
 - **The relay cannot keep root busy.** A run pauses for a few seconds before
   it ends, whether it worked or not, so rewriting the requests file starts at
   most one pass every few seconds, and a run starts no certificate request
