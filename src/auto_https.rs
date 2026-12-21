@@ -248,6 +248,21 @@ pub fn bounded_detail(detail: &str) -> String {
 /// anything that is not a regular file, or more than
 /// [`MAX_STATE_FILE_BYTES`].
 pub fn read_state_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    // Both files are replaced by renaming a new one into place, so the path
+    // can change between the look and the open. That is the writer at work,
+    // not an attack: look again a few times before giving up.
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match read_state_file_once(path) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && attempts < 4 => continue,
+            result => return result,
+        }
+    }
+}
+
+/// One attempt; `Interrupted` means the path was replaced while it was read.
+fn read_state_file_once(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let link = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -259,19 +274,22 @@ pub fn read_state_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
             format!("{} is not a regular file", path.display()),
         ));
     }
+    let replaced = || {
+        io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!("{} changed while it was being opened", path.display()),
+        )
+    };
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(replaced()),
         Err(error) => return Err(error),
     };
     let metadata = file.metadata()?;
-    // The path may have been swapped between the two looks; the opened file
-    // must be the regular file that was checked.
+    // The opened file must be the regular file that was checked, not
+    // something swapped in between the two looks.
     if !metadata.is_file() || !same_file(&link, &metadata) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} changed while it was being opened", path.display()),
-        ));
+        return Err(replaced());
     }
     if metadata.len() > MAX_STATE_FILE_BYTES {
         return Err(io::Error::new(
