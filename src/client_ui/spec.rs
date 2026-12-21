@@ -11,7 +11,7 @@ use crate::{
     cli::parse_mapping_specs,
     domain::{DomainRouteKind, DomainSpec},
     error::{Error, Result},
-    protocol::{PortProtocol, PortSpec, ServerInfo},
+    protocol::{HostState, PortProtocol, PortSpec, ServerInfo},
 };
 
 /// Longest declaration accepted from the dashboard or a config file.
@@ -121,7 +121,8 @@ impl OwnerSpec {
 
     /// What people type to reach this mapping, given the public server host
     /// and, once known, what the server said about itself: a TCP port behind
-    /// the server's HTTPS reverse proxy is reached through that proxy.
+    /// the server's HTTPS reverse proxy is reached through that proxy, and an
+    /// `http:` name the server sets up HTTPS for is reached over HTTPS.
     pub fn public_address(&self, public_host: &str, info: Option<&ServerInfo>) -> String {
         match self {
             Self::Tcp(port) => match info.and_then(|info| info.proxy_host(*port)) {
@@ -130,8 +131,29 @@ impl OwnerSpec {
             },
             Self::Udp(port) => format!("{public_host}:{port}"),
             Self::Domain { host, .. } | Self::Tls { host, .. } => format!("https://{host}"),
+            Self::Http { host, .. } if info.is_some_and(|info| info.auto_https_covers(host)) => {
+                format!("https://{host}")
+            }
             Self::Http { host, .. } => format!("http://{host}"),
         }
+    }
+
+    /// How far the server is with serving `https://<host>` for this mapping
+    /// by itself, with the detail it gave. `None` when it does not do that
+    /// for this mapping: only an `http:` name under one of its approved
+    /// domains qualifies. A name the server has not reported on yet counts as
+    /// pending, because the setup starts when the name is claimed.
+    pub fn https_setup<'a>(&self, info: &'a ServerInfo) -> Option<(HostState, &'a str)> {
+        let Self::Http { host, .. } = self else {
+            return None;
+        };
+        if !info.auto_https_covers(host) {
+            return None;
+        }
+        Some(match info.host_status(host) {
+            Some(status) => (status.state, status.detail.as_str()),
+            None => (HostState::Pending, ""),
+        })
     }
 
     /// Why the server cannot serve this mapping, judging by what it advertised.
@@ -144,6 +166,7 @@ impl OwnerSpec {
             Self::Http { .. } => (true, false),
             _ => (false, true),
         };
+        let automatic = !info.auto_https_domains.is_empty();
         if !info.http_enabled && !info.tls_enabled {
             return Some(
                 "This server does not share websites by domain name. Share the app's TCP port \
@@ -159,13 +182,32 @@ impl OwnerSpec {
             );
         }
         if needs_tls && !info.tls_enabled {
-            return Some(
+            // With automatic HTTPS the dashboard calls the `http:` kind by
+            // another name, and it is the one to use.
+            return Some(if automatic {
+                "This server takes care of HTTPS itself. Choose \"Website on your own domain \
+                 (automatic HTTPS)\" (http:), or share the app's TCP port."
+                    .into()
+            } else {
                 "This server only routes plain HTTP domains. Choose \"Website, plain HTTP \
                  only\" (http:), or share the app's TCP port."
-                    .into(),
-            );
+                    .into()
+            });
         }
-        if !info.domains.is_empty() && !info.domains.iter().any(|served| served == host) {
+        let served = info.domains.iter().any(|served| served == host);
+        if automatic && matches!(self, Self::Http { .. }) {
+            // The approved domains decide here, not the list of names the
+            // admin set up by hand (those still work as before).
+            if served || info.auto_https_covers(host) {
+                return None;
+            }
+            return Some(format!(
+                "This server only sets up names under: {}. {host} is not one of those, so the \
+                 server admin has to approve its domain first.",
+                info.auto_https_domains.join(", ")
+            ));
+        }
+        if !info.domains.is_empty() && !served {
             return Some(format!(
                 "This server does not serve {host}. It only serves: {}. A new name has to be set \
                  up by the server admin first; to share another app without one, use a TCP port.",
@@ -640,7 +682,7 @@ mod tests {
             http_enabled,
             tls_enabled,
             domains: domains.iter().map(|host| (*host).to_owned()).collect(),
-            proxies: Vec::new(),
+            ..ServerInfo::default()
         };
         let objection =
             |spec: &str, info: &ServerInfo| OwnerSpec::parse(spec).unwrap().server_objection(info);
@@ -679,5 +721,158 @@ mod tests {
                 && text.contains("dnd.example.com, play.example.com"),
             "{text}"
         );
+    }
+
+    /// A server behind its own HTTPS proxy: `http:` routes only, automatic
+    /// HTTPS under two approved domains, one name set up by hand.
+    fn automatic_info() -> ServerInfo {
+        ServerInfo {
+            http_enabled: true,
+            domains: vec!["invite.example.com".into()],
+            auto_https_domains: vec!["friend.example".into(), "example.org".into()],
+            ..ServerInfo::default()
+        }
+    }
+
+    #[test]
+    fn covered_http_names_are_shown_as_https() {
+        let info = automatic_info();
+        let address = |value: &str, info: Option<&ServerInfo>| {
+            OwnerSpec::parse(value)
+                .unwrap()
+                .public_address("tunnel.example.com", info)
+        };
+        assert_eq!(
+            address("http:dnd.friend.example:30000", Some(&info)),
+            "https://dnd.friend.example"
+        );
+        assert_eq!(
+            address("http:example.org:8080", Some(&info)),
+            "https://example.org"
+        );
+        // Not under an approved domain, a look-alike, and a server that has
+        // not described itself or does not do this: plain HTTP as before.
+        assert_eq!(
+            address("http:invite.example.com:8080", Some(&info)),
+            "http://invite.example.com"
+        );
+        assert_eq!(
+            address("http:notfriend.example:8080", Some(&info)),
+            "http://notfriend.example"
+        );
+        assert_eq!(
+            address("http:dnd.friend.example:30000", None),
+            "http://dnd.friend.example"
+        );
+        assert_eq!(
+            address(
+                "http:dnd.friend.example:30000",
+                Some(&ServerInfo::default())
+            ),
+            "http://dnd.friend.example"
+        );
+        // Raw ports are not touched by it.
+        assert_eq!(
+            address("tcp:30000", Some(&info)),
+            "tunnel.example.com:30000"
+        );
+    }
+
+    #[test]
+    fn https_setup_applies_to_covered_http_names_only() {
+        let mut info = automatic_info();
+        info.auto_https_hosts = vec![
+            crate::protocol::HostStatus {
+                host: "dnd.friend.example".into(),
+                state: HostState::Dns,
+                detail: "203.0.113.9".into(),
+            },
+            crate::protocol::HostStatus {
+                host: "other.example.net".into(),
+                state: HostState::Ready,
+                detail: String::new(),
+            },
+        ];
+        let setup = |value: &str| OwnerSpec::parse(value).unwrap().https_setup(&info);
+        assert_eq!(
+            setup("http:dnd.friend.example:30000"),
+            Some((HostState::Dns, "203.0.113.9"))
+        );
+        // Covered but not reported yet: the setup has only just started.
+        assert_eq!(
+            setup("http:new.friend.example:30000"),
+            Some((HostState::Pending, ""))
+        );
+        for unaffected in [
+            "http:invite.example.com:8080",
+            // Reported by the server, but not under an approved domain.
+            "http:other.example.net:8080",
+            "domain:dnd.friend.example:30000",
+            "tls:dnd.friend.example:30000",
+            "tcp:30000",
+            "udp:30000",
+        ] {
+            assert_eq!(setup(unaffected), None, "{unaffected}");
+        }
+        let plain = ServerInfo {
+            http_enabled: true,
+            ..ServerInfo::default()
+        };
+        assert_eq!(
+            OwnerSpec::parse("http:dnd.friend.example:30000")
+                .unwrap()
+                .https_setup(&plain),
+            None
+        );
+    }
+
+    #[test]
+    fn http_names_outside_the_approved_domains_are_refused() {
+        let objection =
+            |spec: &str, info: &ServerInfo| OwnerSpec::parse(spec).unwrap().server_objection(info);
+        let info = automatic_info();
+        for accepted in [
+            "http:dnd.friend.example:30000",
+            "http:friend.example:30000",
+            "http:a.b.example.org:30000",
+            // Set up by hand by the admin: still fine.
+            "http:invite.example.com:8080",
+            "tcp:30000",
+        ] {
+            assert_eq!(objection(accepted, &info), None, "{accepted}");
+        }
+        let text = objection("http:other.example.net:3000", &info).unwrap();
+        assert!(
+            text.contains("friend.example, example.org")
+                && text.contains("other.example.net")
+                && text.contains("server admin has to approve"),
+            "{text}"
+        );
+        // A name that merely ends in an approved domain is not under it.
+        assert!(objection("http:notfriend.example:3000", &info).is_some());
+
+        // `domain:` and `tls:` keep their own rules. This server has no TLS
+        // listener, and the hint names the option the form really shows.
+        for spec in ["domain:dnd.friend.example:1", "tls:dnd.friend.example:1"] {
+            let text = objection(spec, &info).unwrap();
+            assert!(text.contains("automatic HTTPS"), "{spec}: {text}");
+        }
+        let both = ServerInfo {
+            tls_enabled: true,
+            ..automatic_info()
+        };
+        assert_eq!(objection("tls:invite.example.com:1", &both), None);
+        let text = objection("domain:dnd.friend.example:1", &both).unwrap();
+        assert!(
+            text.contains("It only serves: invite.example.com"),
+            "{text}"
+        );
+
+        // Without approved domains nothing changes for `http:`.
+        let plain = ServerInfo {
+            http_enabled: true,
+            ..ServerInfo::default()
+        };
+        assert_eq!(objection("http:other.example.net:3000", &plain), None);
     }
 }

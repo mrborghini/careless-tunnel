@@ -9,6 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::{
+    auto_https::{AutoHttpsConfig, SyncConfig},
     client_ui::{self, ClientUiOptions},
     domain::{DomainRouteKind, DomainSpec, MAX_DOMAINS, normalize_host},
     error::{Error, Result},
@@ -19,7 +20,10 @@ use crate::{
         is_invite_id, normalize_invite_server, normalize_version, validate_embeddable_token,
         validate_repo, validate_ttl,
     },
-    protocol::{MAX_SERVER_PROXIES, PortProtocol, PortSpec, ProxiedPort, TriggerMode},
+    protocol::{
+        MAX_AUTO_HTTPS_ADDRESSES, MAX_AUTO_HTTPS_DOMAINS, MAX_SERVER_PROXIES, PortProtocol,
+        PortSpec, ProxiedPort, TriggerMode,
+    },
 };
 
 pub const TOKEN_ENV: &str = "CARELESS_TUNNEL_TOKEN";
@@ -78,6 +82,71 @@ pub enum Command {
     /// link (Linux, macOS and Windows) through the running server, or render an
     /// install script offline with --stdout/--out.
     Invite(InviteArgs),
+    /// Set up HTTPS for the hostnames owners claimed: request certificates and
+    /// write the Nginx sites. Run as root by the installer's systemd units on
+    /// a server started with --auto-https-domain; not meant to be run by hand.
+    AutoHttpsSync(AutoHttpsSyncArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AutoHttpsSyncArgs {
+    /// File the server writes the claimed hostnames to (its --auto-https-requests).
+    #[arg(long, value_name = "FILE")]
+    pub requests: PathBuf,
+
+    /// File to write each hostname's state to (the server's --auto-https-status).
+    /// Its directory must be writable by root only.
+    #[arg(long, value_name = "FILE")]
+    pub status: PathBuf,
+
+    /// Approved domain (repeatable): only hostnames equal to or below one are set up.
+    #[arg(long = "domain", value_name = "DOMAIN", required = true)]
+    pub domains: Vec<String>,
+
+    /// Public address of this server (repeatable): a hostname must resolve to
+    /// these and nothing else before a certificate is requested.
+    #[arg(long = "address", value_name = "IP", required = true)]
+    pub addresses: Vec<IpAddr>,
+
+    /// Loopback address of the server's --http-bind, which the sites forward to.
+    #[arg(long, value_name = "IP:PORT")]
+    pub upstream: SocketAddr,
+
+    /// Nginx file this command owns and rewrites.
+    #[arg(
+        long,
+        value_name = "FILE",
+        default_value = "/etc/nginx/conf.d/careless-tunnel-hosts.conf"
+    )]
+    pub nginx_conf: PathBuf,
+
+    /// `client_max_body_size` for every site, for example `256m`.
+    #[arg(long, value_name = "SIZE")]
+    pub body_limit: Option<String>,
+
+    /// Certbot's configuration directory.
+    #[arg(
+        long,
+        value_name = "DIR",
+        hide = true,
+        default_value = "/etc/letsencrypt"
+    )]
+    pub letsencrypt_dir: PathBuf,
+
+    /// Test hook: answer the DNS check for `<host>=<ip>[,<ip>...]` without a lookup.
+    #[arg(long = "resolve", value_name = "HOST=IP[,IP]", hide = true)]
+    pub resolve: Vec<String>,
+
+    /// Seconds a run pauses after each pass, before it looks at the requests
+    /// file once more. Bounds how often the server can make this command work.
+    #[arg(long, value_name = "SECONDS", default_value_t = 5, hide = true)]
+    pub min_interval: u64,
+
+    /// Seconds after which a run starts no further certificate request. With
+    /// one request of five minutes under way, a run still ends well within
+    /// the half hour the installer's unit allows it.
+    #[arg(long, value_name = "SECONDS", default_value_t = 900, hide = true)]
+    pub run_budget: u64,
 }
 
 #[derive(Debug, Args)]
@@ -109,6 +178,27 @@ pub struct ServeArgs {
     /// not proxy anything itself.
     #[arg(long = "https-proxy", value_name = "HOST:PORT")]
     pub https_proxies: Vec<String>,
+
+    /// Domain under which this server sets up HTTPS by itself for every
+    /// `http:` hostname an owner claims (repeatable): a hostname equal to or
+    /// below it gets a certificate and a site from `auto-https-sync`. Needs
+    /// --http-bind, --auto-https-requests and --auto-https-status.
+    #[arg(long = "auto-https-domain", value_name = "DOMAIN")]
+    pub auto_https_domains: Vec<String>,
+
+    /// Public address of this server (repeatable), told to owner dashboards
+    /// as the address a hostname's DNS record has to point at. Give the same
+    /// addresses as `auto-https-sync --address`.
+    #[arg(long = "auto-https-address", value_name = "IP")]
+    pub auto_https_addresses: Vec<IpAddr>,
+
+    /// File this server writes the claimed hostnames to, for `auto-https-sync`.
+    #[arg(long, value_name = "FILE")]
+    pub auto_https_requests: Option<PathBuf>,
+
+    /// File `auto-https-sync` writes each hostname's state to; read only.
+    #[arg(long, value_name = "FILE")]
+    pub auto_https_status: Option<PathBuf>,
 
     /// Loopback address for the status and invite admin API (`/status`,
     /// `/admin/invites`), for example `127.0.0.1:9001`. Admin requests are
@@ -329,6 +419,8 @@ pub struct ServerConfig {
     pub proxies: Vec<ProxiedPort>,
     /// Status/admin API and one-time install endpoint; disabled by default.
     pub admin: AdminConfig,
+    /// Automatic HTTPS for claimed `http:` hostnames (`--auto-https-domain`).
+    pub auto_https: Option<AutoHttpsConfig>,
 }
 
 pub enum ParsedCommand {
@@ -336,6 +428,7 @@ pub enum ParsedCommand {
     Monitor(MonitorConfig),
     Server(ServerConfig),
     Invite(InviteCommand),
+    AutoHttpsSync(SyncConfig),
     GenerateToken,
 }
 
@@ -360,7 +453,9 @@ impl Cli {
                 }
                 let admin = parse_admin_config(&args)?;
                 let (domains, proxies) = parse_advertised(&args)?;
+                let auto_https = parse_auto_https(&args)?;
                 Ok(ParsedCommand::Server(ServerConfig {
+                    auto_https,
                     domains,
                     proxies,
                     token: resolve_token(args.token.as_deref().map(normalize_serve_token))?,
@@ -369,6 +464,15 @@ impl Cli {
                     tls_bind: args.tls_bind,
                     admin,
                 }))
+            }
+            Some(Command::AutoHttpsSync(args)) => {
+                if !self.specs.is_empty() || self.server.is_some() || self.poweroff_after.is_some()
+                {
+                    return Err(Error::Cli(
+                        "owner options cannot be used with `auto-https-sync`".into(),
+                    ));
+                }
+                Ok(ParsedCommand::AutoHttpsSync(parse_sync_config(args)?))
             }
             Some(Command::Invite(args)) => {
                 if !self.specs.is_empty() || self.server.is_some() || self.poweroff_after.is_some()
@@ -473,6 +577,7 @@ impl Cli {
             Some(Command::Monitor(_)) => "monitor",
             Some(Command::GenerateToken) => "generate-token",
             Some(Command::Invite(_)) => "invite",
+            Some(Command::AutoHttpsSync(_)) => "auto-https-sync",
         };
         let flag = [
             (self.no_ui, "--no-ui"),
@@ -503,6 +608,186 @@ fn parse_duration(value: &str) -> std::result::Result<Duration, String> {
 }
 
 /// Validates the server's status/invite flags before anything is bound.
+/// Normalizes approved automatic HTTPS domains, dropping repeats.
+fn parse_auto_https_domains(flag: &str, raw: &[String]) -> Result<Vec<String>> {
+    let mut domains = Vec::new();
+    for value in raw {
+        let domain =
+            normalize_host(value).map_err(|error| Error::Cli(format!("{flag}: {error}")))?;
+        if !domains.contains(&domain) {
+            domains.push(domain);
+        }
+    }
+    if domains.len() > MAX_AUTO_HTTPS_DOMAINS {
+        return Err(Error::Cli(format!(
+            "at most {MAX_AUTO_HTTPS_DOMAINS} {flag} values may be given"
+        )));
+    }
+    Ok(domains)
+}
+
+/// A state file path must be absolute: both programs run as services with no
+/// meaningful working directory.
+fn absolute_path(flag: &str, path: PathBuf) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(Error::Cli(format!("{flag} must be an absolute path")));
+    }
+    if path.file_name().is_none() {
+        return Err(Error::Cli(format!("{flag} must name a file")));
+    }
+    Ok(path)
+}
+
+/// Drops repeated addresses and refuses ones that cannot be a server's public
+/// address.
+fn public_addresses(flag: &str, raw: &[IpAddr]) -> Result<Vec<IpAddr>> {
+    let mut addresses = Vec::new();
+    for address in raw {
+        let address = address.to_canonical();
+        let unreachable = match address {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
+            IpAddr::V6(v6) => v6.is_unicast_link_local(),
+        };
+        if address.is_unspecified()
+            || address.is_loopback()
+            || address.is_multicast()
+            || unreachable
+        {
+            return Err(Error::Cli(format!(
+                "{flag} {address} is not a public address of this server"
+            )));
+        }
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    Ok(addresses)
+}
+
+/// Validates `serve`'s automatic HTTPS flags: all three or none, and only
+/// with the HTTP listener the sites forward to.
+fn parse_auto_https(args: &ServeArgs) -> Result<Option<AutoHttpsConfig>> {
+    let given = [
+        !args.auto_https_domains.is_empty(),
+        args.auto_https_requests.is_some(),
+        args.auto_https_status.is_some(),
+    ];
+    if given == [false; 3] {
+        if !args.auto_https_addresses.is_empty() {
+            return Err(Error::Cli(
+                "--auto-https-address requires --auto-https-domain".into(),
+            ));
+        }
+        return Ok(None);
+    }
+    let (Some(requests), Some(status), true) = (
+        args.auto_https_requests.clone(),
+        args.auto_https_status.clone(),
+        given[0],
+    ) else {
+        return Err(Error::Cli(
+            "--auto-https-domain, --auto-https-requests and --auto-https-status must be given \
+             together"
+                .into(),
+        ));
+    };
+    let Some(http_bind) = args.http_bind else {
+        return Err(Error::Cli(
+            "--auto-https-domain requires --http-bind: the HTTPS sites forward to that listener"
+                .into(),
+        ));
+    };
+    // A public listener would serve the same hostnames without TLS, next to
+    // the HTTPS sites that are meant to be the only way in.
+    if !http_bind.ip().is_loopback() {
+        return Err(Error::Cli(
+            "--http-bind must be a loopback address with --auto-https-domain: only the HTTPS \
+             sites may reach that listener"
+                .into(),
+        ));
+    }
+    let requests_path = absolute_path("--auto-https-requests", requests)?;
+    let status_path = absolute_path("--auto-https-status", status)?;
+    if requests_path == status_path {
+        return Err(Error::Cli(
+            "--auto-https-requests and --auto-https-status must be different files".into(),
+        ));
+    }
+    let addresses = public_addresses("--auto-https-address", &args.auto_https_addresses)?;
+    if addresses.len() > MAX_AUTO_HTTPS_ADDRESSES {
+        return Err(Error::Cli(format!(
+            "at most {MAX_AUTO_HTTPS_ADDRESSES} --auto-https-address values may be given"
+        )));
+    }
+    Ok(Some(AutoHttpsConfig {
+        domains: parse_auto_https_domains("--auto-https-domain", &args.auto_https_domains)?,
+        addresses,
+        requests_path,
+        status_path,
+    }))
+}
+
+/// Validates the root helper's arguments before it touches anything.
+fn parse_sync_config(args: AutoHttpsSyncArgs) -> Result<SyncConfig> {
+    let domains = parse_auto_https_domains("--domain", &args.domains)?;
+    if !args.upstream.ip().is_loopback() || args.upstream.port() == 0 {
+        return Err(Error::Cli(
+            "--upstream must be a loopback address with a port (the server's --http-bind)".into(),
+        ));
+    }
+    let addresses = public_addresses("--address", &args.addresses)?;
+    if let Some(limit) = &args.body_limit {
+        let digits = limit.trim_end_matches(['k', 'K', 'm', 'M', 'g', 'G']);
+        let unit = limit.len() - digits.len();
+        if digits.is_empty()
+            || digits.len() > 9
+            || unit > 1
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(Error::Cli(
+                "--body-limit must be a size such as 256m (digits and an optional k, m or g)"
+                    .into(),
+            ));
+        }
+    }
+    let mut resolve_overrides = Vec::new();
+    for raw in &args.resolve {
+        let invalid = || {
+            Error::Cli(format!(
+                "--resolve must be <host>=<ip>[,<ip>...], got `{raw}`"
+            ))
+        };
+        let (host, list) = raw.split_once('=').ok_or_else(invalid)?;
+        let host = normalize_host(host).map_err(|_| invalid())?;
+        let mut ips = Vec::new();
+        for ip in list.split(',').filter(|ip| !ip.is_empty()) {
+            ips.push(ip.parse::<IpAddr>().map_err(|_| invalid())?);
+        }
+        resolve_overrides.push((host, ips));
+    }
+    let requests_path = absolute_path("--requests", args.requests)?;
+    let status_path = absolute_path("--status", args.status)?;
+    let nginx_conf = absolute_path("--nginx-conf", args.nginx_conf)?;
+    if requests_path == status_path || nginx_conf == requests_path || nginx_conf == status_path {
+        return Err(Error::Cli(
+            "--requests, --status and --nginx-conf must be different files".into(),
+        ));
+    }
+    Ok(SyncConfig {
+        requests_path,
+        status_path,
+        domains,
+        addresses,
+        upstream: args.upstream,
+        nginx_conf,
+        body_limit: args.body_limit,
+        letsencrypt_dir: absolute_path("--letsencrypt-dir", args.letsencrypt_dir)?,
+        resolve_overrides,
+        min_interval: Duration::from_secs(args.min_interval.min(60)),
+        run_budget: Duration::from_secs(args.run_budget.min(900)),
+    })
+}
+
 /// Validates what `serve` advertises to clients: `--domain` hostnames and
 /// `--https-proxy <host>:<port>` pairs.
 fn parse_advertised(args: &ServeArgs) -> Result<(Vec<String>, Vec<ProxiedPort>)> {

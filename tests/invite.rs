@@ -66,6 +66,7 @@ async fn start(admin: AdminConfig) -> RunningServer {
         http_bind: None,
         tls_bind: None,
         admin,
+        auto_https: None,
     })
     .await
     .unwrap()
@@ -702,6 +703,7 @@ async fn unsafe_server_configurations_are_refused_at_startup() {
         http_bind: None,
         tls_bind: None,
         admin,
+        auto_https: None,
     };
     let public = start_server(config(
         AdminConfig {

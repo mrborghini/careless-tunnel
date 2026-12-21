@@ -568,3 +568,67 @@ input[aria-invalid="true"] {
   font-size: 0.9rem;
   color: var(--bad, #e5534b);
 }
+
+/* Automatic HTTPS: progress and problems on a service card, steps in the form */
+
+.card.service.has-warning {
+  border-color: var(--warn, #d9a441);
+}
+
+.service-setup {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin: 0.25rem 0 0.5rem;
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.service-setup.is-pending {
+  color: var(--info, #79c0ff);
+}
+
+.service-setup.is-pending::before {
+  content: "";
+  flex: none;
+  width: 0.85rem;
+  height: 0.85rem;
+  margin-top: 0.25rem;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  animation: setup-spin 1s linear infinite;
+}
+
+.service-setup.is-problem {
+  color: var(--warn, #d9a441);
+}
+
+@keyframes setup-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .service-setup.is-pending::before {
+    animation: none;
+  }
+}
+
+.address.not-ready code {
+  color: var(--muted, #9198a1);
+  border-style: dashed;
+}
+
+.steps {
+  margin: 0;
+  padding-left: 1.3rem;
+  max-width: 40rem;
+  color: var(--muted, #9198a1);
+  font-size: 0.85rem;
+}
+
+.steps li + li {
+  margin-top: 0.2rem;
+}

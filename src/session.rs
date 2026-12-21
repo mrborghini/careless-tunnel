@@ -156,6 +156,18 @@ pub async fn connect_client(
 /// with no mappings, answered by a signed acknowledgement that carries the
 /// [`ServerInfo`]. Needs a server that speaks Init version 3.
 pub async fn fetch_server_info(server: &str, token: &SecretString) -> Result<ServerInfo> {
+    fetch_server_info_and_address(server, token)
+        .await
+        .map(|(info, _)| info)
+}
+
+/// [`fetch_server_info`], together with the address the server answered at.
+/// A dashboard that has never held a session learns from it where a DNS
+/// record for this server has to point.
+pub async fn fetch_server_info_and_address(
+    server: &str,
+    token: &SecretString,
+) -> Result<(ServerInfo, SocketAddr)> {
     let mut last_error = None;
     for address in resolve(server).await? {
         match handshake(
@@ -174,9 +186,10 @@ pub async fn fetch_server_info(server: &str, token: &SecretString) -> Result<Ser
                     .close(0_u32.into(), b"server info received");
                 // Let the close reach the server so it frees the handshake slot.
                 let _ = timeout(Duration::from_secs(1), handshake.endpoint.wait_idle()).await;
-                return handshake.ack.server_info.ok_or_else(|| {
+                let info = handshake.ack.server_info.ok_or_else(|| {
                     Error::Protocol("handshake acknowledgement has no server info".into())
-                });
+                })?;
+                return Ok((info, address));
             }
             Err(error) => last_error = Some(error),
         }
@@ -435,9 +448,10 @@ pub async fn reject_server_hello(
     Ok(())
 }
 
-/// A version 2 client cannot parse the info block, so it gets none.
+/// The info block in the layout the client's Init version can parse: none for
+/// version 2, and no automatic HTTPS details for version 3.
 fn info_for(init: &InitFrame, server_info: &ServerInfo) -> Option<ServerInfo> {
-    (init.version >= INIT_VERSION).then(|| server_info.clone())
+    server_info.for_init_version(init.version)
 }
 
 /// Answers an Init that has no mappings: a signed acknowledgement carrying the
@@ -449,6 +463,7 @@ pub async fn answer_info_request(
     deadline: Instant,
 ) -> Result<()> {
     let mut ack = HandshakeAck {
+        init_version: hello.init.version,
         server_nonce: [0; 12],
         mappings: Vec::new(),
         domain_mappings: Vec::new(),
@@ -481,6 +496,7 @@ pub async fn accept_server_hello(
     deadline: Instant,
 ) -> Result<ServerSession> {
     let mut ack = HandshakeAck {
+        init_version: hello.init.version,
         server_nonce: [0; 12],
         mappings,
         domain_mappings,
@@ -594,6 +610,7 @@ mod tests {
 
     fn faithful_ack(ports: &[PortSpec], domains: &[DomainSpec]) -> HandshakeAck {
         HandshakeAck {
+            init_version: crate::protocol::INIT_VERSION_LEGACY,
             server_nonce: [1; 12],
             mappings: ports
                 .iter()

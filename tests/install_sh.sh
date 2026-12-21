@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Hermetic tests for install.sh. Every system tool the installer may touch
-# (systemctl, useradd, userdel, ufw, caddy, nginx, certbot, id, chown) is
+# (systemctl, useradd, userdel, ufw, caddy, nginx, certbot, id, chown, ip) is
 # mocked, and all writes happen below CARELESS_INSTALL_ROOT inside a temporary
 # directory. Runs with macOS /bin/bash 3.2 and Linux bash 5, bsdtar and GNU tar.
 
@@ -117,14 +117,50 @@ done
 
 # Restarting the owner reports the dashboard like the real owner does, when a
 # test asks for it with CARELESS_TEST_DASHBOARD_URL (a URL or `headless`).
+# CARELESS_TEST_SYSTEMCTL_FAIL makes the one call with exactly these arguments fail.
+# With CARELESS_TEST_HELPER_BUSY=<n> the automatic HTTPS helper is in the
+# middle of a run the first <n> times its state is asked for, the last of
+# them winding down.
 cat > "${MOCK_SRC}/systemctl" <<'EOF'
 #!/usr/bin/env bash
 printf 'systemctl %s\n' "$*" >> "${CARELESS_TEST_LOG}"
+if [[ "$*" == "is-active careless-tunnel-auto-https.service" ]]; then
+  asked="$(grep -cxF -- "systemctl $*" "${CARELESS_TEST_LOG}")"
+  if (( asked < ${CARELESS_TEST_HELPER_BUSY:-0} )); then
+    echo activating
+  elif (( asked == ${CARELESS_TEST_HELPER_BUSY:-0} )); then
+    echo deactivating
+  else
+    echo inactive
+  fi
+  exit 3
+fi
 if [[ "$*" == "restart careless-tunnel-owner" && -n "${CARELESS_TEST_DASHBOARD_URL:-}" ]]; then
   mkdir -p "${CARELESS_INSTALL_ROOT}/var/lib/careless-tunnel"
   printf '%s\n' "${CARELESS_TEST_DASHBOARD_URL}" > "${CARELESS_INSTALL_ROOT}/var/lib/careless-tunnel/dashboard.url"
 fi
+if [[ -n "${CARELESS_TEST_SYSTEMCTL_FAIL:-}" && "$*" == "${CARELESS_TEST_SYSTEMCTL_FAIL}" ]]; then
+  exit 1
+fi
 exit 0
+EOF
+
+# `ip -4|-6 route get <probe>` answers like iproute2 with the source address a
+# test sets (CARELESS_TEST_IP4_SRC / CARELESS_TEST_IP6_SRC), or reports that
+# there is no route.
+cat > "${MOCK_SRC}/ip" <<'EOF'
+#!/usr/bin/env bash
+printf 'ip %s\n' "$*" >> "${CARELESS_TEST_LOG}"
+src=""
+case "$*" in
+  "-4 route get "*) src="${CARELESS_TEST_IP4_SRC:-}" ;;
+  "-6 route get "*) src="${CARELESS_TEST_IP6_SRC:-}" ;;
+esac
+if [[ -z "${src}" ]]; then
+  printf 'RTNETLINK answers: Network is unreachable\n' >&2
+  exit 2
+fi
+printf '%s via 198.51.100.1 dev eth0 src %s uid 0 \n    cache \n' "$4" "${src}"
 EOF
 
 cat > "${MOCK_SRC}/caddy" <<'EOF'
@@ -202,6 +238,21 @@ make_mock_dir "${MOCK_NGINX}" systemctl useradd userdel ufw id nginx certbot
 make_mock_dir "${MOCK_NGINX_NO_CERTBOT}" systemctl useradd userdel ufw id nginx
 MOCK_CHOWN="${WORK_DIR}/mock-chown"
 make_mock_dir "${MOCK_CHOWN}" systemctl useradd userdel ufw id chown
+# Automatic HTTPS: Nginx + Certbot plus `ip` for the public address; variants
+# with Caddy installed as well, without Nginx, without Certbot, and with
+# Certbot as a snap (a symlink to the `snap` launcher, like /snap/bin/certbot).
+MOCK_AUTO="${WORK_DIR}/mock-auto"
+MOCK_AUTO_CADDY="${WORK_DIR}/mock-auto-caddy"
+MOCK_AUTO_NO_NGINX="${WORK_DIR}/mock-auto-no-nginx"
+MOCK_AUTO_NO_CERTBOT="${WORK_DIR}/mock-auto-no-certbot"
+MOCK_AUTO_SNAP="${WORK_DIR}/mock-auto-snap"
+make_mock_dir "${MOCK_AUTO}" systemctl useradd userdel ufw id chown ip nginx certbot
+make_mock_dir "${MOCK_AUTO_CADDY}" systemctl useradd userdel ufw id ip nginx certbot caddy
+make_mock_dir "${MOCK_AUTO_NO_NGINX}" systemctl useradd userdel ufw id ip
+make_mock_dir "${MOCK_AUTO_NO_CERTBOT}" systemctl useradd userdel ufw id ip nginx
+make_mock_dir "${MOCK_AUTO_SNAP}" systemctl useradd userdel ufw id ip nginx
+cp "${MOCK_SRC}/certbot" "${MOCK_AUTO_SNAP}/snap"
+ln -s snap "${MOCK_AUTO_SNAP}/certbot"
 
 # ---------------------------------------------------------------------------
 # Release fixtures
@@ -216,9 +267,13 @@ make_stage() {
   mkdir -p "${stage_root}/${pkg}"
   cat > "${stage_root}/${pkg}/careless-tunnel" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "serve" && "${2:-}" == "--help" && -n "${FAKE_SERVE_ADVERTISES:-}" ]]; then
+if [[ "${1:-}" == "serve" && "${2:-}" == "--help" && -n "${FAKE_SERVE_ADVERTISES:-}${FAKE_SERVE_AUTO_HTTPS:-}" ]]; then
   # A release after v0.3.0: `serve` can advertise domains and proxied ports.
   printf -- '      --domain <HOST>\n      --https-proxy <HOST:PORT>\n'
+  if [[ -n "${FAKE_SERVE_AUTO_HTTPS:-}" ]]; then
+    # v0.4.0 and newer: automatic HTTPS for claimed hostnames.
+    printf -- '      --auto-https-domain <DOMAIN>\n      --auto-https-address <IP>\n      --auto-https-requests <FILE>\n      --auto-https-status <FILE>\n'
+  fi
   exit 0
 fi
 if [[ "${1:-}" == "generate-token" ]]; then
@@ -1334,5 +1389,499 @@ chmod 0755 "${FAILING_MOCK}/systemctl"
 run_install "${ROOT13F}" "${RELEASE_DIR}" "${FAILING_MOCK}" --role server --uninstall
 expect_failure "failed systemctl disable is reported"
 assert_exists "${ROOT13F}/etc/systemd/system/careless-tunnel-server.service" "unit kept when it could not be stopped"
+
+# ---------------------------------------------------------------------------
+printf 'Test 14: --auto-https installs the relay flags, the root helper and its units\n'
+ROOT14="${WORK_DIR}/root14"
+UNITS14="${ROOT14}/etc/systemd/system"
+REQUESTS_PATH="/var/lib/careless-tunnel-server/auto-https-requests.json"
+STATUS_PATH="/var/lib/careless-tunnel-auto-https/status.json"
+HOSTS_CONF14="${ROOT14}/etc/nginx/conf.d/careless-tunnel-hosts.conf"
+RUN_ENV=(FAKE_SERVE_AUTO_HTTPS=1 CARELESS_TEST_IP4_SRC=203.0.113.10 CARELESS_SKIP_CHOWN=0)
+run_install "${ROOT14}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server \
+  --auto-https Example.COM. --auto-https apps.example.org --auto-https example.com --proxy-body-limit 256m --ufw
+expect_success "automatic HTTPS install succeeds"
+LOG14="$(cat "${MOCK_LOG}")"
+
+UNIT14="$(cat "${UNITS14}/careless-tunnel-server.service")"
+assert_contains "${UNIT14}" "ExecStart=/usr/local/bin/careless-tunnel serve --bind 0.0.0.0:9000 --http-bind 127.0.0.1:9080 --auto-https-domain example.com --auto-https-domain apps.example.org --auto-https-requests ${REQUESTS_PATH} --auto-https-status ${STATUS_PATH} --auto-https-address 203.0.113.10"$'\n' \
+  "server unit: loopback HTTP listener, normalized approved domains (once each), requests and status files, detected public address"
+assert_contains "${UNIT14}" $'ProtectSystem=strict\nStateDirectory=careless-tunnel-server\nStateDirectoryMode=0700\n' "server unit gets its one writable path as a 0700 StateDirectory"
+assert_not_contains "${UNIT14}" "--tls-bind" "automatic HTTPS adds no native TLS listener"
+assert_not_contains "${UNIT14}" "CAP_NET_BIND_SERVICE" "the loopback HTTP listener needs no low-port capability"
+assert_not_contains "${UNIT14}" "--invite-bind" "automatic HTTPS alone enables no invite endpoint"
+
+HELPER14="$(cat "${UNITS14}/careless-tunnel-auto-https.service")"
+assert_contains "${HELPER14}" $'\n'"ExecStart=/usr/local/bin/careless-tunnel auto-https-sync --requests ${REQUESTS_PATH} --status ${STATUS_PATH} --domain example.com --domain apps.example.org --address 203.0.113.10 --upstream 127.0.0.1:9080 --body-limit 256m"$'\n' \
+  "helper ExecStart: files, its own copy of the domains, the detected address, the upstream and the body limit"
+assert_contains "${HELPER14}" "Type=oneshot" "helper is a oneshot service"
+assert_not_contains "${HELPER14}" "User=" "helper runs as root"
+assert_contains "${HELPER14}" $'\n'"After=network-online.target nginx.service time-sync.target"$'\n' "helper is ordered after the network, Nginx and a clock that is set"
+assert_contains "${HELPER14}" "StartLimitIntervalSec=0" "a burst of claims cannot trip the start limit (which would stop the path unit)"
+assert_contains "${HELPER14}" $'ProtectHome=true\nPrivateTmp=true' "helper has the modest sandboxing"
+assert_not_contains "${HELPER14}" "ProtectSystem" "helper may write Certbot's and Nginx's files"
+assert_not_contains "${HELPER14}" "Environment=" "helper keeps systemd's default PATH"
+assert_contains "${HELPER14}" "TimeoutStartSec=30min" "a stuck helper run is stopped after 30 minutes, longer than a run takes by itself"
+assert_not_contains "${HELPER14}" "[Install]" "helper is only started by its path unit, its timer and the installer"
+PATH14="$(cat "${UNITS14}/careless-tunnel-auto-https.path")"
+assert_contains "${PATH14}" "PathChanged=${REQUESTS_PATH}" "path unit watches the requests file (replaced by rename)"
+assert_contains "${PATH14}" "Unit=careless-tunnel-auto-https.service" "path unit starts the helper"
+assert_contains "${PATH14}" "WantedBy=paths.target" "path unit is installable"
+TIMER14="$(cat "${UNITS14}/careless-tunnel-auto-https.timer")"
+assert_contains "${TIMER14}" $'OnBootSec=2min\nOnUnitActiveSec=5min\nUnit=careless-tunnel-auto-https.service' "timer retries every five minutes"
+assert_contains "${TIMER14}" "WantedBy=timers.target" "timer is installable"
+for unit14 in service path timer; do
+  assert_eq "$(file_mode "${UNITS14}/careless-tunnel-auto-https.${unit14}")" "644" "auto-https ${unit14} unit is 0644"
+done
+
+assert_eq "$(file_mode "${ROOT14}/var/lib/careless-tunnel-auto-https")" "755" "helper state directory is 0755"
+assert_contains "${LOG14}" "chown -h root:root ${ROOT14}/var/lib/careless-tunnel-auto-https" "helper state directory is owned by root"
+assert_absent "${ROOT14}/var/lib/careless-tunnel-server" "the server's state directory is left to systemd (StateDirectory=)"
+assert_absent "${HOSTS_CONF14}" "the installer never writes the helper's Nginx file"
+assert_absent "${ROOT14}/etc/nginx/conf.d/careless-tunnel.conf" "no proxy site without --https-proxy"
+assert_not_contains "${LOG14}" "certbot" "the installer requests no certificate for automatic HTTPS"
+
+assert_contains "${LOG14}" "ip -4 route get 1.1.1.1" "public IPv4 address detected from the default route"
+assert_contains "${LOG14}" "ip -6 route get 2606:4700:4700::1111" "public IPv6 address looked up as well"
+for call14 in "enable careless-tunnel-auto-https.path" "restart careless-tunnel-auto-https.path" \
+  "enable careless-tunnel-auto-https.timer" "restart careless-tunnel-auto-https.timer" \
+  "start careless-tunnel-auto-https.service"; do
+  assert_eq "$(grep -cxF -- "systemctl ${call14}" "${MOCK_LOG}")" "1" "systemctl ${call14} runs once"
+done
+assert_not_contains "${LOG14}" "systemctl stop careless-tunnel-auto-https" "a first install has nothing to pause"
+RELOAD14="$(line_of "systemctl daemon-reload" "${MOCK_LOG}")"
+SERVER14="$(line_of "systemctl restart careless-tunnel-server" "${MOCK_LOG}")"
+UFW14="$(line_of "ufw allow 443/tcp" "${MOCK_LOG}")"
+ENABLE14="$(line_of "systemctl enable careless-tunnel-auto-https.path" "${MOCK_LOG}")"
+RUN14="$(line_of "systemctl start careless-tunnel-auto-https.service" "${MOCK_LOG}")"
+if (( RELOAD14 > 0 && SERVER14 > RELOAD14 && UFW14 > SERVER14 && ENABLE14 > UFW14 && RUN14 > ENABLE14 )); then
+  pass "daemon-reload, server restart, firewall, then the units and one helper run"
+else
+  cat "${MOCK_LOG}" >&2
+  fail "unexpected order (${RELOAD14}, ${SERVER14}, ${UFW14}, ${ENABLE14}, ${RUN14})"
+fi
+assert_contains "${LOG14}" "ufw allow 80/tcp" "automatic HTTPS opens 80/tcp (ACME and redirects)"
+assert_contains "${LOG14}" "ufw allow 9000/udp" "the QUIC port is still opened"
+assert_not_contains "${LOG14}" "9080" "the loopback HTTP listener gets no firewall rule"
+
+assert_contains "${OUT}" "Automatic HTTPS is on for: example.com, apps.example.org" "summary names the approved domains"
+assert_contains "${OUT}" "Owners can now add any hostname under one of those domains (for example app.example.com) in their" "summary says what owners can do now"
+assert_contains "${OUT}" "dashboard, after pointing an A record at 203.0.113.10 for that hostname." "summary names the record and the public address"
+assert_contains "${OUT}" "--expose \"http:app.example.com:30000 tcp:25565\"" "owner example uses a hostname under the approved domain"
+assert_contains "${OUT}" "sudo journalctl -u careless-tunnel-auto-https -n 50" "summary points at the helper's journal"
+assert_not_contains "${OUT}" "careless-tunnel invite" "no invite one-liner without an invite URL"
+assert_not_contains "${ERR}" "WARNING" "a clean automatic HTTPS install prints no warning"
+
+printf 'Test 14a: Re-run next to --https-proxy; explicit addresses; body limit in the proxy sites\n'
+SNAP14="${WORK_DIR}/nginx-snapshots-14"
+RUN_ENV=(FAKE_SERVE_AUTO_HTTPS=1 CARELESS_TEST_NGINX_SNAPSHOTS="${SNAP14}")
+run_install "${ROOT14}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --auto-https example.com \
+  --public-address 198.51.100.7 --public-address 2001:DB8::7 --public-address 198.51.100.7 \
+  --https-proxy dnd.example.com:30000 --proxy-body-limit 1g
+expect_success "automatic HTTPS re-run with a proxy site succeeds"
+LOG14A="$(cat "${MOCK_LOG}")"
+assert_not_contains "${LOG14A}" "ip -" "--public-address skips the detection"
+assert_contains "$(cat "${UNITS14}/careless-tunnel-auto-https.service")" \
+  "--domain example.com --address 198.51.100.7 --address 2001:db8::7 --upstream 127.0.0.1:9080 --body-limit 1g"$'\n' \
+  "helper gets the given addresses (once each, lower case) and the new body limit"
+assert_contains "$(cat "${UNITS14}/careless-tunnel-server.service")" \
+  "--invite-public-url https://dnd.example.com --https-proxy dnd.example.com:30000 --auto-https-domain example.com --auto-https-requests" \
+  "server unit carries the proxy, invite and automatic HTTPS flags together"
+assert_contains "$(cat "${UNITS14}/careless-tunnel-server.service")" \
+  "--auto-https-status ${STATUS_PATH} --auto-https-address 198.51.100.7 --auto-https-address 2001:db8::7"$'\n' \
+  "server unit advertises the same public addresses the helper checks against"
+PAUSE_TIMER14="$(line_of "systemctl stop careless-tunnel-auto-https.timer" "${MOCK_LOG}")"
+PAUSE_PATH14="$(line_of "systemctl stop careless-tunnel-auto-https.path" "${MOCK_LOG}")"
+SERVER14A="$(line_of "systemctl restart careless-tunnel-server" "${MOCK_LOG}")"
+CERTBOT14A="$(line_of "certbot certonly --nginx" "${MOCK_LOG}")"
+RESUME14A="$(line_of "systemctl restart careless-tunnel-auto-https.path" "${MOCK_LOG}")"
+RUN14A="$(line_of "systemctl start careless-tunnel-auto-https.service" "${MOCK_LOG}")"
+if (( PAUSE_TIMER14 > 0 && PAUSE_PATH14 > 0 && SERVER14A > PAUSE_PATH14 && SERVER14A > PAUSE_TIMER14 \
+  && CERTBOT14A > SERVER14A && RESUME14A > CERTBOT14A && RUN14A > RESUME14A )); then
+  pass "a re-run pauses the path unit and the timer until the installer's own Certbot/Nginx work is done"
+else
+  cat "${MOCK_LOG}" >&2
+  fail "unexpected order (${PAUSE_TIMER14}, ${PAUSE_PATH14}, ${SERVER14A}, ${CERTBOT14A}, ${RESUME14A}, ${RUN14A})"
+fi
+assert_not_contains "${LOG14A}" "systemctl start careless-tunnel-auto-https.path" "a finished install leaves nothing for the exit trap to resume"
+NGINX14="$(cat "${ROOT14}/etc/nginx/conf.d/careless-tunnel.conf")"
+assert_contains "${NGINX14}" $'        proxy_pass http://127.0.0.1:30000;\n        client_max_body_size 1g;\n        proxy_http_version 1.1;' \
+  "--proxy-body-limit lands in location / of the proxy site"
+assert_contains "${NGINX14}" "client_max_body_size 4k;" "the invite endpoints keep their own small cap"
+assert_eq "$(grep -c 'client_max_body_size 1g;' "${ROOT14}/etc/nginx/conf.d/careless-tunnel.conf")" "1" "one proxy site, one body limit"
+assert_not_contains "$(cat "${SNAP14}/1.conf")" "client_max_body_size 1g;" "the HTTP-only bootstrap site proxies nothing and needs no limit"
+assert_contains "${OUT}" "dashboard, after pointing an A record at 198.51.100.7 for that hostname." "summary asks for the A record on a server with both address families"
+assert_contains "${OUT}" "Owners can now add any hostname under that domain (for example app.example.com)" "summary for one approved domain"
+assert_contains "${OUT}" "automatic HTTPS (nginx) for hostnames under example.com" "routing note mentions automatic HTTPS"
+
+RUN_ENV=(FAKE_SERVE_AUTO_HTTPS=1)
+run_install "${ROOT14}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --auto-https example.com \
+  --public-address 198.51.100.7 --https-proxy dnd.example.com:30000
+expect_success "re-run without --proxy-body-limit succeeds"
+assert_eq "$(grep -c 'client_max_body_size' "${ROOT14}/etc/nginx/conf.d/careless-tunnel.conf")" "1" "without --proxy-body-limit only the invite cap remains"
+assert_not_contains "$(cat "${UNITS14}/careless-tunnel-auto-https.service")" "--body-limit" "without --proxy-body-limit the helper gets none"
+
+printf 'Test 14b: A failing first helper run is a warning; a failed install resumes the paused units\n'
+RUN_ENV=(FAKE_SERVE_AUTO_HTTPS=1 CARELESS_TEST_SYSTEMCTL_FAIL="start careless-tunnel-auto-https.service")
+run_install "${ROOT14}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --auto-https example.com --public-address 198.51.100.7
+expect_success "install succeeds although the first helper run failed"
+assert_contains "${ERR}" "The first automatic HTTPS run failed (check: journalctl -u careless-tunnel-auto-https -n 50)" "failed first run is a warning with a pointer"
+assert_contains "${OUT}" "careless-tunnel server is installed and running!" "the success banner is still printed"
+assert_contains "${ERR}" "careless-tunnel.conf from an earlier --https-proxy run is still in place" "leftover proxy sites that would conflict are called out"
+
+RUN_ENV=(FAKE_SERVE_AUTO_HTTPS=1 CARELESS_TEST_CERTBOT_RC=1)
+run_install "${ROOT14}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --auto-https example.com --public-address 198.51.100.7 \
+  --https-proxy new.example.com:30001
+expect_failure "a Certbot failure for a proxy site still fails the install"
+LOG14B="$(cat "${MOCK_LOG}")"
+assert_contains "${LOG14B}" "systemctl stop careless-tunnel-auto-https.path" "the failed run had paused the path unit"
+assert_eq "$(tail -n 1 "${MOCK_LOG}")" "systemctl start careless-tunnel-auto-https.path careless-tunnel-auto-https.timer" "a failed install starts the paused units again on exit"
+assert_not_contains "${LOG14B}" "systemctl start careless-tunnel-auto-https.service" "the helper is not run after a failed install"
+
+printf 'Test 14c: Re-running without --auto-https switches it off\n'
+mkdir -p "${ROOT14}/var/lib/careless-tunnel-server"
+printf '{"version":1,"hosts":[]}\n' > "${ROOT14}/var/lib/careless-tunnel-server/auto-https-requests.json"
+printf '{"version":1,"hosts":{}}\n' > "${ROOT14}/var/lib/careless-tunnel-auto-https/status.json"
+printf '# written by auto-https-sync\n' > "${HOSTS_CONF14}"
+run_install "${ROOT14}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --https-proxy dnd.example.com:30000 --dry-run
+expect_success "dry-run without --auto-https succeeds"
+assert_contains "${OUT}" "[dry-run] Would switch automatic HTTPS off" "dry-run announces the removal"
+assert_exists "${UNITS14}/careless-tunnel-auto-https.path" "dry-run removed nothing"
+assert_exists "${HOSTS_CONF14}" "dry-run kept the helper's sites"
+assert_eq "$(cat "${MOCK_LOG}")" "" "dry-run invoked no system tools"
+
+RUN_ENV=(FAKE_SERVE_AUTO_HTTPS=1)
+run_install "${ROOT14}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --https-proxy dnd.example.com:30000
+expect_success "re-run without --auto-https succeeds"
+LOG14C="$(cat "${MOCK_LOG}")"
+for unit14 in service path timer; do
+  assert_absent "${UNITS14}/careless-tunnel-auto-https.${unit14}" "auto-https ${unit14} unit removed"
+done
+assert_absent "${HOSTS_CONF14}" "the helper's Nginx sites are removed"
+assert_contains "${LOG14C}" "systemctl disable --now careless-tunnel-auto-https.path" "path unit stopped and disabled"
+assert_contains "${LOG14C}" "systemctl disable --now careless-tunnel-auto-https.timer" "timer stopped and disabled"
+assert_contains "${LOG14C}" "systemctl stop careless-tunnel-auto-https.service" "a running helper is stopped"
+DISABLE14C="$(line_of "systemctl disable --now careless-tunnel-auto-https.timer" "${MOCK_LOG}")"
+RELOAD14C="$(line_of "systemctl daemon-reload" "${MOCK_LOG}")"
+NGINX_T14C="$(line_of "nginx -t" "${MOCK_LOG}")"
+NGINX_RELOAD14C="$(line_of "systemctl reload nginx" "${MOCK_LOG}")"
+if (( DISABLE14C > 0 && RELOAD14C > DISABLE14C && NGINX_T14C > RELOAD14C && NGINX_RELOAD14C > NGINX_T14C )); then
+  pass "units removed, systemd reloaded, then Nginx validated and reloaded"
+else
+  cat "${MOCK_LOG}" >&2
+  fail "unexpected removal order (${DISABLE14C}, ${RELOAD14C}, ${NGINX_T14C}, ${NGINX_RELOAD14C})"
+fi
+UNIT14C="$(cat "${UNITS14}/careless-tunnel-server.service")"
+assert_not_contains "${UNIT14C}" "auto-https" "server unit no longer carries the automatic HTTPS flags"
+assert_not_contains "${UNIT14C}" "--http-bind" "the loopback HTTP listener is gone with it"
+assert_not_contains "${UNIT14C}" "StateDirectory" "server unit no longer declares a StateDirectory"
+assert_exists "${ROOT14}/etc/nginx/conf.d/careless-tunnel.conf" "the --https-proxy sites are untouched"
+assert_exists "${ROOT14}/var/lib/careless-tunnel-server/auto-https-requests.json" "switching off keeps the requests file"
+assert_exists "${ROOT14}/var/lib/careless-tunnel-auto-https/status.json" "switching off keeps the status file"
+assert_not_contains "${OUT}" "Automatic HTTPS" "summary no longer mentions automatic HTTPS"
+run_install "${ROOT14}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --https-proxy dnd.example.com:30000
+expect_success "a further re-run has nothing to remove"
+assert_not_contains "$(cat "${MOCK_LOG}")" "careless-tunnel-auto-https" "no automatic HTTPS unit is touched once it is off"
+
+printf 'Test 14d: Uninstall removes automatic HTTPS; --purge removes its state\n'
+RUN_ENV=(FAKE_SERVE_AUTO_HTTPS=1)
+run_install "${ROOT14}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --auto-https example.com --public-address 198.51.100.7
+expect_success "automatic HTTPS installed again"
+
+# A re-run stops the helper's triggers, but a helper that is already running
+# may be in the middle of a certificate request: it gets time to finish.
+MOCK_AUTO_BUSY="${WORK_DIR}/mock-auto-busy"
+make_mock_dir "${MOCK_AUTO_BUSY}" systemctl useradd userdel ufw id chown ip nginx certbot
+cat > "${MOCK_AUTO_BUSY}/sleep" <<'EOF'
+#!/usr/bin/env bash
+printf 'sleep %s\n' "$*" >> "${CARELESS_TEST_LOG}"
+EOF
+chmod 0755 "${MOCK_AUTO_BUSY}/sleep"
+RUN_ENV=(FAKE_SERVE_AUTO_HTTPS=1 CARELESS_TEST_HELPER_BUSY=2)
+run_install "${ROOT14}" "${RELEASE_DIR}" "${MOCK_AUTO_BUSY}" --role server --auto-https example.com --public-address 198.51.100.7
+expect_success "a re-run next to a running helper succeeds"
+assert_contains "${OUT}" "Waiting for the running careless-tunnel-auto-https.service to finish" "the wait is announced"
+assert_eq "$(grep -cxF -- "systemctl is-active careless-tunnel-auto-https.service" "${MOCK_LOG}")" "3" "the helper is asked about until it has finished"
+assert_eq "$(grep -cxF -- "sleep 2" "${MOCK_LOG}")" "2" "the installer waits between looks, also while the helper winds down"
+assert_not_contains "$(cat "${MOCK_LOG}")" "systemctl stop careless-tunnel-auto-https.service" "a helper that finishes in time is not stopped"
+WAITED14="$(grep -nxF -- "systemctl is-active careless-tunnel-auto-https.service" "${MOCK_LOG}" | tail -n 1 | cut -d: -f1)"
+SERVER14D="$(line_of "systemctl restart careless-tunnel-server" "${MOCK_LOG}")"
+if (( WAITED14 > 0 && SERVER14D > WAITED14 )); then
+  pass "nothing is changed before the running helper has finished"
+else
+  cat "${MOCK_LOG}" >&2
+  fail "unexpected order (${WAITED14}, ${SERVER14D})"
+fi
+assert_not_contains "${ERR}" "careless-tunnel-auto-https.service is still running" "waiting for the helper is not a warning"
+
+RUN_ENV=(FAKE_SERVE_AUTO_HTTPS=1 CARELESS_TEST_HELPER_BUSY=100000)
+run_install "${ROOT14}" "${RELEASE_DIR}" "${MOCK_AUTO_BUSY}" --role server --auto-https example.com --public-address 198.51.100.7
+expect_success "a re-run next to a helper that does not finish succeeds"
+assert_eq "$(grep -cxF -- "sleep 2" "${MOCK_LOG}")" "60" "the helper gets two minutes"
+assert_eq "$(grep -cxF -- "systemctl stop careless-tunnel-auto-https.service" "${MOCK_LOG}")" "1" "after that it is stopped"
+assert_contains "${ERR}" "careless-tunnel-auto-https.service is still running; stopping it" "stopping the helper is reported"
+assert_contains "$(cat "${MOCK_LOG}")" "systemctl start careless-tunnel-auto-https.service" "the helper runs again at the end of the install"
+printf '# written by auto-https-sync\n' > "${HOSTS_CONF14}"
+run_install "${ROOT14}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --purge --dry-run
+expect_success "server purge dry-run succeeds"
+assert_contains "${OUT}" "[dry-run] Would stop and remove the careless-tunnel-auto-https units and /etc/nginx/conf.d/careless-tunnel-hosts.conf" "uninstall dry-run covers automatic HTTPS"
+assert_contains "${OUT}" "[dry-run] Would purge /var/lib/careless-tunnel-server and /var/lib/careless-tunnel-auto-https" "purge dry-run covers the state directories"
+assert_exists "${UNITS14}/careless-tunnel-auto-https.timer" "uninstall dry-run removed nothing"
+run_install "${ROOT14}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --uninstall
+expect_success "server uninstall with automatic HTTPS succeeds"
+LOG14D="$(cat "${MOCK_LOG}")"
+for unit14 in service path timer; do
+  assert_absent "${UNITS14}/careless-tunnel-auto-https.${unit14}" "uninstall removed the auto-https ${unit14} unit"
+done
+assert_absent "${HOSTS_CONF14}" "uninstall removed the helper's Nginx sites"
+assert_absent "${ROOT14}/etc/nginx/conf.d/careless-tunnel.conf" "uninstall removed the proxy sites as before"
+assert_contains "${LOG14D}" "systemctl disable --now careless-tunnel-auto-https.path" "uninstall stops and disables the path unit"
+assert_contains "${LOG14D}" "systemctl disable --now careless-tunnel-auto-https.timer" "uninstall stops and disables the timer"
+assert_eq "$(grep -cxF -- "systemctl daemon-reload" "${MOCK_LOG}")" "1" "uninstall reloads systemd once, after all units are gone"
+STOP14D="$(line_of "systemctl stop careless-tunnel-auto-https.service" "${MOCK_LOG}")"
+RELOAD14D="$(line_of "systemctl daemon-reload" "${MOCK_LOG}")"
+if (( STOP14D > 0 && RELOAD14D > STOP14D )); then
+  pass "uninstall reloads systemd after stopping the helper"
+else
+  fail "uninstall must stop the helper before daemon-reload (${STOP14D}, ${RELOAD14D})"
+fi
+assert_contains "${LOG14D}" "systemctl reload nginx" "uninstall reloads Nginx"
+assert_exists "${ROOT14}/var/lib/careless-tunnel-server" "plain --uninstall keeps the server state"
+assert_exists "${ROOT14}/var/lib/careless-tunnel-auto-https/status.json" "plain --uninstall keeps the helper state"
+assert_contains "${OUT}" "Preserved ${ROOT14}/var/lib/careless-tunnel-auto-https (automatic HTTPS state; pass --purge to remove it)" "uninstall explains how to remove the state"
+run_install "${ROOT14}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --purge
+expect_success "server purge with automatic HTTPS state succeeds"
+assert_absent "${ROOT14}/var/lib/careless-tunnel-server" "--purge removes the server state directory"
+assert_absent "${ROOT14}/var/lib/careless-tunnel-auto-https" "--purge removes the helper state directory"
+assert_absent "${ROOT14}/etc/careless-tunnel" "--purge still removes the token"
+
+printf 'Test 14e: What automatic HTTPS refuses\n'
+# refuse_auto <label> <mock-dir> <needle in stderr> [installer args...]: a
+# fresh root, the v0.4.0 fake binary and a public default route unless
+# AUTO_ENV overrides them; nothing may be installed.
+AUTO_ENV=()
+refuse_auto() {
+  local label="$1"
+  local mock="$2"
+  local needle="$3"
+  shift 3
+  local root="${WORK_DIR}/root14e-${label//[^A-Za-z0-9]/-}"
+  local override
+  RUN_ENV=(FAKE_SERVE_AUTO_HTTPS=1 CARELESS_TEST_IP4_SRC=203.0.113.10)
+  for override in ${AUTO_ENV[@]+"${AUTO_ENV[@]}"}; do
+    RUN_ENV+=("${override}")
+  done
+  AUTO_ENV=()
+  run_install "${root}" "${RELEASE_DIR}" "${mock}" --role server "$@"
+  expect_failure "${label} is refused"
+  assert_contains "${ERR}" "${needle}" "${label} is explained"
+  assert_absent "${root}/etc/systemd/system/careless-tunnel-server.service" "${label}: no server unit written"
+  assert_absent "${root}/etc/systemd/system/careless-tunnel-auto-https.service" "${label}: no helper unit written"
+  assert_not_contains "$(cat "${MOCK_LOG}")" "systemctl" "${label}: no service touched"
+}
+refuse_auto "Caddy as the proxy backend" "${MOCK_AUTO_CADDY}" "--auto-https currently needs Nginx + Certbot, but Caddy is installed" \
+  --auto-https example.com
+assert_absent "${WORK_DIR}/root14e-Caddy-as-the-proxy-backend/usr/local/bin/careless-tunnel" "Caddy is detected before anything is downloaded"
+refuse_auto "Caddy next to a proxy site" "${MOCK_AUTO_CADDY}" "automatic HTTPS does not support Caddy yet" \
+  --auto-https example.com --https-proxy dnd.example.com:30000
+refuse_auto "no Nginx" "${MOCK_AUTO_NO_NGINX}" "--auto-https requires nginx + certbot to be installed on the server" \
+  --auto-https example.com
+refuse_auto "Nginx without Certbot" "${MOCK_AUTO_NO_CERTBOT}" "--auto-https with nginx requires certbot" \
+  --auto-https example.com
+assert_not_contains "${ERR}" "install Caddy" "Caddy is not suggested for automatic HTTPS"
+AUTO_ENV=(FAKE_SERVE_AUTO_HTTPS= FAKE_SERVE_ADVERTISES=1)
+refuse_auto "a binary older than v0.4.0" "${MOCK_AUTO}" "--auto-https needs careless-tunnel v0.4.0 or newer, but ${TAG} was installed" \
+  --auto-https example.com
+assert_absent "${WORK_DIR}/root14e-a-binary-older-than-v0-4-0/var/lib/careless-tunnel-auto-https" "an old binary leaves no state directory behind"
+refuse_auto "non-loopback --http-bind" "${MOCK_AUTO}" "--http-bind must be a loopback address with --auto-https" \
+  --auto-https example.com --http-bind 0.0.0.0:8080
+refuse_auto "--http-bind on port 80" "${MOCK_AUTO}" "--auto-https needs ports 80/443 for Nginx" \
+  --auto-https example.com --http-bind 127.0.0.1:80
+refuse_auto "--tls-bind on port 443" "${MOCK_AUTO}" "needs ports 80/443" \
+  --auto-https example.com --tls-bind 0.0.0.0:443
+refuse_auto "HTTP listener on the admin API address" "${MOCK_AUTO}" "distinct addresses (127.0.0.1:9080 is used twice)" \
+  --auto-https example.com --status-bind 127.0.0.1:9080 --invite-bind 127.0.0.1:9002 --invite-public-url https://tunnel.example.com
+refuse_auto "HTTP listener on the invite address" "${MOCK_AUTO}" "distinct addresses (127.0.0.1:9002 is used twice)" \
+  --auto-https example.com --http-bind 127.0.0.1:9002 --invite-public-url https://tunnel.example.com
+refuse_auto "a proxy site onto the HTTP listener" "${MOCK_AUTO}" "points at the automatic HTTPS listener (--http-bind 127.0.0.1:9080)" \
+  --auto-https example.com --https-proxy dnd.example.com:9080
+for private14 in 10.1.2.3 172.16.0.5 172.31.255.9 192.168.178.12 100.64.0.1 100.127.4.4 169.254.10.10; do
+  AUTO_ENV=(CARELESS_TEST_IP4_SRC="${private14}")
+  refuse_auto "private default route ${private14}" "${MOCK_AUTO}" "uses the private address ${private14} (the server is behind NAT); pass --public-address <ip>" \
+    --auto-https example.com
+done
+assert_absent "${WORK_DIR}/root14e-private-default-route-169-254-10-10/usr/local/bin/careless-tunnel" "a private address is detected before anything is downloaded"
+AUTO_ENV=(CARELESS_TEST_IP4_SRC=)
+refuse_auto "no default route" "${MOCK_AUTO}" "could not detect this server's public address; pass --public-address <ip>" \
+  --auto-https example.com
+AUTO_ENV=(CARELESS_TEST_IP4_SRC= CARELESS_TEST_IP6_SRC=fe80::1)
+refuse_auto "only a link-local IPv6 route" "${MOCK_AUTO}" "could not detect this server's public address" \
+  --auto-https example.com
+refuse_auto "--public-address without --auto-https" "${MOCK_AUTO}" "--public-address is only used together with --auto-https" \
+  --public-address 198.51.100.7
+SEVENTEEN_DOMAINS=()
+for ((n = 1; n <= 17; n++)); do SEVENTEEN_DOMAINS+=(--auto-https "d${n}.example.com"); done
+refuse_auto "17 approved domains" "${MOCK_AUTO}" "at most 16 domains" "${SEVENTEEN_DOMAINS[@]}"
+refuse_auto "five public addresses" "${MOCK_AUTO}" "--public-address may be given at most 4 times" --auto-https example.com \
+  --public-address 198.51.100.1 --public-address 198.51.100.2 --public-address 198.51.100.3 --public-address 198.51.100.4 --public-address 198.51.100.5
+
+# Flag validation. Every case is a dry run that succeeds with valid values
+# (the accepted ones below), so only the one bad value can be what fails it.
+for good_size in 0 1024 8k 64M 2g 999999999G; do
+  run_install "${ROOT6}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server --auto-https example.com --public-address 198.51.100.7 \
+    --https-proxy dnd.example.com:30000 --proxy-body-limit "${good_size}" --dry-run
+  expect_success "--proxy-body-limit ${good_size} is accepted"
+done
+for good_address in 198.51.100.7 10.0.0.5 2001:db8::7 2001:DB8:0:0:0:0:0:1 ::ffff:198.51.100.7 1:: 223.255.255.255 240.0.0.1 \
+  169.253.1.1 ::2 ::1:0 fec0::1 feff::1 fe7f::1 0:0:0:0:ffff:0:7f00:1 ::fffe:127.0.0.1 ::127.0.0.1; do
+  run_install "${ROOT6}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server --auto-https example.com --public-address "${good_address}" --dry-run
+  expect_success "--public-address ${good_address} is accepted"
+done
+run_install "${ROOT6}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server --auto-https Sub.Example.co.uk. --public-address 198.51.100.7 --dry-run
+expect_success "an approved domain with capitals and a trailing dot is accepted"
+assert_contains "${OUT}" "--auto-https-domain sub.example.co.uk --auto-https-requests" "the approved domain is normalized"
+
+reject_auto_flag() {
+  local label="$1"
+  local needle="$2"
+  shift 2
+  reject_case "${label}" --role server "$@" --dry-run
+  assert_contains "${ERR}" "${needle}" "${label} is explained"
+}
+reject_auto_flag "injection in --auto-https" "--auto-https contains forbidden shell characters" \
+  --public-address 198.51.100.7 --auto-https 'example.com;id'
+reject_auto_flag "newline in --auto-https" "--auto-https must not contain newlines or tabs" \
+  --public-address 198.51.100.7 --auto-https $'example.com\nExecStart=/bin/sh'
+reject_auto_flag "single-label --auto-https" "--auto-https must be a fully qualified domain name" \
+  --public-address 198.51.100.7 --auto-https localhost
+reject_auto_flag "IP literal in --auto-https" "--auto-https cannot be an IP address" \
+  --public-address 198.51.100.7 --auto-https 203.0.113.10
+reject_auto_flag "wildcard in --auto-https" "--auto-https has invalid RFC 1123 label" \
+  --public-address 198.51.100.7 --auto-https '*.example.com'
+reject_auto_flag "empty label in --auto-https" "--auto-https has an empty or over-long label" \
+  --public-address 198.51.100.7 --auto-https 'example..com'
+reject_case "missing --auto-https value" --role server --dry-run --auto-https
+assert_contains "${ERR}" "--auto-https requires a value" "a missing approved domain is explained"
+for bad_size in 256mb 12x m -5 1.5g 1234567890 '1 m'; do
+  reject_auto_flag "--proxy-body-limit '${bad_size}'" "--proxy-body-limit must be digits with an optional k, m or g" \
+    --auto-https example.com --public-address 198.51.100.7 --https-proxy dnd.example.com:30000 --proxy-body-limit "${bad_size}"
+done
+reject_auto_flag "injection in --proxy-body-limit" "--proxy-body-limit contains forbidden shell characters" \
+  --https-proxy dnd.example.com:30000 --proxy-body-limit '1m;id'
+reject_auto_flag "newline in --proxy-body-limit" "--proxy-body-limit must not contain newlines or tabs" \
+  --https-proxy dnd.example.com:30000 --proxy-body-limit $'1m\nUser=root'
+reject_auto_flag "empty --proxy-body-limit" "--proxy-body-limit cannot be empty" \
+  --https-proxy dnd.example.com:30000 --proxy-body-limit ''
+for bad_address in example.com 999.1.1.1 1.2.3 '[2001:db8::7]' 2001:db8::7::1 fe80::1%eth0; do
+  reject_auto_flag "--public-address '${bad_address}'" "--public-address is not a valid IPv4 or IPv6 address" \
+    --auto-https example.com --public-address "${bad_address}"
+done
+# Everything the server refuses as --auto-https-address, however it is
+# written: it would be in the unit by the time the server says so.
+for bad_address in 127.0.0.1 127.8.8.8 0.0.0.0 ::1 :: 0:0:0:0:0:0:0:1 ::0001 0::0 \
+  169.254.10.20 224.0.0.1 239.255.255.255 255.255.255.255 \
+  ::ffff:127.0.0.1 ::FFFF:7f00:1 0:0:0:0:0:ffff:127.0.0.1 ::ffff:0.0.0.0 ::ffff:0:0 ::ffff:169.254.1.1 ::ffff:224.0.0.1 \
+  fe80::1 FEBF::1 ff02::1 ff00:: 0:0::0:1; do
+  reject_auto_flag "--public-address '${bad_address}'" "--public-address must be an address visitors reach this server at" \
+    --auto-https example.com --public-address "${bad_address}"
+done
+reject_auto_flag "injection in --public-address" "--public-address contains forbidden shell characters" \
+  --auto-https example.com --public-address '198.51.100.7;id'
+reject_auto_flag "empty --public-address" "--public-address cannot be empty" \
+  --auto-https example.com --public-address ''
+if [[ -z "$(ls -A "${ROOT6}")" ]]; then
+  pass "automatic HTTPS flag validation wrote nothing"
+else
+  fail "automatic HTTPS flag validation wrote files into ${ROOT6}"
+fi
+
+printf 'Test 14f: Address detection, --domain, Caddy and snap variants\n'
+ROOT14F="${WORK_DIR}/root14f"
+RUN_ENV=(FAKE_SERVE_AUTO_HTTPS=1 CARELESS_TEST_IP4_SRC=203.0.113.10 CARELESS_TEST_IP6_SRC=2001:DB8::10)
+run_install "${ROOT14F}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --auto-https example.com --domain dnd.example.com
+expect_success "dual-stack server with --domain installs"
+assert_contains "$(cat "${ROOT14F}/etc/systemd/system/careless-tunnel-auto-https.service")" \
+  "--address 203.0.113.10 --address 2001:db8::10 --upstream 127.0.0.1:9080"$'\n' "both detected addresses reach the helper"
+UNIT14F="$(cat "${ROOT14F}/etc/systemd/system/careless-tunnel-server.service")"
+assert_contains "${UNIT14F}" "serve --bind 0.0.0.0:9000 --http-bind 127.0.0.1:9080 --domain dnd.example.com --auto-https-domain example.com" \
+  "--domain keeps the HTTP listener on loopback and is still advertised"
+assert_not_contains "${UNIT14F}" "0.0.0.0:80" "--domain adds no native :80 listener next to Nginx"
+assert_not_contains "${UNIT14F}" "--tls-bind" "--domain adds no native :443 listener next to Nginx"
+
+RUN_ENV=(FAKE_SERVE_AUTO_HTTPS=1 CARELESS_TEST_IP4_SRC=203.0.113.10 CARELESS_TEST_IP6_SRC=fd00::10)
+run_install "${ROOT14F}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --auto-https example.com --http-bind '[::1]:9080'
+expect_success "a unique local IPv6 address is ignored"
+assert_contains "$(cat "${ROOT14F}/etc/systemd/system/careless-tunnel-auto-https.service")" \
+  "--address 203.0.113.10 --upstream [::1]:9080"$'\n' "only the public IPv4 address is used; an IPv6 loopback listener is accepted"
+
+RUN_ENV=(FAKE_SERVE_AUTO_HTTPS=1 CARELESS_TEST_IP6_SRC=2001:db8::10)
+run_install "${ROOT14F}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --auto-https example.com
+expect_success "an IPv6-only server installs"
+assert_contains "$(cat "${ROOT14F}/etc/systemd/system/careless-tunnel-auto-https.service")" " --address 2001:db8::10 --upstream" "IPv6-only server uses its IPv6 address"
+assert_contains "${OUT}" "after pointing an AAAA record at 2001:db8::10 for that hostname." "IPv6-only summary asks for an AAAA record"
+
+# Behind NAT the admin names the public address; nothing is written in a dry run.
+ROOT14G="${WORK_DIR}/root14g"
+RUN_ENV=(CARELESS_TEST_IP4_SRC=192.168.178.12)
+run_install "${ROOT14G}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --auto-https example.com \
+  --public-address 198.51.100.7 --proxy-body-limit 64M --ufw --dry-run
+expect_success "automatic HTTPS dry-run behind NAT succeeds with --public-address"
+assert_contains "${OUT}" "[dry-run] Would check that the installed release supports automatic HTTPS (careless-tunnel v0.4.0 or newer)" "dry-run names the version check"
+assert_contains "${OUT}" "[dry-run] ExecStart=/usr/local/bin/careless-tunnel serve --bind 0.0.0.0:9000 --http-bind 127.0.0.1:9080 --auto-https-domain example.com --auto-https-requests" "dry-run shows the server command"
+assert_contains "${OUT}" "[dry-run] careless-tunnel-auto-https.service ExecStart=/usr/local/bin/careless-tunnel auto-https-sync --requests ${REQUESTS_PATH} --status ${STATUS_PATH} --domain example.com --address 198.51.100.7 --upstream 127.0.0.1:9080 --body-limit 64M" "dry-run shows the helper command"
+assert_contains "${OUT}" "[dry-run] Would write systemd unit ${ROOT14G}/etc/systemd/system/careless-tunnel-auto-https.path" "dry-run lists the path unit"
+assert_contains "${OUT}" "[dry-run] Would enable and start careless-tunnel-auto-https.path and careless-tunnel-auto-https.timer, then run careless-tunnel-auto-https.service once" "dry-run lists the unit start"
+assert_contains "${OUT}" "[dry-run] Would run ufw allow 443/tcp" "dry-run lists the firewall rule"
+assert_contains "${OUT}" "Automatic HTTPS would be on for: example.com" "dry-run summary does not claim the feature is on"
+if [[ -z "$(ls -A "${ROOT14G}")" ]]; then
+  pass "automatic HTTPS dry-run performed zero writes"
+else
+  fail "automatic HTTPS dry-run wrote files into ${ROOT14G}"
+fi
+assert_eq "$(cat "${MOCK_LOG}")" "" "automatic HTTPS dry-run invoked no system tools"
+run_install "${ROOT14G}" "${RELEASE_DIR}" "${MOCK_BASE}" --role server --auto-https example.com --public-address 198.51.100.7 --dry-run
+expect_success "dry-run on a machine without Nginx only warns"
+assert_contains "${ERR}" "--auto-https requires nginx + certbot on the server; a real run would fail" "dry-run names the missing proxy"
+
+ROOT14H="${WORK_DIR}/root14h"
+mkdir -p "${ROOT14H}/etc/caddy"
+printf '%s\n' "${STOCK_CADDYFILE}" > "${ROOT14H}/etc/caddy/Caddyfile"
+run_install "${ROOT14H}" "${RELEASE_DIR}" "${MOCK_CADDY}" --role server --https-proxy dnd.example.com:30000 --proxy-body-limit 256m
+expect_success "--proxy-body-limit is accepted with Caddy"
+assert_contains "${OUT}" "--proxy-body-limit has no effect with Caddy" "Caddy needs no body limit, and the installer says so"
+assert_not_contains "$(cat "${ROOT14H}/etc/caddy/conf.d/careless-tunnel.caddy")" "256m" "the Caddy site carries no body limit"
+run_install "${ROOT14H}" "${RELEASE_DIR}" "${MOCK_CADDY}" --role server --proxy-body-limit 256m --dry-run
+expect_success "--proxy-body-limit without a proxy is accepted"
+assert_contains "${ERR}" "--proxy-body-limit has no effect without --https-proxy or --auto-https" "a body limit without sites is called out"
+
+ROOT14I="${WORK_DIR}/root14i"
+RUN_ENV=(FAKE_SERVE_AUTO_HTTPS=1 CARELESS_TEST_IP4_SRC=203.0.113.10)
+run_install "${ROOT14I}" "${RELEASE_DIR}" "${MOCK_AUTO_SNAP}" --role server --auto-https example.com
+expect_success "automatic HTTPS with a snap-packaged Certbot installs"
+HELPER14I="$(cat "${ROOT14I}/etc/systemd/system/careless-tunnel-auto-https.service")"
+assert_not_contains "${HELPER14I}" "ProtectHome=true" "snap Certbot: the helper keeps the real /root"
+assert_not_contains "${HELPER14I}" "PrivateTmp=true" "snap Certbot: the helper keeps the real /tmp"
+assert_contains "${HELPER14I}" "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin" "snap Certbot: the helper's PATH reaches /snap/bin"
+assert_contains "${OUT}" "Certbot is installed as a snap" "the lighter sandbox is reported"
+
+# A symlinked state directory could send the helper's root writes elsewhere.
+ROOT14J="${WORK_DIR}/root14j"
+mkdir -p "${ROOT14J}/var/lib" "${WORK_DIR}/elsewhere14"
+ln -s "${WORK_DIR}/elsewhere14" "${ROOT14J}/var/lib/careless-tunnel-auto-https"
+RUN_ENV=(FAKE_SERVE_AUTO_HTTPS=1 CARELESS_TEST_IP4_SRC=203.0.113.10)
+run_install "${ROOT14J}" "${RELEASE_DIR}" "${MOCK_AUTO}" --role server --auto-https example.com
+expect_failure "a symlinked helper state directory is refused"
+assert_contains "${ERR}" "is a symbolic link" "the symlinked state directory is explained"
+assert_absent "${ROOT14J}/etc/systemd/system/careless-tunnel-server.service" "no server unit with automatic HTTPS flags is written without the helper"
+assert_absent "${ROOT14J}/etc/systemd/system/careless-tunnel-auto-https.path" "no helper unit is written next to a symlinked state directory"
+assert_not_contains "$(cat "${MOCK_LOG}")" "systemctl" "no service is touched"
+
+RC=0
+bash "${INSTALLER}" --help > "${OUT_FILE}" 2> "${ERR_FILE}" || RC=$?
+OUT="$(cat "${OUT_FILE}")"
+expect_success "--help succeeds"
+for flag14 in "--auto-https <domain>" "--public-address <ip>" "--proxy-body-limit <size>"; do
+  assert_contains "${OUT}" "  ${flag14} " "--help lists ${flag14}"
+done
 
 printf '\nAll %d assertions passed!\n' "${PASS_COUNT}"

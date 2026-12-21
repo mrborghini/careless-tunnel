@@ -52,10 +52,11 @@ pub use spec::{
 };
 
 use crate::{
+    auto_https::BUDGET_EXHAUSTED,
     cli::OwnerConfig,
     domain::DomainSpec,
     error::{Error, Result},
-    protocol::{PortProtocol, PortSpec, ServerInfo},
+    protocol::{HostState, MAX_AUTO_HTTPS_HOSTS, PortProtocol, PortSpec, ServerInfo},
     tunnel,
 };
 use bounded::BoundedListener;
@@ -162,6 +163,9 @@ pub struct ClientUiState {
     pub revision: u64,
     /// What the server last said about itself. Kept across disconnects.
     pub server_info: Option<ServerInfo>,
+    /// The address the server was last reached at. Kept across disconnects.
+    /// It is what a DNS record for an automatic HTTPS name has to point to.
+    pub server_ip: Option<IpAddr>,
     /// The mapping the server refused when it last rejected the session.
     pub refused: Option<OwnerSpec>,
 }
@@ -251,6 +255,19 @@ impl OwnerLink {
         self.shared.write().server_info = Some(info);
     }
 
+    /// Stores the address the server was just reached at.
+    pub fn report_server_address(&self, address: IpAddr) {
+        self.shared.write().server_ip = Some(address.to_canonical());
+    }
+
+    /// A handle for following the server's automatic HTTPS setup from a
+    /// task next to the session.
+    pub fn setup_watch(&self) -> SetupWatch {
+        SetupWatch {
+            shared: self.shared.clone(),
+        }
+    }
+
     pub fn report_connecting(&self) {
         let mut state = self.shared.write();
         state.connection = if state.ever_connected {
@@ -303,6 +320,37 @@ impl OwnerLink {
             );
         }
         state.last_error = Some(text);
+    }
+}
+
+/// The part of an [`OwnerLink`] that follows the server's automatic HTTPS
+/// setup while a session runs. Unlike the link, which stays with the owner
+/// loop, it can be moved into a task of its own.
+#[derive(Clone)]
+pub struct SetupWatch {
+    shared: Arc<Shared>,
+}
+
+impl SetupWatch {
+    /// Whether the server is still setting up HTTPS for one of the current
+    /// mappings, or reported a problem with one. Its progress is then worth
+    /// asking for again; once every name is ready there is no more news.
+    pub fn awaits_https_setup(&self) -> bool {
+        let state = self.shared.read();
+        let Some(info) = &state.server_info else {
+            return false;
+        };
+        state.mappings.iter().any(|mapping| {
+            mapping
+                .spec
+                .https_setup(info)
+                .is_some_and(|(state, _)| state != HostState::Ready)
+        })
+    }
+
+    /// Stores a newer answer, like [`OwnerLink::report_server_info`].
+    pub fn report_server_info(&self, info: ServerInfo) {
+        self.shared.write().server_info = Some(info);
     }
 }
 
@@ -427,6 +475,7 @@ impl ClientUi {
                 mappings: settings.mappings,
                 revision: 1,
                 server_info: None,
+                server_ip: None,
                 refused: None,
             })),
             reload,
@@ -908,6 +957,8 @@ struct StatusBody {
     server: String,
     public_host: String,
     target_ip: String,
+    /// The address the server was last reached at; `null` until then.
+    server_ip: Option<String>,
     connected_since: Option<u64>,
     persisted: bool,
     config_path: Option<String>,
@@ -927,12 +978,20 @@ struct ServerInfoView {
     tls: bool,
     domains: Vec<String>,
     proxies: Vec<ProxyView>,
+    auto_https: AutoHttpsView,
 }
 
 #[derive(Debug, Serialize)]
 struct ProxyView {
     host: String,
     port: u16,
+}
+
+/// Automatic HTTPS as the server offers it.
+#[derive(Debug, Default, Serialize)]
+struct AutoHttpsView {
+    /// Approved domains; empty when the server does not do this.
+    domains: Vec<String>,
 }
 
 impl ServerInfoView {
@@ -951,6 +1010,9 @@ impl ServerInfoView {
                         port: proxy.port,
                     })
                     .collect(),
+                auto_https: AutoHttpsView {
+                    domains: info.auto_https_domains.clone(),
+                },
             },
             None => Self {
                 known: false,
@@ -958,6 +1020,7 @@ impl ServerInfoView {
                 tls: true,
                 domains: Vec::new(),
                 proxies: Vec::new(),
+                auto_https: AutoHttpsView::default(),
             },
         }
     }
@@ -980,6 +1043,245 @@ struct MappingView {
     local_reachable: Option<bool>,
     /// Set when the server refused this mapping, or is known not to offer it.
     problem: Option<String>,
+    /// Automatic HTTPS progress; `null` when that does not apply.
+    setup: Option<SetupView>,
+}
+
+/// How far the server is with serving `https://<host>` for a mapping, in
+/// words for the card.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct SetupView {
+    /// [`HostState::as_str`].
+    state: &'static str,
+    /// What is going on and what to do about it; empty once ready.
+    text: String,
+}
+
+/// After this long a pending name is no longer said to take "about a minute".
+const SETUP_OVERDUE: Duration = Duration::from_secs(5 * 60);
+/// How long after connecting a name may be missing from the server's list
+/// before that is taken to mean the list has no room for it.
+const UNTRACKED_GRACE: Duration = Duration::from_secs(10);
+
+impl SetupView {
+    /// `None` for a mapping the server does not set up HTTPS for.
+    /// `connected_for` is how long the tunnel has been up, `None` while it is
+    /// not.
+    ///
+    /// The server is only asked for news while the tunnel is connected. What
+    /// it said before may be long out of date, so without a connection none
+    /// of it is repeated: a name that was not ready just waits. One that was
+    /// ready stays so, because its certificate outlasts a dropped tunnel.
+    fn new(
+        spec: &OwnerSpec,
+        info: Option<&ServerInfo>,
+        connected_for: Option<Duration>,
+        server_ip: Option<IpAddr>,
+    ) -> Option<Self> {
+        let info = info?;
+        let (state, detail) = spec.https_setup(info)?;
+        let Some(connected_for) = connected_for else {
+            return Some(if state == HostState::Ready {
+                Self {
+                    state: state.as_str(),
+                    text: String::new(),
+                }
+            } else {
+                Self {
+                    state: HostState::Pending.as_str(),
+                    text: "Waiting for the tunnel to connect. The secure address is set up \
+                           after that."
+                        .into(),
+                }
+            });
+        };
+        if state == HostState::Pending {
+            if let Some(overdue) = Self::overdue(spec, info, connected_for) {
+                return Some(overdue);
+            }
+        }
+        Some(Self {
+            state: state.as_str(),
+            text: setup_text(state, detail, server_ip, &info.auto_https_addresses),
+        })
+    }
+
+    /// What to say about a pending name that will not be ready in "about a
+    /// minute", if this is one.
+    fn overdue(spec: &OwnerSpec, info: &ServerInfo, connected_for: Duration) -> Option<Self> {
+        // The server lists every hostname it looks after. One that is missing
+        // from a full list was not taken on.
+        let listed = spec
+            .host()
+            .is_some_and(|host| info.host_status(host).is_some());
+        if !listed
+            && info.auto_https_hosts.len() >= MAX_AUTO_HTTPS_HOSTS
+            && connected_for >= UNTRACKED_GRACE
+        {
+            return Some(Self {
+                state: HostState::Failed.as_str(),
+                text: "The server already looks after as many hostnames as it can, so it has \
+                       not started on this one. Ask the server admin to make room, then press \
+                       \"Reconnect now\"."
+                    .into(),
+            });
+        }
+        (connected_for >= SETUP_OVERDUE).then(|| Self {
+            state: HostState::Pending.as_str(),
+            text: "Still setting up the secure address. This is taking longer than usual; the \
+                   server keeps trying. If it stays like this, ask the server admin to look at \
+                   the server."
+                .into(),
+        })
+    }
+}
+
+/// Explains an automatic HTTPS state to someone who has never set up a
+/// website. `detail` comes from the server: it is only ever quoted, with
+/// control characters removed.
+fn setup_text(
+    state: HostState,
+    detail: &str,
+    server_ip: Option<IpAddr>,
+    advertised: &[IpAddr],
+) -> String {
+    // Plain ASCII only: nothing that could reorder or disguise the text.
+    let detail: String = detail
+        .chars()
+        .filter(|character| character.is_ascii_graphic() || *character == ' ')
+        .collect();
+    let detail = detail.trim();
+    match state {
+        HostState::Ready => String::new(),
+        HostState::Pending => {
+            "Setting up the secure address. This usually takes about a minute.".into()
+        }
+        HostState::Dns => dns_text(detail, server_ip, advertised),
+        HostState::Conflict if detail.is_empty() => {
+            "This name is already used by another website on the server. Pick a different name."
+                .into()
+        }
+        // Not about this name: the server cannot tell which names are free.
+        HostState::Conflict => {
+            "The server cannot set up new names by itself at the moment: another website on it \
+             answers for a whole pattern of names. Ask the server admin to look at it."
+                .into()
+        }
+        HostState::Failed if detail == BUDGET_EXHAUSTED => {
+            "The server has set up as many new names as it may in one week. It sets this one up \
+             by itself as soon as there is room again, which can take a few days."
+                .into()
+        }
+        HostState::Failed => {
+            let mut text = "The server could not set up the secure address for this name yet. \
+                            It keeps trying by itself and waits a little longer after each \
+                            failed attempt."
+                .to_owned();
+            if !detail.is_empty() {
+                text.push_str(&format!(" (Details: {detail})"));
+            }
+            text
+        }
+    }
+}
+
+/// The DNS record type that holds `address`.
+fn record_type(address: IpAddr) -> &'static str {
+    match address {
+        IpAddr::V4(_) => "A",
+        IpAddr::V6(_) => "AAAA",
+    }
+}
+
+/// The address a DNS record for a new hostname should point at: what the
+/// server says its public address is, an IPv4 one for preference (a name with
+/// only an IPv6 record is out of reach for visitors without IPv6), otherwise
+/// the address this client reached the server at. The two differ when the
+/// client comes in over IPv6, a VPN or the server's own network.
+fn dns_target(info: Option<&ServerInfo>, reached_at: Option<IpAddr>) -> Option<IpAddr> {
+    let advertised = info.map(|info| info.auto_https_addresses.as_slice());
+    advertised
+        .and_then(|addresses| {
+            // Nobody else can reach an address like these, whatever a server
+            // says.
+            let mut usable = addresses
+                .iter()
+                .filter(|address| !address.is_loopback() && !address.is_unspecified());
+            usable
+                .clone()
+                .find(|address| address.is_ipv4())
+                .or_else(|| usable.next())
+        })
+        .copied()
+        .or(reached_at)
+}
+
+/// What is wrong with a name's DNS record. `found` lists the addresses the
+/// server saw the name resolve to, comma separated; empty means none at all.
+/// `server_ip` is the address a record should point at and `advertised` every
+/// address the server says is its own, so that none of those is called wrong.
+fn dns_text(found: &str, server_ip: Option<IpAddr>, advertised: &[IpAddr]) -> String {
+    const PROXY_OFF: &str = "switch off any proxy (\"DNS only\" in Cloudflare)";
+    // Only addresses are repeated: the text comes from the server, and
+    // anything else in it has no business in a sentence shown here.
+    let found: Vec<IpAddr> = found
+        .split(',')
+        .filter_map(|address| address.trim().parse::<IpAddr>().ok())
+        .map(|address| address.to_canonical())
+        .collect();
+    let list = |addresses: &[IpAddr]| {
+        addresses
+            .iter()
+            .map(IpAddr::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let Some(server) = server_ip else {
+        return if found.is_empty() {
+            "This name does not exist in DNS yet. Create a DNS record for it that points to \
+             this server."
+                .into()
+        } else {
+            format!(
+                "This name points to {} instead of this server. Change the DNS record to this \
+                 server's address and {PROXY_OFF}.",
+                list(&found)
+            )
+        };
+    };
+    if found.is_empty() {
+        return format!(
+            "This name does not exist in DNS yet. Create an {} record for it that points to \
+             {server}.",
+            record_type(server)
+        );
+    }
+    let others: Vec<IpAddr> = found
+        .iter()
+        .copied()
+        .filter(|address| *address != server && !advertised.contains(address))
+        .collect();
+    if others.is_empty() {
+        // The record matches every address known here, yet the server's own
+        // check expects another one. Only its admin knows which.
+        return format!(
+            "This name points to {}, but the server expects a different address. Ask the \
+             server admin which address the DNS record has to point to.",
+            list(&found)
+        );
+    }
+    if others.len() < found.len() {
+        return format!(
+            "This name also points to {}, not only to this server ({server}). Remove the other \
+             DNS records and {PROXY_OFF}.",
+            list(&others)
+        );
+    }
+    format!(
+        "This name points to {} instead of this server ({server}). Change the DNS record to \
+         {server} and {PROXY_OFF}.",
+        list(&others)
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -1022,6 +1324,14 @@ impl App {
             .collect();
         let probes = shared.prober.probe(addresses).await;
         let target_text = target_ip.to_string();
+        let connected = state.connection == ConnectionState::Connected;
+        let dns_target = dns_target(state.server_info.as_ref(), state.server_ip);
+        let connected_for = connected.then(|| {
+            state
+                .connected_since
+                .and_then(|since| since.elapsed().ok())
+                .unwrap_or_default()
+        });
         let mappings = state
             .mappings
             .iter()
@@ -1059,16 +1369,23 @@ impl App {
                             .as_ref()
                             .and_then(|info| spec.server_objection(info))
                     },
+                    setup: SetupView::new(
+                        spec,
+                        state.server_info.as_ref(),
+                        connected_for,
+                        dns_target,
+                    ),
                 }
             })
             .collect();
         StatusBody {
             version: env!("CARGO_PKG_VERSION"),
-            connected: state.connection == ConnectionState::Connected,
+            connected,
             state: state.connection.as_str(),
             server: shared.server.clone(),
             public_host: shared.public_host.clone(),
             target_ip: target_text,
+            server_ip: dns_target.map(|address| address.to_string()),
             connected_since: state.connected_since.map(unix_seconds),
             persisted: shared.store.is_some(),
             config_path: shared
@@ -1567,6 +1884,140 @@ mod tests {
         assert!(friendly_error(&"x".repeat(1000)).len() <= MAX_ERROR_CHARS);
     }
 
+    #[test]
+    fn a_pending_name_is_not_promised_a_minute_for_ever() {
+        let spec = parse("http:new.friend.example:30000");
+        let view = |info: &ServerInfo, connected_for: u64| {
+            SetupView::new(
+                &spec,
+                Some(info),
+                Some(Duration::from_secs(connected_for)),
+                Some(SERVER_IP),
+            )
+            .unwrap()
+        };
+        let reported = automatic_server(&[("new.friend.example", HostState::Pending, "")]);
+        assert!(view(&reported, 299).text.contains("about a minute"));
+        let slow = view(&reported, 300);
+        assert_eq!(slow.state, "pending");
+        assert!(
+            slow.text.contains("taking longer than usual") && slow.text.contains("server admin"),
+            "{}",
+            slow.text
+        );
+
+        // The server lists every name it looks after. Missing from a full
+        // list means it never took this one on.
+        let others: Vec<String> = (0..MAX_AUTO_HTTPS_HOSTS)
+            .map(|index| format!("n{index:02}.friend.example"))
+            .collect();
+        let others: Vec<(&str, HostState, &str)> = others
+            .iter()
+            .map(|host| (host.as_str(), HostState::Ready, ""))
+            .collect();
+        let full = automatic_server(&others);
+        // Right after connecting the list may predate the claim.
+        assert_eq!(view(&full, 9).state, "pending");
+        let refused = view(&full, 10);
+        assert_eq!(refused.state, "failed");
+        assert!(
+            refused.text.contains("as many hostnames as it can")
+                && refused.text.contains("Reconnect now"),
+            "{}",
+            refused.text
+        );
+        // With room left, a missing name has simply not been reported yet.
+        let roomy = automatic_server(&others[1..]);
+        assert_eq!(view(&roomy, 10).state, "pending");
+    }
+
+    #[test]
+    fn only_addresses_and_plain_text_are_repeated_from_the_server() {
+        // Words in the DNS detail are dropped; an address written the long
+        // way is shown the usual way.
+        let text = dns_text(
+            "the admin. Open evil.example/renew, 203.0.113.9, ::ffff:203.0.113.10",
+            Some(SERVER_IP),
+            &[],
+        );
+        assert!(
+            text.starts_with(
+                "This name points to 203.0.113.9, 203.0.113.10 instead of this server"
+            ) && !text.contains("evil"),
+            "{text}"
+        );
+        // Nothing but words: the same as no answer at all.
+        assert!(
+            dns_text("see evil.example", Some(SERVER_IP), &[]).contains("does not exist in DNS")
+        );
+        // A reason for a failure keeps its plain characters only.
+        let reason = setup_text(
+            HostState::Failed,
+            "ok\u{202e}gnp.exe caf\u{e9}\u{7}",
+            Some(SERVER_IP),
+            &[],
+        );
+        assert!(reason.ends_with("(Details: okgnp.exe caf)"), "{reason}");
+        // A server cannot send people to an address only it can reach.
+        let info = ServerInfo {
+            auto_https_addresses: vec!["127.0.0.1".parse().unwrap(), "::".parse().unwrap()],
+            ..ServerInfo::default()
+        };
+        assert_eq!(dns_target(Some(&info), Some(SERVER_IP)), Some(SERVER_IP));
+    }
+
+    #[test]
+    fn dns_text_knows_every_address_the_server_advertises() {
+        let v4: IpAddr = "203.0.113.7".parse().unwrap();
+        let v6: IpAddr = "2001:db8::7".parse().unwrap();
+        // The server's own IPv6 address is not a wrong record: only the
+        // stranger's address is named.
+        let text = dns_text("2001:db8::7, 198.51.100.99", Some(v4), &[v4, v6]);
+        assert!(
+            text.contains("also points to 198.51.100.99")
+                && text.contains("(203.0.113.7)")
+                && !text.contains("2001:db8::7"),
+            "{text}"
+        );
+        // Without the advertised list the same answer blames both.
+        let text = dns_text("2001:db8::7, 198.51.100.99", Some(v4), &[]);
+        assert!(
+            text.contains("points to 2001:db8::7, 198.51.100.99 instead"),
+            "{text}"
+        );
+        // Everything found is the server's, yet it said no: ask the admin.
+        let text = dns_text("2001:db8::7", Some(v4), &[v4, v6]);
+        assert!(
+            text.contains("points to 2001:db8::7, but the server expects a different address"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn dns_target_prefers_what_the_server_advertises() {
+        let reached: IpAddr = "2001:db8::99".parse().unwrap();
+        let info = |addresses: &[&str]| ServerInfo {
+            auto_https_addresses: addresses
+                .iter()
+                .map(|address| address.parse().unwrap())
+                .collect(),
+            ..ServerInfo::default()
+        };
+        // Nothing advertised, or nothing known: the address the client used.
+        assert_eq!(dns_target(None, Some(reached)), Some(reached));
+        assert_eq!(dns_target(Some(&info(&[])), Some(reached)), Some(reached));
+        assert_eq!(dns_target(Some(&info(&[])), None), None);
+        // Advertised addresses win, IPv4 first whatever their order.
+        assert_eq!(
+            dns_target(Some(&info(&["2001:db8::7", "203.0.113.7"])), Some(reached)),
+            Some("203.0.113.7".parse().unwrap())
+        );
+        assert_eq!(
+            dns_target(Some(&info(&["2001:db8::7"])), None),
+            Some("2001:db8::7".parse().unwrap())
+        );
+    }
+
     #[tokio::test]
     async fn link_remembers_the_refused_mapping_and_the_server_info() {
         let (ui, link) = ClientUi::start(settings(
@@ -1635,6 +2086,304 @@ mod tests {
         link.report_error("the tunnel connection was lost");
         link.report_connected(None);
         assert_eq!(link.state().server_info, Some(info));
+        ui.shutdown().await;
+    }
+
+    /// A server that sets up HTTPS under `friend.example` and has reported
+    /// `statuses` so far.
+    fn automatic_server(statuses: &[(&str, HostState, &str)]) -> ServerInfo {
+        ServerInfo {
+            http_enabled: true,
+            auto_https_domains: vec!["friend.example".into()],
+            auto_https_hosts: statuses
+                .iter()
+                .map(|(host, state, detail)| crate::protocol::HostStatus {
+                    host: (*host).to_owned(),
+                    state: *state,
+                    detail: (*detail).to_owned(),
+                })
+                .collect(),
+            ..ServerInfo::default()
+        }
+    }
+
+    const SERVER_IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 7));
+
+    /// The `setup` of `http:dnd.friend.example` on a connected dashboard
+    /// when the server reports `state` with `detail` for it.
+    fn setup_for(state: HostState, detail: &str) -> SetupView {
+        let info = automatic_server(&[("dnd.friend.example", state, detail)]);
+        SetupView::new(
+            &parse("http:dnd.friend.example:30000"),
+            Some(&info),
+            Some(Duration::ZERO),
+            Some(SERVER_IP),
+        )
+        .expect("a covered name always has a setup")
+    }
+
+    #[test]
+    fn setup_view_explains_every_state_in_plain_words() {
+        let pending = setup_for(HostState::Pending, "");
+        assert_eq!(pending.state, "pending");
+        assert_eq!(
+            pending.text,
+            "Setting up the secure address. This usually takes about a minute."
+        );
+
+        // Ready needs no words: the card looks like any other service.
+        assert_eq!(
+            setup_for(HostState::Ready, ""),
+            SetupView {
+                state: "ready",
+                text: String::new(),
+            }
+        );
+
+        let wrong = setup_for(HostState::Dns, "203.0.113.9");
+        assert_eq!(wrong.state, "dns");
+        assert_eq!(
+            wrong.text,
+            "This name points to 203.0.113.9 instead of this server (198.51.100.7). Change the \
+             DNS record to 198.51.100.7 and switch off any proxy (\"DNS only\" in Cloudflare)."
+        );
+        let missing = setup_for(HostState::Dns, "");
+        assert_eq!(missing.state, "dns");
+        assert_eq!(
+            missing.text,
+            "This name does not exist in DNS yet. Create an A record for it that points to \
+             198.51.100.7."
+        );
+
+        let conflict = setup_for(HostState::Conflict, "");
+        assert_eq!(conflict.state, "conflict");
+        assert_eq!(
+            conflict.text,
+            "This name is already used by another website on the server. Pick a different name."
+        );
+        // With a detail the trouble is not this name, so no other name helps.
+        let pattern = setup_for(
+            HostState::Conflict,
+            "another site answers for a pattern of names",
+        );
+        assert_eq!(pattern.state, "conflict");
+        assert!(
+            pattern
+                .text
+                .starts_with("The server cannot set up new names by itself"),
+            "{}",
+            pattern.text
+        );
+        assert!(!pattern.text.contains("Pick a different name"));
+
+        let failed = setup_for(HostState::Failed, "");
+        assert_eq!(failed.state, "failed");
+        assert_eq!(
+            failed.text,
+            "The server could not set up the secure address for this name yet. It keeps trying \
+             by itself and waits a little longer after each failed attempt."
+        );
+        // Out of certificates for the week is a wait of days, said as such.
+        let rationed = setup_for(HostState::Failed, "too many certificate requests this week");
+        assert_eq!(rationed.state, "failed");
+        assert!(
+            rationed.text.ends_with("which can take a few days."),
+            "{}",
+            rationed.text
+        );
+        // The server's own reason is quoted after the explanation, never
+        // with control characters.
+        let reason = setup_for(HostState::Failed, "certbot: too many\nrequests\u{1b}[0m");
+        assert!(
+            reason
+                .text
+                .ends_with("failed attempt. (Details: certbot: too manyrequests[0m)"),
+            "{}",
+            reason.text
+        );
+    }
+
+    #[test]
+    fn setup_view_names_what_is_wrong_with_the_dns_record() {
+        let text = |detail: &str| setup_for(HostState::Dns, detail).text;
+        // Several wrong addresses, such as a proxy in front of the name.
+        let proxied = text("104.21.5.1, 2606:4700::6810:501");
+        assert!(
+            proxied.starts_with(
+                "This name points to 104.21.5.1, 2606:4700::6810:501 instead of this server"
+            ),
+            "{proxied}"
+        );
+        // Right record plus a stray one: only the stray one is named.
+        let stray = text("198.51.100.7,2001:db8::9");
+        assert!(
+            stray.starts_with(
+                "This name also points to 2001:db8::9, not only to this server (198.51.100.7)."
+            ) && stray.contains("Remove the other DNS records"),
+            "{stray}"
+        );
+        // The record already is what this computer knows the server as:
+        // repeating "change it to 198.51.100.7" would send people in circles.
+        let same = text("198.51.100.7");
+        assert!(
+            same.contains("expects a different address") && same.contains("server admin"),
+            "{same}"
+        );
+
+        // An IPv6 server needs the other record type.
+        let info = automatic_server(&[("dnd.friend.example", HostState::Dns, "")]);
+        let spec = parse("http:dnd.friend.example:30000");
+        let now = Some(Duration::ZERO);
+        let v6 = SetupView::new(&spec, Some(&info), now, "2001:db8::1".parse().ok()).unwrap();
+        assert!(
+            v6.text.contains("Create an AAAA record") && v6.text.contains("2001:db8::1"),
+            "{}",
+            v6.text
+        );
+        // The server's address is unknown: still say what to do.
+        let unknown = SetupView::new(&spec, Some(&info), now, None).unwrap();
+        assert!(
+            unknown.text.contains("points to this server"),
+            "{}",
+            unknown.text
+        );
+        let info = automatic_server(&[("dnd.friend.example", HostState::Dns, "203.0.113.9")]);
+        let unknown = SetupView::new(&spec, Some(&info), now, None).unwrap();
+        assert!(
+            unknown
+                .text
+                .starts_with("This name points to 203.0.113.9 instead of this server."),
+            "{}",
+            unknown.text
+        );
+    }
+
+    #[test]
+    fn setup_view_covers_approved_names_and_repeats_nothing_stale() {
+        let info = automatic_server(&[("dnd.friend.example", HostState::Dns, "203.0.113.9")]);
+        let view = |spec: &str, info: Option<&ServerInfo>, connected: bool| {
+            let connected_for = connected.then_some(Duration::ZERO);
+            SetupView::new(&parse(spec), info, connected_for, Some(SERVER_IP))
+        };
+        // Covered, but the server has not reported on it yet: it has only
+        // just been claimed.
+        let unreported = view("http:new.friend.example:30000", Some(&info), true).unwrap();
+        assert_eq!(unreported.state, "pending");
+        assert!(
+            unreported.text.contains("about a minute"),
+            "{}",
+            unreported.text
+        );
+
+        // Not connected: the last answer may be long out of date, so the
+        // DNS problem from before is not repeated as if it were news.
+        for spec in [
+            "http:dnd.friend.example:30000",
+            "http:new.friend.example:30000",
+        ] {
+            let waiting = view(spec, Some(&info), false).unwrap();
+            assert_eq!(waiting.state, "pending", "{spec}");
+            assert_eq!(
+                waiting.text,
+                "Waiting for the tunnel to connect. The secure address is set up after that.",
+                "{spec}"
+            );
+        }
+        // A name that was ready keeps its certificate through a dropped
+        // tunnel: its card stays like any other service's.
+        let ready = automatic_server(&[("dnd.friend.example", HostState::Ready, "")]);
+        assert_eq!(
+            view("http:dnd.friend.example:30000", Some(&ready), false),
+            Some(SetupView {
+                state: "ready",
+                text: String::new(),
+            })
+        );
+
+        // Mappings the server does not set up HTTPS for.
+        for spec in [
+            "http:other.example.net:30000",
+            "domain:dnd.friend.example:30000",
+            "tls:dnd.friend.example:30000",
+            "tcp:30000",
+            "udp:30000",
+        ] {
+            assert_eq!(view(spec, Some(&info), true), None, "{spec}");
+        }
+        // A server that does not do this, or has not described itself.
+        let plain = ServerInfo {
+            http_enabled: true,
+            ..ServerInfo::default()
+        };
+        for connected in [true, false] {
+            assert_eq!(
+                view("http:dnd.friend.example:30000", Some(&plain), connected),
+                None
+            );
+            assert_eq!(view("http:dnd.friend.example:30000", None, connected), None);
+            assert_eq!(view("tcp:30000", Some(&info), connected), None);
+        }
+    }
+
+    #[test]
+    fn server_info_view_lists_the_approved_domains() {
+        let view = ServerInfoView::new(Some(&automatic_server(&[])));
+        assert_eq!(view.auto_https.domains, ["friend.example"]);
+        // Unknown and older servers: the field is there and empty.
+        assert!(ServerInfoView::new(None).auto_https.domains.is_empty());
+        let plain = ServerInfoView::new(Some(&ServerInfo::default()));
+        assert!(plain.auto_https.domains.is_empty());
+    }
+
+    #[tokio::test]
+    async fn link_knows_when_https_setup_is_still_worth_asking_about() {
+        let (ui, link) = ClientUi::start(settings(
+            "127.0.0.1:0",
+            vec![
+                Mapping::new(parse("tcp:25565")),
+                Mapping::new(parse("http:dnd.friend.example:30000")),
+                Mapping::new(parse("http:other.example.net:30001")),
+            ],
+        ))
+        .await
+        .unwrap();
+        let watch = link.setup_watch();
+        // Nothing known about the server yet.
+        assert!(!watch.awaits_https_setup());
+        // Covered but not reported yet counts as under way.
+        link.report_server_info(automatic_server(&[]));
+        assert!(watch.awaits_https_setup());
+        for unfinished in [
+            HostState::Pending,
+            HostState::Dns,
+            HostState::Conflict,
+            HostState::Failed,
+        ] {
+            watch.report_server_info(automatic_server(&[("dnd.friend.example", unfinished, "")]));
+            assert!(watch.awaits_https_setup(), "{unfinished:?}");
+        }
+        // Ready, and names of other owners do not count. What the watch
+        // stores is what the link and the dashboard see.
+        let ready = automatic_server(&[
+            ("dnd.friend.example", HostState::Ready, ""),
+            ("someone-else.friend.example", HostState::Pending, ""),
+        ]);
+        watch.report_server_info(ready.clone());
+        assert!(!watch.awaits_https_setup());
+        assert_eq!(link.state().server_info, Some(ready));
+        // A server without approved domains never has anything to report.
+        link.report_server_info(ServerInfo {
+            http_enabled: true,
+            ..ServerInfo::default()
+        });
+        assert!(!watch.awaits_https_setup());
+
+        // The address is remembered in its plain form, across disconnects.
+        assert_eq!(link.state().server_ip, None);
+        link.report_server_address("::ffff:198.51.100.7".parse().unwrap());
+        assert_eq!(link.state().server_ip, Some(SERVER_IP));
+        link.report_error("the tunnel connection was lost");
+        assert_eq!(link.state().server_ip, Some(SERVER_IP));
         ui.shutdown().await;
     }
 
@@ -1727,6 +2476,21 @@ mod tests {
         assert_eq!(link.specs(), [parse("tcp:25565"), parse("tcp:7777")]);
         assert_eq!(link.state().revision, 2);
         ui.shutdown().await;
+    }
+
+    /// A mistyped element id in `app.js` would only show up in a browser,
+    /// as an error in the middle of rendering.
+    #[test]
+    fn script_only_looks_up_elements_the_page_has() {
+        let ids: Vec<&str> = APP_JS
+            .split("$('")
+            .skip(1)
+            .filter_map(|rest| rest.split_once("')").map(|(id, _)| id))
+            .collect();
+        assert!(ids.contains(&"steps-domain") && ids.contains(&"hint-domain"));
+        for id in ids {
+            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "{id}");
+        }
     }
 
     #[test]
