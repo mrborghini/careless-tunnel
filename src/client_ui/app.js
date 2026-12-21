@@ -34,6 +34,11 @@
     paused: { badge: 'Paused', tone: 'muted' },
   };
 
+  // The `http` kind under its two names: on a server that sets up HTTPS by
+  // itself it is the normal way to share a website.
+  const HTTP_LABEL = 'Website, plain HTTP only (domain name)';
+  const AUTO_HTTPS_LABEL = 'Website on your own domain (automatic HTTPS)';
+
   const COPY_LABEL = 'Copy';
   // Pending "restore the Copy label" timers, one per button.
   const copyTimers = new WeakMap();
@@ -257,33 +262,56 @@
     return /^https?:\/\/[a-z0-9.-]+$/.test(address);
   }
 
+  // The automatic HTTPS progress of a service while there is something to
+  // tell: the server is still setting up its secure address, or needs help.
+  function unfinishedSetup(mapping) {
+    const setup = mapping.setup;
+    if (!setup || typeof setup !== 'object' || setup.state === 'ready') return null;
+    return { waiting: setup.state === 'pending', text: String(setup.text || '') };
+  }
+
   function serviceCard(mapping, index) {
     const kind = KINDS[mapping.kind] || KINDS.tcp;
     const address = String(mapping.public_address || '');
-    const copyButton = el('button', {
-      type: 'button',
-      className: 'btn small',
-      text: COPY_LABEL,
-      'aria-label': `Copy address for ${mapping.label}`,
-      onclick: (event) => copyText(address, event.currentTarget),
-    });
-    const addressRow = el('div', { className: 'address' }, el('code', { text: address }), copyButton);
-    if (isSafeWebAddress(address)) {
-      addressRow.append(el('a', { className: 'btn small ghost', href: address, target: '_blank', rel: 'noopener noreferrer', text: 'Open' }));
+    // To friends, an `http` service the server adds HTTPS to is a secure website.
+    const badge = mapping.kind === 'http' && address.startsWith('https://') ? KINDS.tls.badge : kind.badge;
+    const setup = unfinishedSetup(mapping);
+    let addressRow;
+    if (setup) {
+      // Not reachable yet: say where it will be, without offering to copy or open it.
+      addressRow = el('div', { className: 'address not-ready' }, el('code', { text: address }));
+    } else {
+      const copyButton = el('button', {
+        type: 'button',
+        className: 'btn small',
+        text: COPY_LABEL,
+        'aria-label': `Copy address for ${mapping.label}`,
+        onclick: (event) => copyText(address, event.currentTarget),
+      });
+      addressRow = el('div', { className: 'address' }, el('code', { text: address }), copyButton);
+      if (isSafeWebAddress(address)) {
+        addressRow.append(el('a', { className: 'btn small ghost', href: address, target: '_blank', rel: 'noopener noreferrer', text: 'Open' }));
+      }
     }
+    let cardClass = 'card service';
+    if (mapping.problem) cardClass += ' has-problem';
+    else if (setup && !setup.waiting) cardClass += ' has-warning';
     const target = isLocalTarget(mapping.target_ip) ? 'Your PC' : mapping.target_ip;
     return el(
       'article',
-      { className: mapping.problem ? 'card service has-problem' : 'card service' },
+      { className: cardClass },
       el(
         'div',
         { className: 'service-head' },
-        el('span', { className: `kind tone-${kind.tone}`, text: kind.badge }),
+        el('span', { className: `kind tone-${kind.tone}`, text: badge }),
         el('h3', { text: mapping.label }),
       ),
       el('p', { className: 'spec', text: mapping.spec }),
       mapping.problem ? el('p', { className: 'service-problem', role: 'alert', text: mapping.problem }) : null,
-      el('div', { className: 'row' }, el('span', { className: 'row-label', text: 'Friends connect to' }), addressRow),
+      setup
+        ? el('p', { className: setup.waiting ? 'service-setup is-pending' : 'service-setup is-problem', role: setup.waiting ? 'status' : 'alert', text: setup.text })
+        : null,
+      el('div', { className: 'row' }, el('span', { className: 'row-label', text: setup ? 'Friends will connect to' : 'Friends connect to' }), addressRow),
       mapping.kind === 'domain' ? el('p', { className: 'hint', text: 'Works with both http:// and https:// (your app handles HTTPS itself).' }) : null,
       el(
         'div',
@@ -395,16 +423,44 @@
   }
 
   // What the server said about itself. Until it has, nothing is ruled out.
+  // `autoHttps` lists the domains under which the server sets up HTTPS by
+  // itself for an `http` service; empty when it does not (or is too old to say).
   function serverInfo() {
     const info = view.status && view.status.server_info;
-    if (!info || !info.known) return { known: false, http: true, tls: true, domains: [], proxies: [] };
+    if (!info || !info.known) return { known: false, http: true, tls: true, domains: [], proxies: [], autoHttps: [] };
+    const approved = info.http && info.auto_https && Array.isArray(info.auto_https.domains) ? info.auto_https.domains.map(String) : [];
     return {
       known: true,
       http: Boolean(info.http),
       tls: Boolean(info.tls),
       domains: Array.isArray(info.domains) ? info.domains.map(String) : [],
       proxies: Array.isArray(info.proxies) ? info.proxies : [],
+      autoHttps: approved,
     };
+  }
+
+  // Whether `host` is an approved domain or a name below one.
+  function autoHttpsCovers(info, host) {
+    return info.autoHttps.some((domain) => host === domain || host.endsWith(`.${domain}`));
+  }
+
+  // The kind a new website starts as, or '' when the server takes none. With
+  // automatic HTTPS that is `http`: the server adds the secure address itself.
+  function defaultWebKind(info) {
+    if (info.autoHttps.length) return 'http';
+    return kindOffered('domain', info) ? 'domain' : '';
+  }
+
+  // The DNS steps for a name the server sets up HTTPS for, as list items.
+  function autoHttpsSteps(info) {
+    const ip = view.status && typeof view.status.server_ip === 'string' ? view.status.server_ip : '';
+    const record = ip.includes(':') ? 'AAAA' : 'A';
+    const target = ip ? `pointing to ${ip}` : 'pointing to this server\u2019s IP address (ask the server admin for it)';
+    return [
+      `Where you manage your domain, create a DNS record for the name (for example game.${info.autoHttps[0]}): type ${record}, ${target}. Switch off any proxy (\u201cDNS only\u201d in Cloudflare).`,
+      'Type that name here, fill in the port your app uses on this computer, and add the service.',
+      'The secure address is set up automatically, usually within a minute. The service\u2019s card shows the progress.',
+    ].map((text) => el('li', { text }));
   }
 
   // `domain` needs both listeners on the server; `http` and `tls` need one.
@@ -423,22 +479,40 @@
   // Greys out what the server does not offer and explains why.
   function describeServer() {
     const info = serverInfo();
+    const automatic = info.autoHttps.length > 0;
     const select = fields.kind();
-    for (const option of select.options) option.disabled = !kindOffered(option.value, info);
+    for (const option of select.options) {
+      option.disabled = !kindOffered(option.value, info);
+      if (option.value !== 'http') continue;
+      const name = automatic ? AUTO_HTTPS_LABEL : HTTP_LABEL;
+      if (option.textContent !== name) option.textContent = name;
+    }
     let kindHint = '';
     if (!info.http && !info.tls) {
       kindHint = 'This server does not share websites by domain name. Share the app\u2019s port with \u201cGame or app (TCP port)\u201d instead.';
     } else if (!info.http) {
       kindHint = 'This server only routes HTTPS domains, so only \u201cHTTPS passthrough\u201d websites can be shared by domain name.';
     } else if (!info.tls) {
-      kindHint = 'This server only routes plain HTTP domains, so only \u201cplain HTTP\u201d websites can be shared by domain name.';
+      kindHint = automatic
+        ? 'This server takes care of HTTPS itself, so the other website options are switched off.'
+        : 'This server only routes plain HTTP domains, so only \u201cplain HTTP\u201d websites can be shared by domain name.';
     }
     setText($('hint-kind'), kindHint);
     const list = $('domain-list');
     list.replaceChildren(...info.domains.map((host) => el('option', { value: host })));
-    $('hint-domain').textContent = info.domains.length
-      ? `This server serves: ${info.domains.join(', ')}. A new name has to be set up by the server admin first. To share a second app, a TCP port needs no new name.`
-      : 'Only a name the server admin has already set up will work; a new one cannot be made up here. To share a second app, a TCP port needs no new name.';
+    // A website the server sets up HTTPS for needs no admin, only a DNS record.
+    const guided = automatic && select.value === 'http';
+    const steps = $('steps-domain');
+    steps.replaceChildren(...(guided ? autoHttpsSteps(info) : []));
+    show(steps, guided);
+    fields.domain().placeholder = guided ? `game.${info.autoHttps[0]}` : 'play.example.com';
+    if (guided) {
+      $('hint-domain').textContent = `Use a name under one of the domains this server has approved: ${info.autoHttps.join(', ')}. It gets a secure https:// address automatically. How to add one:`;
+    } else {
+      $('hint-domain').textContent = info.domains.length
+        ? `This server serves: ${info.domains.join(', ')}. A new name has to be set up by the server admin first. To share a second app, a TCP port needs no new name.`
+        : 'Only a name the server admin has already set up will work; a new one cannot be made up here. To share a second app, a TCP port needs no new name.';
+    }
     const host = (view.status && view.status.public_host) || 'the server';
     $('hint-port').textContent = `Friends connect to ${host}:<port>. Each app needs its own port, and the app on this computer must use the same port number.`;
     return info;
@@ -484,8 +558,16 @@
     if (isWebKind(kind)) {
       const host = cleanHost(fields.domain().value);
       const local = parsePort(fields.local().value);
+      // With automatic HTTPS the approved domains decide what an `http` name
+      // may be; names the admin set up by hand keep working too.
+      const automatic = kind === 'http' && info.autoHttps.length > 0;
+      const secured = automatic && autoHttpsCovers(info, host);
       let problem = hostError(host);
-      if (!problem && info.domains.length && !info.domains.includes(host)) {
+      if (!problem && automatic) {
+        if (!secured && !info.domains.includes(host)) {
+          problem = `This server only sets up names under: ${info.autoHttps.join(', ')}. For a name under another domain, the server admin has to approve that domain first.`;
+        }
+      } else if (!problem && info.domains.length && !info.domains.includes(host)) {
         problem = `This server does not serve ${host}. Pick one of: ${info.domains.join(', ')}.`;
       }
       if (!kindOffered(kind, info)) errors.form = 'This server does not offer this kind of website sharing. Pick another option under \u201cWhat are you sharing?\u201d.';
@@ -493,7 +575,7 @@
       if (local === null) errors.local = 'Enter a port between 1 and 65535.';
       if (!problem && local !== null) {
         spec = `${kind}:${host}:${local}`;
-        address = `${kind === 'http' ? 'http' : 'https'}://${host}`;
+        address = `${kind === 'http' && !secured ? 'http' : 'https'}://${host}`;
       }
     } else {
       const port = parsePort(fields.port().value);
@@ -553,7 +635,7 @@
     $('save-button').textContent = mapping ? 'Save changes' : 'Add service';
     show($('presets'), !mapping);
     show($('presets').previousElementSibling, !mapping);
-    fields.kind().value = mapping ? mapping.kind : kindOffered('domain', serverInfo()) ? 'domain' : 'tcp';
+    fields.kind().value = mapping ? mapping.kind : defaultWebKind(serverInfo()) || 'tcp';
     resetField(fields.domain(), mapping ? mapping.domain : '');
     resetField(fields.local(), mapping && isWebKind(mapping.kind) ? mapping.local_port : '');
     resetField(fields.port(), mapping && !isWebKind(mapping.kind) ? mapping.public_port : '');
@@ -572,9 +654,10 @@
   }
 
   function applyPreset(preset) {
-    // A web preset on a server without domain routing shares the app's port.
-    const offered = kindOffered(preset.kind, serverInfo());
-    const kind = offered ? preset.kind : 'tcp';
+    // A web preset becomes the kind of website this server takes. On a server
+    // without domain routing it shares the app's port instead.
+    const kind = isWebKind(preset.kind) ? defaultWebKind(serverInfo()) || 'tcp' : preset.kind;
+    const offered = isWebKind(kind) === isWebKind(preset.kind);
     fields.kind().value = kind;
     resetField(fields.domain(), '');
     resetField(fields.local(), offered ? preset.local : '');

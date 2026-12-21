@@ -156,6 +156,18 @@ pub async fn connect_client(
 /// with no mappings, answered by a signed acknowledgement that carries the
 /// [`ServerInfo`]. Needs a server that speaks Init version 3.
 pub async fn fetch_server_info(server: &str, token: &SecretString) -> Result<ServerInfo> {
+    fetch_server_info_and_address(server, token)
+        .await
+        .map(|(info, _)| info)
+}
+
+/// [`fetch_server_info`], together with the address the server answered at.
+/// A dashboard that has never held a session learns from it where a DNS
+/// record for this server has to point.
+pub async fn fetch_server_info_and_address(
+    server: &str,
+    token: &SecretString,
+) -> Result<(ServerInfo, SocketAddr)> {
     let mut last_error = None;
     for address in resolve(server).await? {
         match handshake(
@@ -174,9 +186,10 @@ pub async fn fetch_server_info(server: &str, token: &SecretString) -> Result<Ser
                     .close(0_u32.into(), b"server info received");
                 // Let the close reach the server so it frees the handshake slot.
                 let _ = timeout(Duration::from_secs(1), handshake.endpoint.wait_idle()).await;
-                return handshake.ack.server_info.ok_or_else(|| {
+                let info = handshake.ack.server_info.ok_or_else(|| {
                     Error::Protocol("handshake acknowledgement has no server info".into())
-                });
+                })?;
+                return Ok((info, address));
             }
             Err(error) => last_error = Some(error),
         }

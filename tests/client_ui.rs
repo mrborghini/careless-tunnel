@@ -1,14 +1,17 @@
 //! Integration tests for the owner's loopback client dashboard.
 
 use std::{
+    collections::HashMap,
     fmt::Debug,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use assert_cmd::Command;
 use careless_tunnel::{
+    auto_https::AutoHttpsConfig,
     cli::{OwnerConfig, ServerConfig},
     client_ui::{
         self, CONTENT_SECURITY_POLICY, ClientUi, ClientUiOptions, ClientUiSettings, Mapping,
@@ -22,7 +25,8 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpSocket, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
+    sync::mpsc,
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -1264,6 +1268,13 @@ async fn dashboard_hot_reloads_a_live_owner_without_exposing_the_token() {
     assert_eq!(body["connected"], true);
     assert_eq!(body["mappings"][0]["local_reachable"], true);
     assert!(body["connected_since"].as_u64().unwrap() > 0);
+    // This server leaves HTTPS to the app: a plain HTTP name stays one.
+    assert_eq!(
+        body["mappings"][0]["public_address"],
+        "http://alpha.example.com"
+    );
+    assert_eq!(body["mappings"][0]["setup"], Value::Null);
+    assert_eq!(body["server_ip"], "127.0.0.1");
 
     for path in ["/", "/app.js", "/styles.css", "/api/status"] {
         let response = http(ui_addr, "GET", path, &[], None).await;
@@ -1652,6 +1663,7 @@ async fn dashboard_learns_the_served_domains_and_proxied_ports() {
             "tls": true,
             "domains": ["dnd.example.com"],
             "proxies": [{ "host": "dnd.example.com", "port": proxied_port }],
+            "auto_https": { "domains": [] },
         })
     );
 
@@ -1674,6 +1686,7 @@ async fn dashboard_learns_the_served_domains_and_proxied_ports() {
         "https://dnd.example.com"
     );
     assert_eq!(body["mappings"][0]["problem"], Value::Null);
+    assert_eq!(body["mappings"][0]["setup"], Value::Null);
     let response = add(ui_addr, "domain:dnd.example.com:30000").await;
     assert_eq!(response.status, 201, "{}", response.body);
 
@@ -1758,6 +1771,181 @@ async fn refused_mapping_is_flagged_on_its_own_card() {
     let body = status(ui_addr).await;
     assert_eq!(body["mappings"][0]["problem"], Value::Null);
     assert_eq!(body["last_error"], Value::Null);
+
+    owner.abort();
+    let _ = owner.await;
+    server.shutdown().await;
+}
+
+// --------------------------------------------------------- automatic HTTPS
+
+/// A server that sets up HTTPS by itself for names under `friend.example`.
+/// Nothing writes its status file here, so no name ever gets past pending.
+fn auto_https_server_config(temp: &TempDir) -> ServerConfig {
+    ServerConfig {
+        auto_https: Some(AutoHttpsConfig {
+            domains: vec!["friend.example".into()],
+            requests_path: temp.file("requests.json"),
+            status_path: temp.file("status.json"),
+        }),
+        ..server_config(true, false, &[], Vec::new())
+    }
+}
+
+/// The dashboard says which domains are approved and where a DNS record has
+/// to point before anything is shared, refuses a name outside them, and shows
+/// an approved name at its future `https://` address while it is set up.
+#[tokio::test]
+async fn approved_names_get_an_https_address_and_show_their_setup() {
+    let temp = TempDir::new("auto-https");
+    let server = start_server(auto_https_server_config(&temp)).await.unwrap();
+    let (owner, ui_addr) = start_paused_owner(server.quic_addr(), &temp).await;
+
+    let body = status(ui_addr).await;
+    assert_eq!(body["state"], "paused", "asking must not claim anything");
+    assert_eq!(
+        body["server_info"]["auto_https"],
+        json!({ "domains": ["friend.example"] })
+    );
+    // Known without a session: the form needs it to explain the DNS record.
+    assert_eq!(body["server_ip"], "127.0.0.1");
+
+    let response = add(ui_addr, "http:other.example.net:3000").await;
+    assert_eq!(response.status, 400, "{}", response.body);
+    let error = response.json()["error"].as_str().unwrap().to_owned();
+    assert!(
+        error.contains("only sets up names under: friend.example")
+            && error.contains("other.example.net")
+            && error.contains("server admin has to approve"),
+        "{error}"
+    );
+    assert_eq!(status(ui_addr).await["mappings"], json!([]));
+
+    let response = add(ui_addr, "http:dnd.friend.example:3000").await;
+    assert_eq!(response.status, 201, "{}", response.body);
+    wait_for_state(ui_addr, "connected").await;
+    let body = status(ui_addr).await;
+    let mapping = &body["mappings"][0];
+    assert_eq!(mapping["public_address"], "https://dnd.friend.example");
+    assert_eq!(mapping["problem"], Value::Null);
+    assert_eq!(mapping["setup"]["state"], "pending", "{body}");
+    let text = mapping["setup"]["text"].as_str().unwrap();
+    assert!(text.contains("usually takes about a minute"), "{text}");
+    assert_eq!(body["server_ip"], "127.0.0.1");
+
+    // A raw port next to it has no setup to show.
+    let (held, port) = claim_closed_port();
+    drop(held);
+    let response = add(ui_addr, &format!("tcp:{port}")).await;
+    assert_eq!(response.status, 201, "{}", response.body);
+    wait_for_state(ui_addr, "connected").await;
+    let body = status(ui_addr).await;
+    assert_eq!(body["mappings"][1]["setup"], Value::Null, "{body}");
+    assert_eq!(body["mappings"][0]["setup"]["state"], "pending", "{body}");
+
+    owner.abort();
+    let _ = owner.await;
+    server.shutdown().await;
+}
+
+/// Forwards UDP between clients and `server` and reports every new client
+/// address. Each QUIC connection an owner opens comes from a port of its own,
+/// so the reported addresses count its connections.
+async fn spawn_udp_relay(server: SocketAddr) -> (SocketAddr, mpsc::UnboundedReceiver<SocketAddr>) {
+    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = front.local_addr().unwrap();
+    let (seen, clients) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut upstreams: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+        let mut buffer = vec![0_u8; 65_536];
+        while let Ok((length, client)) = front.recv_from(&mut buffer).await {
+            let upstream = match upstreams.get(&client) {
+                Some(upstream) => upstream.clone(),
+                None => {
+                    let upstream = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                    upstream.connect(server).await.unwrap();
+                    upstreams.insert(client, upstream.clone());
+                    if seen.send(client).is_err() {
+                        return;
+                    }
+                    let (answers, front) = (upstream.clone(), front.clone());
+                    tokio::spawn(async move {
+                        let mut buffer = vec![0_u8; 65_536];
+                        while let Ok(length) = answers.recv(&mut buffer).await {
+                            if front.send_to(&buffer[..length], client).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                    upstream
+                }
+            };
+            let _ = upstream.send(&buffer[..length]).await;
+        }
+    });
+    (addr, clients)
+}
+
+/// The next new connection the relay sees within `wait`, if any.
+async fn next_connection(
+    connections: &mut mpsc::UnboundedReceiver<SocketAddr>,
+    wait: Duration,
+) -> Option<SocketAddr> {
+    timeout(wait, connections.recv()).await.ok().flatten()
+}
+
+/// While the server is still setting up HTTPS for one of the owner's names,
+/// the owner keeps asking how far it is, over short connections next to its
+/// session.
+#[tokio::test]
+async fn owner_keeps_asking_while_a_name_is_being_set_up() {
+    let temp = TempDir::new("auto-https-poll");
+    let server = start_server(auto_https_server_config(&temp)).await.unwrap();
+    let (relay, mut connections) = spawn_udp_relay(server.quic_addr()).await;
+    let (owner, ui_addr) = start_paused_owner(relay, &temp).await;
+    let asked = next_connection(&mut connections, Duration::from_secs(1)).await;
+    assert!(asked.is_some(), "the paused owner asks what is offered");
+
+    let response = add(ui_addr, "http:dnd.friend.example:3000").await;
+    assert_eq!(response.status, 201, "{}", response.body);
+    let session = next_connection(&mut connections, Duration::from_secs(5)).await;
+    assert!(session.is_some(), "the session itself");
+    wait_for_state(ui_addr, "connected").await;
+    for round in 1..=2 {
+        let asked = next_connection(&mut connections, Duration::from_secs(10)).await;
+        assert!(asked.is_some(), "question {round} never came");
+    }
+    // Asking does not disturb the session or what the dashboard shows.
+    let body = status(ui_addr).await;
+    assert_eq!(body["state"], "connected", "{body}");
+    assert_eq!(body["mappings"][0]["setup"]["state"], "pending", "{body}");
+
+    owner.abort();
+    let _ = owner.await;
+    server.shutdown().await;
+}
+
+/// With no name to set up, the owner holds its session and asks nothing next
+/// to it, even on a server that does set up HTTPS for others.
+#[tokio::test]
+async fn owner_asks_nothing_when_no_name_is_being_set_up() {
+    let temp = TempDir::new("auto-https-quiet");
+    let server = start_server(auto_https_server_config(&temp)).await.unwrap();
+    let (relay, mut connections) = spawn_udp_relay(server.quic_addr()).await;
+    let (owner, ui_addr) = start_paused_owner(relay, &temp).await;
+    let asked = next_connection(&mut connections, Duration::from_secs(1)).await;
+    assert!(asked.is_some(), "the paused owner asks what is offered");
+
+    let (held, port) = claim_closed_port();
+    drop(held);
+    assert_eq!(add(ui_addr, &format!("tcp:{port}")).await.status, 201);
+    let session = next_connection(&mut connections, Duration::from_secs(5)).await;
+    assert!(session.is_some(), "the session itself");
+    wait_for_state(ui_addr, "connected").await;
+    // Longer than the interval the owner would ask at.
+    let extra = next_connection(&mut connections, Duration::from_millis(6500)).await;
+    assert_eq!(extra, None, "nothing is being set up, so nothing is asked");
+    assert_eq!(status(ui_addr).await["state"], "connected");
 
     owner.abort();
     let _ = owner.await;

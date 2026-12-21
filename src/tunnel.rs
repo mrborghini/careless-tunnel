@@ -29,7 +29,7 @@ use crate::{
     Result,
     auto_https::registry::HostRegistry,
     cli::{OwnerConfig, ServerConfig},
-    client_ui::{OwnerLink, RESERVED_INHIBIT_API, ReservedSockets},
+    client_ui::{OwnerLink, RESERVED_INHIBIT_API, ReservedSockets, SetupWatch},
     crypto::SessionCrypto,
     domain::{
         DomainRouteKind, DomainSpec, MAX_PEEK_BYTES, PeekResult, extract_http_host, extract_tls_sni,
@@ -45,8 +45,9 @@ use crate::{
     },
     session::{
         ClientSession, ControlWriter, HANDSHAKE_TIMEOUT, ServerSession, accept_server_hello,
-        answer_info_request, connect_client, fetch_server_info, open_bi_with_timeout,
-        read_encrypted_record, receive_server_hello, reject_server_hello, write_encrypted_record,
+        answer_info_request, connect_client, fetch_server_info, fetch_server_info_and_address,
+        open_bi_with_timeout, read_encrypted_record, receive_server_hello, reject_server_hello,
+        write_encrypted_record,
     },
     socket::{BoundSocket, bind_public, bind_status, bind_tcp_addr},
     transport,
@@ -1727,7 +1728,7 @@ pub async fn run_owner_linked(mut config: OwnerConfig, mut link: Option<OwnerLin
                     // explain it before the first service is added. A server
                     // that is offline right now is asked again later.
                     tokio::select! {
-                        info = await_server_info(&config) => link.report_server_info(info),
+                        answer = await_server_info(&config) => report_server(link, answer),
                         _ = link.changed() => continue,
                         _ = shutdown_signal() => return Ok(()),
                     }
@@ -1770,6 +1771,7 @@ pub async fn run_owner_linked(mut config: OwnerConfig, mut link: Option<OwnerLin
                 established = true;
                 delay = Duration::from_secs(1);
                 if let Some(link) = &link {
+                    link.report_server_address(session.connection.remote_address().ip());
                     link.report_connected(session.server_info.clone());
                 }
                 info!(
@@ -1807,8 +1809,8 @@ pub async fn run_owner_linked(mut config: OwnerConfig, mut link: Option<OwnerLin
                     if matches!(error, Error::Rejected { .. }) && !link.knows_server() {
                         // The server is reachable but refused the request: ask
                         // what it does offer so the dashboard can say so.
-                        if let Some(info) = learn_server_info(&config).await {
-                            link.report_server_info(info);
+                        if let Some(answer) = learn_server_info(&config).await {
+                            report_server(link, answer);
                         }
                     }
                 }
@@ -1843,15 +1845,14 @@ async fn owner_link_changed(link: Option<&mut OwnerLink>) {
     }
 }
 
-/// Closes an owner session politely and waits briefly for the close to reach
-/// the server, so it releases the claims before the next session asks again.
-/// Best effort: an older server, or one that is offline, simply leaves the
-/// dashboard without server details.
-async fn learn_server_info(config: &OwnerConfig) -> Option<ServerInfo> {
-    match fetch_server_info(&config.server, &config.token).await {
-        Ok(info) => {
-            debug!(?info, "server described itself");
-            Some(info)
+/// Asks the server what it offers and notes where it answered. Best effort:
+/// an older server, or one that is offline, simply leaves the dashboard
+/// without server details.
+async fn learn_server_info(config: &OwnerConfig) -> Option<(ServerInfo, IpAddr)> {
+    match fetch_server_info_and_address(&config.server, &config.token).await {
+        Ok((info, address)) => {
+            debug!(?info, %address, "server described itself");
+            Some((info, address.ip()))
         }
         Err(error) => {
             debug!(%error, "could not ask the server what it offers");
@@ -1862,15 +1863,60 @@ async fn learn_server_info(config: &OwnerConfig) -> Option<ServerInfo> {
 
 /// Asks until the server answers. Only used while the owner is paused, so an
 /// older server that cannot answer costs one short connection per interval.
-async fn await_server_info(config: &OwnerConfig) -> ServerInfo {
+async fn await_server_info(config: &OwnerConfig) -> (ServerInfo, IpAddr) {
     loop {
-        if let Some(info) = learn_server_info(config).await {
-            return info;
+        if let Some(answer) = learn_server_info(config).await {
+            return answer;
         }
         sleep(SERVER_INFO_RETRY).await;
     }
 }
 
+/// Passes on what the server said about itself and where it answered.
+fn report_server(link: &OwnerLink, (info, address): (ServerInfo, IpAddr)) {
+    link.report_server_address(address);
+    link.report_server_info(info);
+}
+
+/// How often a connected owner asks how far the server is with setting up
+/// HTTPS for its hostnames. A certificate normally arrives within a minute,
+/// so the first minutes are watched closely.
+const SETUP_POLL_FAST: Duration = Duration::from_secs(5);
+/// How long after connecting [`SETUP_POLL_FAST`] applies.
+const SETUP_POLL_FAST_FOR: Duration = Duration::from_secs(180);
+/// The interval after that: what is still not ready then waits for a person
+/// (a DNS record, another name) or for one of the server's own retries.
+const SETUP_POLL_SLOW: Duration = Duration::from_secs(30);
+
+/// Keeps the dashboard's picture of the automatic HTTPS setup current while
+/// the server is still working on one of this owner's hostnames, and returns
+/// once all of them are ready. A question that fails is skipped: what the
+/// server said last stays.
+///
+/// It asks over short connections of its own and runs as a task of its own.
+/// As one more branch of the session loop it would cut off a control message
+/// that loop is in the middle of reading every time an answer came in.
+async fn watch_https_setup(server: String, token: SecretString, watch: SetupWatch) {
+    let connected_at = Instant::now();
+    while watch.awaits_https_setup() {
+        sleep(if connected_at.elapsed() < SETUP_POLL_FAST_FOR {
+            SETUP_POLL_FAST
+        } else {
+            SETUP_POLL_SLOW
+        })
+        .await;
+        match fetch_server_info(&server, &token).await {
+            Ok(info) => {
+                debug!(hosts = ?info.auto_https_hosts, "server reported on the HTTPS setup");
+                watch.report_server_info(info);
+            }
+            Err(error) => debug!(%error, "could not ask the server about the HTTPS setup"),
+        }
+    }
+}
+
+/// Closes an owner session politely and waits briefly for the close to reach
+/// the server, so it releases the claims before the next session asks again.
 async fn close_owner_session(session: &ClientSession, reason: &[u8]) {
     session.connection.close(0_u32.into(), reason);
     timeout(Duration::from_secs(1), session.endpoint.wait_idle())
@@ -1959,6 +2005,16 @@ async fn run_owner_session(
     )));
     let _cancel_on_exit = cancel.clone().drop_guard();
 
+    // Only a dashboard shows how far the server is with HTTPS for this
+    // owner's hostnames. Aborted with the session, like the workers above.
+    let setup_task = link.as_deref().map(|link| {
+        AbortOnDropHandle::new(tokio::spawn(watch_https_setup(
+            config.server.clone(),
+            config.token.clone(),
+            link.setup_watch(),
+        )))
+    });
+
     let result = loop {
         tokio::select! {
             _ = shutdown_signal() => break OwnerExit::Shutdown,
@@ -1984,6 +2040,7 @@ async fn run_owner_session(
     cancel.cancel();
     drop(tcp_task);
     drop(udp_task);
+    drop(setup_task);
     if let Some(power) = power {
         // Waits until the inhibitor API released its socket, so the next
         // session can bind it again right away.
