@@ -191,16 +191,21 @@ Rules worth knowing:
   `/etc/letsencrypt/live/<name>` gets its site at once, without a new request.
   The helper only ever deletes certificates it requested itself.
 - **No takeovers.** A name that any other Nginx site on the server already
-  uses is refused.
+  uses is refused. If another site has a regular expression or a variable as
+  its `server_name`, the helper cannot tell which names it answers for and
+  sets up no new hostname until that is gone (dashboards say so; the journal
+  names the reason). Hostnames that are served already are not affected.
 - **Limits.** At most 32 hostnames are tracked. When the list is full, a new
   name takes the place of the one claimed longest ago, unless that one was
   claimed within the last twelve hours (names of connected owners always
   were); then the new name waits and its dashboard says so. A failed
   certificate request is retried after
-  fifteen minutes at the earliest, and one run requests at most five
-  certificates. A name nobody has claimed for 30 days loses its site, and its
-  certificate if the helper requested it. A connected owner counts as claiming
-  its names.
+  fifteen minutes at the earliest, one pass requests at most five
+  certificates, and at most 40 are requested in any seven days. A name nobody
+  has claimed for 30 days loses its site. Its certificate, if the helper
+  requested it, is deleted a week later; a name that comes back before that
+  gets its site again without a new request. A connected owner counts as
+  claiming its names.
 - `--proxy-body-limit` sets Nginx's `client_max_body_size` for every site the
   installer and the helper manage (Nginx's default is 1 MB, too small for
   uploads in apps such as Foundry VTT).
@@ -600,7 +605,9 @@ Nginx when something changed and writes the status file. It runs commands with
 fixed argument lists and never through a shell. A change Nginx refuses is taken
 back, so the other sites of the server keep working. When the requests file
 changed while it ran, it goes through it once more before it ends (three times
-at most). `nginx`, `certbot` and `systemctl` are found through `PATH`.
+at most). A run starts no certificate request after twenty minutes and gives
+one request five minutes; the installer's unit stops a run after thirty.
+`nginx`, `certbot` and `systemctl` are found through `PATH`.
 
 Its messages are in the journal: `journalctl -u careless-tunnel-auto-https`.
 

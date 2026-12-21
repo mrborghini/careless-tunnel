@@ -136,6 +136,11 @@ pub struct AutoHttpsSyncArgs {
     /// Test hook: answer the DNS check for `<host>=<ip>[,<ip>...]` without a lookup.
     #[arg(long = "resolve", value_name = "HOST=IP[,IP]", hide = true)]
     pub resolve: Vec<String>,
+
+    /// Seconds a run pauses after each pass, before it looks at the requests
+    /// file once more. Bounds how often the server can make this command work.
+    #[arg(long, value_name = "SECONDS", default_value_t = 5, hide = true)]
+    pub min_interval: u64,
 }
 
 #[derive(Debug, Args)]
@@ -772,6 +777,7 @@ fn parse_sync_config(args: AutoHttpsSyncArgs) -> Result<SyncConfig> {
         body_limit: args.body_limit,
         letsencrypt_dir: absolute_path("--letsencrypt-dir", args.letsencrypt_dir)?,
         resolve_overrides,
+        min_interval: Duration::from_secs(args.min_interval.min(60)),
     })
 }
 

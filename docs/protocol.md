@@ -144,7 +144,7 @@ client's:
 | 0 pending | claimed, certificate and site not there yet | empty |
 | 1 ready | `https://<host>` is served | empty |
 | 2 dns | the name does not resolve to this server | the addresses it resolves to, comma separated; empty when it does not resolve |
-| 3 conflict | another site on the server uses the name | empty |
+| 3 conflict | another site on the server uses the name | empty; a short reason when the server cannot tell which names are free (another site answers for a pattern of names) |
 | 4 failed | setting it up failed; the server retries | a short reason |
 
 The decoder rejects duplicate approved domains, duplicate addresses, an

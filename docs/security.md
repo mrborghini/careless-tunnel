@@ -264,14 +264,38 @@ the only component of careless-tunnel that runs as root after installation,
   certificates only for names under domains the admin approved.
 - **No takeover of other sites.** The helper lists the `server_name`s of every
   other Nginx site and refuses a hostname that one of them uses, including
-  wildcard names. It only ever writes its own file.
+  wildcard names. Names it cannot compare, a regular expression (`~...`) or a
+  variable (`$hostname`), are not evaluated: while another site has one, no
+  new hostname is set up at all, because an exact name of the helper's would
+  take requests away from that site. Hostnames that are served already stay.
+  The helper only ever writes its own file.
 - **The relay cannot redirect a root write.** The status file and the helper's
   own state live in a directory only root can write. The relay reads the status
   file; it never chooses where root writes.
 - **Certificate requests are rationed.** A name must resolve to this server's
-  addresses before Certbot is run, a failed name waits fifteen minutes, and one
-  pass requests at most five certificates. That keeps a misbehaving token
-  holder, or a typo, away from Let's Encrypt's rate limits.
+  addresses before Certbot is run, a failed name waits fifteen minutes, one
+  pass requests at most five certificates and all passes of a week at most 40,
+  whatever the requests file asks for. A request is written down before it
+  starts, so a run that is stopped in the middle does not repeat it. That
+  keeps a misbehaving token holder, a compromised relay, or a typo, away from
+  Let's Encrypt's rate limits.
+- **Giving a name up does not cost its certificate at once.** A hostname that
+  is pushed out of the list or not claimed for 30 days loses its site, but a
+  certificate the helper requested is kept for another week and used again if
+  the name comes back. Filling the list with other names and letting the real
+  ones return therefore requests nothing. A failed request is remembered
+  across that as well.
+- **A wrong clock does not empty the list.** Hostnames are given up by the age
+  of their last claim. After the helper has not run for an hour (the server
+  was off, or its clock jumped), no name is given up for its age for seven
+  hours, in which the relay notes every name in use again. The helper's unit
+  is ordered after `time-sync.target`.
+- **One hostname cannot block the others.** Each name gets its challenge
+  server on its own; a name Nginx refuses (one too long for its hash tables,
+  say) waits fifteen minutes like a failed request while the rest are set up.
+- **The relay cannot keep root busy.** A run pauses for a few seconds before
+  it ends, so rewriting the requests file starts at most one pass every few
+  seconds, and a run starts no certificate request after twenty minutes.
 - **The hostname list can be filled.** The server tracks at most 32 hostnames.
   A full list drops the name claimed longest ago for a new one, but never one
   claimed within the last twelve hours, which covers every name a connected

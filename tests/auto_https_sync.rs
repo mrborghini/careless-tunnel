@@ -20,9 +20,10 @@ const HERE: &str = "203.0.113.7";
 const ELSEWHERE: &str = "198.51.100.9";
 
 /// Logs its arguments. `-T` prints the other sites' configuration followed by
-/// the helper's own file, as Nginx would. `-t` keeps a copy of the file it was
-/// asked to check and refuses a file that serves `$FAKE_NGINX_REJECTS` over
-/// HTTPS.
+/// the helper's own file, as Nginx would (under the path
+/// `$FAKE_SITE_LISTED_AS`, if set). `-t` keeps a copy of the file it was asked
+/// to check and refuses a file that serves `$FAKE_NGINX_REJECTS` over HTTPS or
+/// has a server named `$FAKE_NGINX_REJECTS_NAME` at all.
 const NGINX: &str = r#"#!/bin/sh
 printf 'nginx %s\n' "$*" >> "$FAKE_LOG"
 # With $FAKE_NGINX_NEEDS_CERTIFICATES, as the real one: a site whose
@@ -44,7 +45,7 @@ case "$1" in
     echo "nginx: configuration file /etc/nginx/nginx.conf test is successful" >&2
     cat "$FAKE_DIR/other-sites.conf"
     if [ -f "$FAKE_SITE" ]; then
-      printf '# configuration file %s:\n' "$FAKE_SITE"
+      printf '# configuration file %s:\n' "${FAKE_SITE_LISTED_AS:-$FAKE_SITE}"
       cat "$FAKE_SITE"
       echo
     fi
@@ -57,13 +58,20 @@ case "$1" in
       echo "nginx: [emerg] cannot load certificate" >&2
       exit 1
     fi
+    if [ -n "$FAKE_NGINX_REJECTS_NAME" ] && [ -f "$FAKE_SITE" ] \
+      && grep -q "server_name $FAKE_NGINX_REJECTS_NAME;" "$FAKE_SITE"; then
+      echo "nginx: [emerg] could not build server_names_hash, you should increase server_names_hash_bucket_size: 64" >&2
+      exit 1
+    fi
     echo "nginx: configuration file /etc/nginx/nginx.conf test is successful" >&2
     ;;
 esac
 "#;
 
 /// Logs its arguments. `certonly` creates the certificate unless the name is
-/// listed in `$FAKE_CERTBOT_FAILS`; `delete` removes it.
+/// listed in `$FAKE_CERTBOT_FAILS`; `delete` removes it. With
+/// `$FAKE_KEEP_STATE`, `certonly` keeps a copy there of what the helper had
+/// written down when the request began.
 const CERTBOT: &str = r#"#!/bin/sh
 printf 'certbot %s\n' "$*" >> "$FAKE_LOG"
 action="$1"
@@ -77,6 +85,9 @@ case "$action" in
     # A hostname that is claimed while a certificate is being requested.
     if [ -n "$FAKE_NEXT_REQUESTS" ] && [ -f "$FAKE_NEXT_REQUESTS" ]; then
       mv "$FAKE_NEXT_REQUESTS" "$FAKE_REQUESTS"
+    fi
+    if [ -n "$FAKE_KEEP_STATE" ]; then
+      cp "$FAKE_DIR/helper/sync-state.json" "$FAKE_KEEP_STATE"
     fi
     case " $FAKE_CERTBOT_FAILS " in
       *" $name "*)
@@ -274,6 +285,7 @@ impl Server {
             .arg(self.path("letsencrypt"))
             .args(["--domain", "friend.example", "--address", HERE])
             .args(["--upstream", "127.0.0.1:9080"])
+            .args(["--min-interval", "0"])
             .args(arguments);
         for entry in &self.resolve {
             command.args(["--resolve", entry]);
@@ -320,6 +332,23 @@ impl Server {
         fs::write(self.state_path(), state.to_string()).unwrap();
     }
 
+    /// Rewrites something the helper remembers about itself.
+    fn remember_overall(&self, field: &str, value: Value) {
+        let mut state = self.state();
+        state[field] = value;
+        fs::write(self.state_path(), state.to_string()).unwrap();
+    }
+
+    /// The hostnames the helper remembers, wanted or given up.
+    fn remembered(&self) -> Vec<String> {
+        self.state()["hosts"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     fn site(&self) -> Option<String> {
         fs::read_to_string(self.site_path()).ok()
     }
@@ -355,9 +384,15 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+fn delete(host: &str) -> String {
+    format!("certbot delete --non-interactive --cert-name {host}")
+}
+
 const TEST: &str = "nginx -t";
 const RELOAD: &str = "systemctl reload nginx";
 const DUMP: &str = "nginx -T";
+/// How long the certificate of a hostname that was given up is kept.
+const GRACE: u64 = 7 * 24 * 60 * 60;
 
 #[test]
 fn a_claimed_name_gets_a_certificate_and_a_site() {
@@ -600,6 +635,9 @@ fn a_failed_certificate_request_is_not_repeated_at_once() {
             TEST,
             RELOAD,
             &certonly("bad.friend.example"),
+            // Each name gets its challenge server when it is its turn.
+            TEST,
+            RELOAD,
             &certonly("good.friend.example"),
             TEST,
             RELOAD
@@ -855,11 +893,12 @@ fn a_name_nobody_claims_any_more_loses_its_site() {
     // Thirty days pass in which only one name is claimed again. Meanwhile
     // another site started to use one of the helper's certificates.
     let long_ago = unix_now() - RETENTION.as_secs() - 60;
-    for host in [
+    let unclaimed = [
         "issued.friend.example",
         "older.friend.example",
         "shared.friend.example",
-    ] {
+    ];
+    for host in unclaimed {
         server.remember(host, "last_claimed", long_ago);
     }
     server.write_requests(&json!({"version": 1, "hosts": [
@@ -872,50 +911,64 @@ fn a_name_nobody_claims_any_more_loses_its_site() {
         server.path("letsencrypt/live/shared.friend.example").display()
     ));
 
-    // The sites go first; a certificate is only deleted once nothing loaded
-    // by Nginx uses it, and only if the helper obtained it and nobody else
-    // uses it.
-    assert_eq!(
-        server.pass(),
-        [
-            DUMP,
-            TEST,
-            RELOAD,
-            "certbot delete --non-interactive --cert-name issued.friend.example"
-        ]
-    );
+    // The sites go at once. The certificates stay for now.
+    assert_eq!(server.pass(), [DUMP, TEST, RELOAD]);
     let site = server.site().unwrap();
     assert!(site.contains("server_name kept.friend.example;"));
     assert_eq!(site.matches("server_name").count(), 2);
-    assert!(!server.has_certificate("issued.friend.example"));
-    assert!(server.has_certificate("older.friend.example"));
-    assert!(server.has_certificate("shared.friend.example"));
+    assert!(all.iter().all(|host| server.has_certificate(host)));
     assert_eq!(server.status(), json!({"kept.friend.example": ready()}));
-    // The names are forgotten: nothing is tried again.
+    // Only the names whose certificate the helper obtained are remembered.
     assert_eq!(
-        server.state()["hosts"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .collect::<Vec<_>>(),
-        ["kept.friend.example"]
+        server.remembered(),
+        [
+            "issued.friend.example",
+            "kept.friend.example",
+            "shared.friend.example"
+        ]
     );
     assert_eq!(server.pass(), [DUMP]);
 
-    // When the last name goes, the file goes.
+    // A name that is claimed again in time gets its site back without a new
+    // certificate: giving names up and claiming them again requests nothing.
+    server.claim(&["kept.friend.example", "issued.friend.example"]);
+    assert_eq!(server.pass(), [DUMP, TEST, RELOAD]);
+    assert_eq!(server.status()["issued.friend.example"], ready());
+    assert!(
+        server.state()["hosts"]["issued.friend.example"]["retired_at"].is_null(),
+        "{}",
+        server.state()
+    );
+    server.remember("issued.friend.example", "last_claimed", long_ago);
+    server.claim(&["kept.friend.example"]);
+    assert_eq!(server.pass(), [DUMP, TEST, RELOAD]);
+
+    // A week after a name was given up its certificate is deleted, but only
+    // if the helper obtained it and no other site uses it.
+    let week_ago = unix_now() - GRACE;
+    server.remember("issued.friend.example", "retired_at", week_ago + 60);
+    server.remember("shared.friend.example", "retired_at", week_ago);
+    assert_eq!(server.pass(), [DUMP]);
+    server.remember("issued.friend.example", "retired_at", week_ago);
+    assert_eq!(server.pass(), [DUMP, &delete("issued.friend.example")]);
+    assert!(!server.has_certificate("issued.friend.example"));
+    assert!(server.has_certificate("older.friend.example"));
+    assert!(server.has_certificate("shared.friend.example"));
+    // The names are forgotten: nothing is tried again.
+    assert_eq!(server.remembered(), ["kept.friend.example"]);
+    assert_eq!(server.pass(), [DUMP]);
+
+    // When the last name goes, the file goes, and then no program is started
+    // at all until its certificate is due.
     server.remember("kept.friend.example", "last_claimed", long_ago);
     fs::remove_file(server.requests()).unwrap();
-    assert_eq!(
-        server.pass(),
-        [
-            DUMP,
-            TEST,
-            RELOAD,
-            "certbot delete --non-interactive --cert-name kept.friend.example"
-        ]
-    );
+    assert_eq!(server.pass(), [DUMP, TEST, RELOAD]);
     assert_eq!(server.site(), None);
     assert_eq!(server.status(), json!({}));
+    assert_eq!(server.pass(), [] as [&str; 0]);
+    server.remember("kept.friend.example", "retired_at", week_ago);
+    assert_eq!(server.pass(), [DUMP, &delete("kept.friend.example")]);
+    assert_eq!(server.remembered(), [] as [&str; 0]);
     assert_eq!(server.pass(), [] as [&str; 0]);
 }
 
@@ -930,8 +983,15 @@ fn a_certificate_stays_while_its_site_cannot_be_removed() {
     server.claim(&["stay.friend.example"]);
 
     // Nginx refuses the file without the old name, so the old file with the
-    // name stays, and with it the certificate that file needs.
-    let pass = server.pass_with(&[], &[("FAKE_NGINX_REJECTS", "stay.friend.example")]);
+    // name stays, and with it the certificate that file needs, however long
+    // ago the name was given up.
+    let rejects = [("FAKE_NGINX_REJECTS", "stay.friend.example")];
+    let pass = server.pass_with(&[], &rejects);
+    assert!(pass.success, "{}", pass.stderr);
+    assert_eq!(pass.programs, [DUMP, TEST]);
+    assert_eq!(server.site().unwrap(), before);
+    server.remember("gone.friend.example", "retired_at", unix_now() - GRACE);
+    let pass = server.pass_with(&[], &rejects);
     assert!(pass.success, "{}", pass.stderr);
     assert_eq!(pass.programs, [DUMP, TEST]);
     assert_eq!(server.site().unwrap(), before);
@@ -941,15 +1001,262 @@ fn a_certificate_stays_while_its_site_cannot_be_removed() {
     // The next pass that gets the site out also deletes the certificate.
     assert_eq!(
         server.pass(),
+        [DUMP, TEST, RELOAD, &delete("gone.friend.example")]
+    );
+    assert!(!server.site().unwrap().contains("gone.friend.example"));
+    assert!(!server.has_certificate("gone.friend.example"));
+}
+
+/// The first pass after the server was off for a while, or after its clock
+/// jumped, must not take every name for long forgotten.
+#[test]
+fn after_a_long_pause_no_name_is_given_up_for_its_age() {
+    let mut server = Server::new("pause");
+    server.claim(&["dnd.friend.example"]);
+    server.pass();
+    let site = server.site().unwrap();
+    let now = unix_now();
+    server.remember(
+        "dnd.friend.example",
+        "last_claimed",
+        now - RETENTION.as_secs() - 60,
+    );
+    server.remember_overall("last_run", json!(now - 2 * 60 * 60));
+    fs::remove_file(server.requests()).unwrap();
+
+    let pass = server.pass_with(&[], &[]);
+    assert!(pass.success, "{}", pass.stderr);
+    assert_eq!(pass.programs, [DUMP]);
+    assert!(
+        pass.stderr.is_empty() || !pass.stderr.contains("error"),
+        "{}",
+        pass.stderr
+    );
+    assert_eq!(server.site().unwrap(), site);
+    assert_eq!(server.status(), json!({"dnd.friend.example": ready()}));
+    // The hold lasts long enough for the server to note the names in use
+    // again, and is kept across passes.
+    let hold_until = server.state()["hold_until"].as_u64().unwrap();
+    assert!(hold_until > now + 6 * 60 * 60, "{}", server.state());
+    assert_eq!(server.pass(), [DUMP]);
+    assert_eq!(server.state()["hold_until"], hold_until);
+
+    // A name that was claimed in the meantime is as wanted as ever; one that
+    // was not goes once the hold is over.
+    server.remember_overall("hold_until", json!(now - 1));
+    assert_eq!(server.pass(), [DUMP, TEST, RELOAD]);
+    assert_eq!(server.site(), None);
+    assert!(server.has_certificate("dnd.friend.example"));
+}
+
+/// Nginx gives a regular expression name the request when no exact name
+/// matches, so a site of the helper's would take requests away from it.
+/// Which hostnames such a name matches cannot be told here.
+#[test]
+fn next_to_a_site_with_an_unreadable_name_no_new_name_is_set_up() {
+    let mut server = Server::new("opaque");
+    server.claim(&["old.friend.example"]);
+    server.pass();
+    let site = server.site().unwrap();
+
+    for name in [r"~^shop[0-9]+\.friend\.example$", "$hostname"] {
+        server.other_sites(&format!(
+            "{OTHER_SITES}# configuration file /etc/nginx/conf.d/shop.conf:\n\
+             server {{\n    listen 80;\n    server_name {name};\n}}\n"
+        ));
+        server.claim(&["old.friend.example", "new.friend.example"]);
+        let pass = server.pass_with(&[], &[]);
+        assert!(pass.success, "{name}: {}", pass.stderr);
+        // Not even a look at DNS: nothing is requested and nothing changes.
+        assert_eq!(pass.programs, [DUMP], "{name}");
+        // The name that was served before still is.
+        assert_eq!(
+            server.status(),
+            json!({
+                "new.friend.example": {
+                    "state": "conflict",
+                    "detail": "another site answers for a pattern of names",
+                },
+                "old.friend.example": ready(),
+            }),
+            "{name}"
+        );
+        assert_eq!(server.site().unwrap(), site, "{name}");
+    }
+
+    // Without that site the new name is set up like any other.
+    server.other_sites(OTHER_SITES);
+    assert_eq!(
+        server.pass(),
         [
             DUMP,
             TEST,
             RELOAD,
-            "certbot delete --non-interactive --cert-name gone.friend.example"
+            &certonly("new.friend.example"),
+            TEST,
+            RELOAD
         ]
     );
-    assert!(!server.site().unwrap().contains("gone.friend.example"));
-    assert!(!server.has_certificate("gone.friend.example"));
+    assert_eq!(server.status()["new.friend.example"], ready());
+}
+
+/// Nginx can refuse a name that is a perfectly good hostname (one that is too
+/// long for its tables, say). That name waits; the others are set up.
+#[test]
+fn a_name_nginx_refuses_does_not_stand_in_the_way_of_the_others() {
+    let mut server = Server::new("refused-name");
+    server.claim(&["aaa.friend.example", "good.friend.example"]);
+    let rejects = [("FAKE_NGINX_REJECTS_NAME", "aaa.friend.example")];
+    let pass = server.pass_with(&[], &rejects);
+    assert!(pass.success, "{}", pass.stderr);
+    assert_eq!(
+        pass.programs,
+        [
+            DUMP,
+            // The challenge server for the first name is refused ...
+            TEST,
+            // ... which does not keep the second from getting its own.
+            TEST,
+            RELOAD,
+            &certonly("good.friend.example"),
+            TEST,
+            RELOAD
+        ]
+    );
+    let refused = failed("nginx rejected the site configuration");
+    assert_eq!(
+        server.status(),
+        json!({"aaa.friend.example": refused, "good.friend.example": ready()})
+    );
+    assert!(!server.site().unwrap().contains("aaa.friend.example"));
+    // Let's Encrypt was asked once.
+    assert_eq!(server.state()["requests"].as_array().unwrap().len(), 1);
+
+    // The refused name is not tried on every pass either.
+    let pass = server.pass_with(&[], &rejects);
+    assert!(pass.success, "{}", pass.stderr);
+    assert_eq!(pass.programs, [DUMP]);
+    assert_eq!(server.status()["aaa.friend.example"], refused);
+
+    server.remember("aaa.friend.example", "last_failure", unix_now() - 901);
+    assert_eq!(
+        server.pass(),
+        [
+            DUMP,
+            TEST,
+            RELOAD,
+            &certonly("aaa.friend.example"),
+            TEST,
+            RELOAD
+        ]
+    );
+    assert_eq!(server.status()["aaa.friend.example"], ready());
+}
+
+/// Whatever the requests file asks for, the helper requests a limited number
+/// of certificates in a week.
+#[test]
+fn certificate_requests_have_a_budget_for_the_week() {
+    let mut server = Server::new("week");
+    let now = unix_now();
+    let week = 7 * 24 * 60 * 60;
+    let recent: Vec<u64> = (0..40).map(|index| now - 1000 - index).collect();
+    let seed = |requests: &[u64]| {
+        fs::write(
+            server.state_path(),
+            json!({"version": 1, "hosts": {}, "requests": requests, "last_run": now}).to_string(),
+        )
+        .unwrap();
+    };
+    seed(&recent);
+    server.claim(&["dnd.friend.example"]);
+    server.give_certificate("old.friend.example");
+    server.claim(&["dnd.friend.example", "old.friend.example"]);
+
+    assert_eq!(server.pass(), [DUMP, TEST, RELOAD]);
+    assert_eq!(
+        server.status(),
+        json!({
+            "dnd.friend.example": failed("too many certificate requests this week"),
+            // A name that needs no request is not held up.
+            "old.friend.example": ready(),
+        })
+    );
+    assert!(!server.has_certificate("dnd.friend.example"));
+
+    // Once one of those requests is more than a week old there is room for
+    // one more, and it is counted.
+    let mut aged = recent.clone();
+    aged[0] = now - week - 1;
+    let mut state = server.state();
+    state["requests"] = json!(aged);
+    fs::write(server.state_path(), state.to_string()).unwrap();
+    assert_eq!(
+        server.pass(),
+        [
+            DUMP,
+            TEST,
+            RELOAD,
+            &certonly("dnd.friend.example"),
+            TEST,
+            RELOAD
+        ]
+    );
+    assert_eq!(server.status()["dnd.friend.example"], ready());
+    assert_eq!(server.state()["requests"].as_array().unwrap().len(), 40);
+}
+
+/// A run can be stopped while Certbot works. What it asked Let's Encrypt for
+/// must be on record by then, or the next run would ask again at once.
+#[test]
+fn a_request_is_on_record_before_it_starts() {
+    let mut server = Server::new("on-record");
+    server.claim(&["dnd.friend.example"]);
+    let kept = server.path("state-during-request.json");
+    let pass = server.pass_with(&[], &[("FAKE_KEEP_STATE", kept.to_str().unwrap())]);
+    assert!(pass.success, "{}", pass.stderr);
+
+    let during: Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
+    let record = &during["hosts"]["dnd.friend.example"];
+    assert!(record["last_failure"].is_u64(), "{during}");
+    assert_eq!(record["issued_here"], false, "{during}");
+    assert_eq!(during["requests"].as_array().unwrap().len(), 1, "{during}");
+
+    // A run that starts from that record waits like after any failed request.
+    let finished = fs::read(server.state_path()).unwrap();
+    fs::remove_dir_all(server.path("letsencrypt/live")).unwrap();
+    fs::remove_file(server.site_path()).unwrap();
+    fs::copy(&kept, server.state_path()).unwrap();
+    assert_eq!(server.pass(), [DUMP]);
+    assert_eq!(
+        server.status(),
+        json!({"dnd.friend.example": failed("certificate request failed")})
+    );
+
+    // After the request succeeded nothing of the kind is left.
+    let after: Value = serde_json::from_slice(&finished).unwrap();
+    assert!(
+        after["hosts"]["dnd.friend.example"]["last_failure"].is_null(),
+        "{after}"
+    );
+    assert_eq!(after["hosts"]["dnd.friend.example"]["issued_here"], true);
+}
+
+/// Nginx names a file by the path it was included with, which need not be the
+/// spelling the helper was given.
+#[test]
+fn the_helpers_own_file_is_known_under_another_spelling_of_its_path() {
+    let mut server = Server::new("spelling");
+    server.claim(&["dnd.friend.example"]);
+    server.pass();
+    std::os::unix::fs::symlink(server.path("nginx"), server.path("linked")).unwrap();
+    let listed = server.path("linked/careless-tunnel-hosts.conf");
+
+    let pass = server.pass_with(&[], &[("FAKE_SITE_LISTED_AS", listed.to_str().unwrap())]);
+    assert!(pass.success, "{}", pass.stderr);
+    assert_eq!(pass.programs, [DUMP]);
+    assert_eq!(server.status(), json!({"dnd.friend.example": ready()}));
+    assert!(server.site().is_some());
 }
 
 #[test]

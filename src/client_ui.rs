@@ -1156,8 +1156,14 @@ fn setup_text(
             "Setting up the secure address. This usually takes about a minute.".into()
         }
         HostState::Dns => dns_text(detail, server_ip, advertised),
-        HostState::Conflict => {
+        HostState::Conflict if detail.is_empty() => {
             "This name is already used by another website on the server. Pick a different name."
+                .into()
+        }
+        // Not about this name: the server cannot tell which names are free.
+        HostState::Conflict => {
+            "The server cannot set up new names by itself at the moment: another website on it \
+             answers for a whole pattern of names. Ask the server admin to look at it."
                 .into()
         }
         HostState::Failed => {
@@ -2148,6 +2154,20 @@ mod tests {
             conflict.text,
             "This name is already used by another website on the server. Pick a different name."
         );
+        // With a detail the trouble is not this name, so no other name helps.
+        let pattern = setup_for(
+            HostState::Conflict,
+            "another site answers for a pattern of names",
+        );
+        assert_eq!(pattern.state, "conflict");
+        assert!(
+            pattern
+                .text
+                .starts_with("The server cannot set up new names by itself"),
+            "{}",
+            pattern.text
+        );
+        assert!(!pattern.text.contains("Pick a different name"));
 
         let failed = setup_for(HostState::Failed, "");
         assert_eq!(failed.state, "failed");

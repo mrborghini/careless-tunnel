@@ -75,6 +75,8 @@ pub struct SyncConfig {
     pub letsencrypt_dir: PathBuf,
     /// Test hook: fixed answers for the DNS check, by hostname.
     pub resolve_overrides: Vec<(String, Vec<IpAddr>)>,
+    /// How long a run pauses after each pass (`--min-interval`).
+    pub min_interval: Duration,
 }
 
 /// Whether `host` is one of the approved `domains` or below one of them.
@@ -277,7 +279,7 @@ pub fn read_state_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     // Without those flags the path is at least looked at first. Automatic
     // HTTPS has no privileged reader on such a system.
