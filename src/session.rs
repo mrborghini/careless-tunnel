@@ -435,9 +435,10 @@ pub async fn reject_server_hello(
     Ok(())
 }
 
-/// A version 2 client cannot parse the info block, so it gets none.
+/// The info block in the layout the client's Init version can parse: none for
+/// version 2, and no automatic HTTPS details for version 3.
 fn info_for(init: &InitFrame, server_info: &ServerInfo) -> Option<ServerInfo> {
-    (init.version >= INIT_VERSION).then(|| server_info.clone())
+    server_info.for_init_version(init.version)
 }
 
 /// Answers an Init that has no mappings: a signed acknowledgement carrying the
@@ -449,6 +450,7 @@ pub async fn answer_info_request(
     deadline: Instant,
 ) -> Result<()> {
     let mut ack = HandshakeAck {
+        init_version: hello.init.version,
         server_nonce: [0; 12],
         mappings: Vec::new(),
         domain_mappings: Vec::new(),
@@ -481,6 +483,7 @@ pub async fn accept_server_hello(
     deadline: Instant,
 ) -> Result<ServerSession> {
     let mut ack = HandshakeAck {
+        init_version: hello.init.version,
         server_nonce: [0; 12],
         mappings,
         domain_mappings,
@@ -594,6 +597,7 @@ mod tests {
 
     fn faithful_ack(ports: &[PortSpec], domains: &[DomainSpec]) -> HandshakeAck {
         HandshakeAck {
+            init_version: crate::protocol::INIT_VERSION_LEGACY,
             server_nonce: [1; 12],
             mappings: ports
                 .iter()

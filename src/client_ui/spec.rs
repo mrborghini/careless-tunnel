@@ -640,7 +640,7 @@ mod tests {
             http_enabled,
             tls_enabled,
             domains: domains.iter().map(|host| (*host).to_owned()).collect(),
-            proxies: Vec::new(),
+            ..ServerInfo::default()
         };
         let objection =
             |spec: &str, info: &ServerInfo| OwnerSpec::parse(spec).unwrap().server_objection(info);

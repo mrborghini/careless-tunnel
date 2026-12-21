@@ -13,17 +13,27 @@ use crate::{
 
 pub const MAGIC: &[u8; 4] = b"CTUN";
 /// Record version: bound into every sealed record's associated data and into
-/// UDP datagram headers. Unchanged by Init version 3.
+/// UDP datagram headers. Unchanged by Init versions 3 and 4.
 pub const VERSION: u8 = 2;
 /// Oldest Init version a server still accepts. Its acknowledgement carries no
 /// [`ServerInfo`].
 pub const INIT_VERSION_LEGACY: u8 = 2;
-/// Init version sent by this build. The server answers it with an
-/// acknowledgement that ends in a [`ServerInfo`] block, and accepts an owner
-/// Init without mappings as a request for that information alone.
-pub const INIT_VERSION: u8 = 3;
+/// First Init version the server answers with an acknowledgement that ends in
+/// a [`ServerInfo`] block, and for which it accepts an owner Init without
+/// mappings as a request for that information alone.
+pub const INIT_VERSION_INFO: u8 = 3;
+/// Init version sent by this build. Its [`ServerInfo`] block also says under
+/// which domains the server sets up HTTPS by itself, and how far that setup
+/// is for each claimed hostname.
+pub const INIT_VERSION: u8 = 4;
 /// Most reverse-proxied ports a server may advertise in its [`ServerInfo`].
 pub const MAX_SERVER_PROXIES: usize = 16;
+/// Most approved domains a server may advertise for automatic HTTPS.
+pub const MAX_AUTO_HTTPS_DOMAINS: usize = 16;
+/// Most hostnames whose automatic HTTPS state a server tracks and reports.
+pub const MAX_AUTO_HTTPS_HOSTS: usize = 32;
+/// Longest [`HostStatus::detail`], in bytes.
+pub const MAX_HOST_DETAIL: usize = 120;
 pub const MAX_CONTROL_FRAME: usize = 64 * 1024;
 pub const MAX_ERROR_MESSAGE: usize = 256;
 /// Largest plaintext carried by one `KIND_TCP_DATA` record.
@@ -140,10 +150,13 @@ pub struct InitUnsigned {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeAck {
+    /// Init version this acknowledgement answers. It selects the layout of
+    /// the [`ServerInfo`] block and is not itself on the wire.
+    pub init_version: u8,
     pub server_nonce: [u8; 12],
     pub mappings: Vec<MappingAck>,
     pub domain_mappings: Vec<DomainMappingAck>,
-    /// Present exactly when the Init used [`INIT_VERSION`] or newer.
+    /// Present exactly when the Init used [`INIT_VERSION_INFO`] or newer.
     pub server_info: Option<ServerInfo>,
     pub mac: [u8; 32],
 }
@@ -169,18 +182,117 @@ pub struct ServerInfo {
     pub domains: Vec<String>,
     /// Ports published through an HTTPS reverse proxy (`serve --https-proxy`).
     pub proxies: Vec<ProxiedPort>,
+    /// Domains under which the server sets up HTTPS by itself for an `http:`
+    /// hostname an owner claims (`serve --auto-https-domain`). Empty when the
+    /// server does not do that. Only sent to Init version 4 clients.
+    pub auto_https_domains: Vec<String>,
+    /// How far that setup is for each hostname the server tracks. Only sent
+    /// to Init version 4 clients.
+    pub auto_https_hosts: Vec<HostStatus>,
+}
+
+/// Where the automatic HTTPS setup of one hostname stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum HostState {
+    /// Claimed; the certificate and site are not there yet.
+    Pending = 0,
+    /// `https://<host>` is being served.
+    Ready = 1,
+    /// The name does not resolve to this server. The detail lists the
+    /// addresses it resolves to, comma separated, or is empty for none.
+    Dns = 2,
+    /// Another site on the server already uses the name.
+    Conflict = 3,
+    /// Setting it up failed; the server retries. The detail says what failed.
+    Failed = 4,
+}
+
+impl HostState {
+    pub fn from_byte(value: u8) -> Result<Self> {
+        match value {
+            0 => Ok(Self::Pending),
+            1 => Ok(Self::Ready),
+            2 => Ok(Self::Dns),
+            3 => Ok(Self::Conflict),
+            4 => Ok(Self::Failed),
+            _ => Err(Error::Protocol(format!("unknown hostname state {value}"))),
+        }
+    }
+
+    /// Stable lowercase name, used in files and in the dashboard API.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Ready => "ready",
+            Self::Dns => "dns",
+            Self::Conflict => "conflict",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::Pending,
+            Self::Ready,
+            Self::Dns,
+            Self::Conflict,
+            Self::Failed,
+        ]
+        .into_iter()
+        .find(|state| state.as_str() == name)
+    }
+}
+
+/// The automatic HTTPS state of one hostname.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostStatus {
+    pub host: String,
+    pub state: HostState,
+    /// Short machine-made addition to the state, at most [`MAX_HOST_DETAIL`]
+    /// bytes; see [`HostState`]. Never shown without the dashboard's own text.
+    pub detail: String,
 }
 
 impl ServerInfo {
     /// Checks that a client will accept this block: within the limits, with
-    /// normalized hostnames and no duplicate domain or proxied port.
+    /// normalized hostnames and no duplicate domain, proxied port or hostname
+    /// state.
     pub fn validated(self) -> Result<Self> {
         let mut encoded = Vec::new();
-        put_server_info(&mut encoded, &self)?;
+        put_server_info(&mut encoded, &self, INIT_VERSION)?;
         let mut cursor = Cursor::new(&encoded);
-        cursor.server_info()?;
+        cursor.server_info(INIT_VERSION)?;
         cursor.finish()?;
         Ok(self)
+    }
+
+    /// What a client that sent Init `version` is told: nothing before
+    /// [`INIT_VERSION_INFO`], and no automatic HTTPS details before
+    /// [`INIT_VERSION`], whose layouts cannot carry them.
+    pub fn for_init_version(&self, version: u8) -> Option<Self> {
+        if version < INIT_VERSION_INFO {
+            return None;
+        }
+        let mut info = self.clone();
+        if version < INIT_VERSION {
+            info.auto_https_domains.clear();
+            info.auto_https_hosts.clear();
+        }
+        Some(info)
+    }
+
+    /// Whether the server sets up HTTPS by itself for `host` when an owner
+    /// claims it as an `http:` route.
+    pub fn auto_https_covers(&self, host: &str) -> bool {
+        crate::auto_https::eligible(host, &self.auto_https_domains)
+    }
+
+    /// The reported automatic HTTPS state of `host`, if the server tracks it.
+    pub fn host_status(&self, host: &str) -> Option<&HostStatus> {
+        self.auto_https_hosts
+            .iter()
+            .find(|status| status.host == host)
     }
 
     /// The proxy hostname that publishes TCP `port`, if any.
@@ -277,14 +389,14 @@ pub enum TcpOpen {
 }
 
 /// An Init without mappings only asks for the server's [`ServerInfo`]. It needs
-/// Init version 3 and the owner role.
+/// Init version 3 or newer and the owner role.
 fn check_init_shape(version: u8, role: SessionRole, is_empty: bool) -> Result<()> {
     if !(INIT_VERSION_LEGACY..=INIT_VERSION).contains(&version) {
         return Err(Error::Protocol(format!(
             "unsupported protocol version {version}"
         )));
     }
-    if is_empty && (version < INIT_VERSION || role != SessionRole::Owner) {
+    if is_empty && (version < INIT_VERSION_INFO || role != SessionRole::Owner) {
         return Err(Error::Protocol(
             "request must contain at least one port or domain".into(),
         ));
@@ -393,8 +505,14 @@ pub fn encode_ack_unsigned(value: &HandshakeAck) -> Result<Vec<u8>> {
         output.extend_from_slice(&mapping.id.to_be_bytes());
         put_domain_spec(&mut output, &mapping.spec)?;
     }
-    if let Some(info) = &value.server_info {
-        put_server_info(&mut output, info)?;
+    match (&value.server_info, value.init_version >= INIT_VERSION_INFO) {
+        (Some(info), true) => put_server_info(&mut output, info, value.init_version)?,
+        (None, false) => {}
+        _ => {
+            return Err(Error::Protocol(
+                "acknowledgement and Init version disagree about server info".into(),
+            ));
+        }
     }
     Ok(output)
 }
@@ -409,7 +527,9 @@ fn put_host(output: &mut Vec<u8>, host: &str) -> Result<()> {
     Ok(())
 }
 
-fn put_server_info(output: &mut Vec<u8>, info: &ServerInfo) -> Result<()> {
+/// Writes the info block in the layout of Init `version`: version 3 ends after
+/// the proxied ports, version 4 adds the automatic HTTPS lists.
+fn put_server_info(output: &mut Vec<u8>, info: &ServerInfo, version: u8) -> Result<()> {
     if info.domains.len() > MAX_DOMAINS {
         return Err(Error::Protocol("too many advertised domains".into()));
     }
@@ -428,6 +548,29 @@ fn put_server_info(output: &mut Vec<u8>, info: &ServerInfo) -> Result<()> {
         }
         put_host(output, &proxy.host)?;
         output.extend_from_slice(&proxy.port.to_be_bytes());
+    }
+    if version < INIT_VERSION {
+        return Ok(());
+    }
+    if info.auto_https_domains.len() > MAX_AUTO_HTTPS_DOMAINS {
+        return Err(Error::Protocol("too many automatic HTTPS domains".into()));
+    }
+    if info.auto_https_hosts.len() > MAX_AUTO_HTTPS_HOSTS {
+        return Err(Error::Protocol("too many automatic HTTPS hostnames".into()));
+    }
+    output.extend_from_slice(&(info.auto_https_domains.len() as u16).to_be_bytes());
+    for domain in &info.auto_https_domains {
+        put_host(output, domain)?;
+    }
+    output.extend_from_slice(&(info.auto_https_hosts.len() as u16).to_be_bytes());
+    for status in &info.auto_https_hosts {
+        put_host(output, &status.host)?;
+        output.push(status.state as u8);
+        if status.detail.len() > MAX_HOST_DETAIL {
+            return Err(Error::Protocol("hostname state detail is too long".into()));
+        }
+        output.extend_from_slice(&(status.detail.len() as u16).to_be_bytes());
+        output.extend_from_slice(status.detail.as_bytes());
     }
     Ok(())
 }
@@ -517,14 +660,15 @@ pub fn decode_handshake_response(bytes: &[u8], init_version: u8) -> Result<Hands
                     spec: cursor.domain_spec()?,
                 });
             }
-            let server_info = if init_version >= INIT_VERSION {
-                Some(cursor.server_info()?)
+            let server_info = if init_version >= INIT_VERSION_INFO {
+                Some(cursor.server_info(init_version)?)
             } else {
                 None
             };
             let mac = cursor.array()?;
             cursor.finish()?;
             Ok(HandshakeResponse::Ack(HandshakeAck {
+                init_version,
                 server_nonce,
                 mappings,
                 domain_mappings,
@@ -874,7 +1018,7 @@ impl<'a> Cursor<'a> {
         Ok(version)
     }
 
-    fn server_info(&mut self) -> Result<ServerInfo> {
+    fn server_info(&mut self, version: u8) -> Result<ServerInfo> {
         let flags = self.byte()?;
         if flags & !0b11 != 0 {
             return Err(Error::Protocol("unknown server info flags".into()));
@@ -906,11 +1050,50 @@ impl<'a> Cursor<'a> {
             }
             proxies.push(ProxiedPort { host, port });
         }
+        let mut auto_https_domains = Vec::new();
+        let mut auto_https_hosts: Vec<HostStatus> = Vec::new();
+        if version >= INIT_VERSION {
+            let count = self.u16()? as usize;
+            if count > MAX_AUTO_HTTPS_DOMAINS {
+                return Err(Error::Protocol("too many automatic HTTPS domains".into()));
+            }
+            for _ in 0..count {
+                let domain = self.domain_host()?;
+                if auto_https_domains.contains(&domain) {
+                    return Err(Error::Protocol("duplicate automatic HTTPS domain".into()));
+                }
+                auto_https_domains.push(domain);
+            }
+            let count = self.u16()? as usize;
+            if count > MAX_AUTO_HTTPS_HOSTS {
+                return Err(Error::Protocol("too many automatic HTTPS hostnames".into()));
+            }
+            for _ in 0..count {
+                let host = self.domain_host()?;
+                if auto_https_hosts.iter().any(|status| status.host == host) {
+                    return Err(Error::Protocol("duplicate automatic HTTPS hostname".into()));
+                }
+                let state = HostState::from_byte(self.byte()?)?;
+                let length = self.u16()? as usize;
+                if length > MAX_HOST_DETAIL {
+                    return Err(Error::Protocol("hostname state detail is too long".into()));
+                }
+                let detail = String::from_utf8(self.take(length)?.to_vec())
+                    .map_err(|_| Error::Protocol("hostname state detail is not UTF-8".into()))?;
+                auto_https_hosts.push(HostStatus {
+                    host,
+                    state,
+                    detail,
+                });
+            }
+        }
         Ok(ServerInfo {
             http_enabled: flags & 0b01 != 0,
             tls_enabled: flags & 0b10 != 0,
             domains,
             proxies,
+            auto_https_domains,
+            auto_https_hosts,
         })
     }
 
@@ -1099,6 +1282,7 @@ mod tests {
     #[test]
     fn handshake_ack_round_trip_with_domains() {
         let response = HandshakeResponse::Ack(HandshakeAck {
+            init_version: INIT_VERSION_LEGACY,
             server_nonce: [3; 12],
             mappings: vec![MappingAck {
                 id: 1,
@@ -1128,10 +1312,13 @@ mod tests {
             encoded.len(),
             1 + 12 + (2 + 5) + (2 + 2 + 1 + 2 + 15 + 2) + 32
         );
-        // A version 3 client insists on the server info block.
-        assert!(decode_handshake_response(&encoded, INIT_VERSION).is_err());
+        // Newer clients insist on the server info block.
+        for version in [INIT_VERSION_INFO, INIT_VERSION] {
+            assert!(decode_handshake_response(&encoded, version).is_err());
+        }
     }
 
+    /// What a version 3 server could say.
     fn server_info() -> ServerInfo {
         ServerInfo {
             http_enabled: false,
@@ -1141,11 +1328,33 @@ mod tests {
                 host: "dnd.example.com".into(),
                 port: 30000,
             }],
+            ..ServerInfo::default()
         }
     }
 
-    fn ack_with(info: ServerInfo) -> HandshakeAck {
+    fn auto_https_info() -> ServerInfo {
+        ServerInfo {
+            http_enabled: true,
+            auto_https_domains: vec!["friend.example".into(), "example.org".into()],
+            auto_https_hosts: vec![
+                HostStatus {
+                    host: "dnd.friend.example".into(),
+                    state: HostState::Ready,
+                    detail: String::new(),
+                },
+                HostStatus {
+                    host: "maps.friend.example".into(),
+                    state: HostState::Dns,
+                    detail: "203.0.113.9, 2001:db8::9".into(),
+                },
+            ],
+            ..server_info()
+        }
+    }
+
+    fn ack_for(version: u8, info: ServerInfo) -> HandshakeAck {
         HandshakeAck {
+            init_version: version,
             server_nonce: [3; 12],
             mappings: Vec::new(),
             domain_mappings: Vec::new(),
@@ -1154,8 +1363,158 @@ mod tests {
         }
     }
 
+    fn ack_with(info: ServerInfo) -> HandshakeAck {
+        ack_for(INIT_VERSION, info)
+    }
+
     #[test]
-    fn handshake_ack_round_trips_server_info_for_version_3_only() {
+    fn version_3_acknowledgement_layout_is_frozen() {
+        let response = HandshakeResponse::Ack(ack_for(INIT_VERSION_INFO, server_info()));
+        let encoded = encode_handshake_response(&response).unwrap();
+        // tag, nonce, two empty counts, flags, two domains, one proxy, MAC.
+        assert_eq!(
+            encoded.len(),
+            1 + 12 + 2 + 2 + 1 + (2 + 2 + 15 + 2 + 16) + (2 + 2 + 15 + 2) + 32
+        );
+        assert_eq!(
+            decode_handshake_response(&encoded, INIT_VERSION_INFO).unwrap(),
+            response
+        );
+        // A version 3 client is never sent the automatic HTTPS lists, and a
+        // version 4 client insists on them.
+        let extended = ack_for(INIT_VERSION_INFO, auto_https_info());
+        assert_eq!(
+            encode_ack_unsigned(&extended).unwrap(),
+            encode_ack_unsigned(&ack_for(INIT_VERSION_INFO, server_info()))
+                .unwrap()
+                .iter()
+                .enumerate()
+                // Only the flags byte differs (http_enabled).
+                .map(|(index, byte)| if index == 1 + 12 + 2 + 2 {
+                    byte | 1
+                } else {
+                    *byte
+                })
+                .collect::<Vec<_>>()
+        );
+        assert!(decode_handshake_response(&encoded, INIT_VERSION).is_err());
+        assert_eq!(
+            auto_https_info().for_init_version(INIT_VERSION_INFO),
+            Some(ServerInfo {
+                http_enabled: true,
+                ..server_info()
+            })
+        );
+        assert_eq!(
+            auto_https_info().for_init_version(INIT_VERSION_LEGACY),
+            None
+        );
+        assert_eq!(
+            auto_https_info().for_init_version(INIT_VERSION),
+            Some(auto_https_info())
+        );
+        // The Init version and the presence of the block must agree.
+        let mut missing = ack_for(INIT_VERSION, server_info());
+        missing.server_info = None;
+        assert!(encode_ack_unsigned(&missing).is_err());
+        assert!(encode_ack_unsigned(&ack_for(INIT_VERSION_LEGACY, server_info())).is_err());
+    }
+
+    #[test]
+    fn version_4_acknowledgement_round_trips_automatic_https_details() {
+        assert_eq!(auto_https_info().validated().unwrap(), auto_https_info());
+        let info = auto_https_info();
+        assert!(info.auto_https_covers("dnd.friend.example"));
+        assert!(info.auto_https_covers("example.org"));
+        assert!(!info.auto_https_covers("friend.example.org.evil.test"));
+        assert_eq!(
+            info.host_status("maps.friend.example")
+                .map(|status| status.state),
+            Some(HostState::Dns)
+        );
+        assert!(info.host_status("other.friend.example").is_none());
+        for state in [
+            HostState::Pending,
+            HostState::Ready,
+            HostState::Dns,
+            HostState::Conflict,
+            HostState::Failed,
+        ] {
+            assert_eq!(HostState::from_byte(state as u8).unwrap(), state);
+            assert_eq!(HostState::from_name(state.as_str()), Some(state));
+        }
+        assert!(HostState::from_byte(5).is_err());
+        assert_eq!(HostState::from_name("done"), None);
+
+        let response = HandshakeResponse::Ack(ack_with(auto_https_info()));
+        let encoded = encode_handshake_response(&response).unwrap();
+        assert_eq!(
+            decode_handshake_response(&encoded, INIT_VERSION).unwrap(),
+            response
+        );
+        assert!(decode_handshake_response(&encoded, INIT_VERSION_INFO).is_err());
+        for length in 0..encoded.len() {
+            assert!(decode_handshake_response(&encoded[..length], INIT_VERSION).is_err());
+        }
+    }
+
+    #[test]
+    fn automatic_https_details_reject_oversized_and_malformed_lists() {
+        let mut too_many_domains = auto_https_info();
+        too_many_domains.auto_https_domains = (0..=MAX_AUTO_HTTPS_DOMAINS)
+            .map(|index| format!("d{index}.example"))
+            .collect();
+        let mut too_many_hosts = auto_https_info();
+        too_many_hosts.auto_https_hosts = (0..=MAX_AUTO_HTTPS_HOSTS)
+            .map(|index| HostStatus {
+                host: format!("h{index}.friend.example"),
+                state: HostState::Pending,
+                detail: String::new(),
+            })
+            .collect();
+        let mut long_detail = auto_https_info();
+        long_detail.auto_https_hosts[0].detail = "x".repeat(MAX_HOST_DETAIL + 1);
+        let mut empty_host = auto_https_info();
+        empty_host.auto_https_hosts[0].host.clear();
+        for bad in [too_many_domains, too_many_hosts, long_detail, empty_host] {
+            assert!(encode_ack_unsigned(&ack_with(bad)).is_err());
+        }
+        let mut full_detail = auto_https_info();
+        full_detail.auto_https_hosts[0].detail = "x".repeat(MAX_HOST_DETAIL);
+        assert!(full_detail.validated().is_ok());
+
+        // Encodable but not acceptable: a repeated domain, a repeated
+        // hostname, and a name that is not normalized.
+        let mut repeated_domain = auto_https_info();
+        repeated_domain
+            .auto_https_domains
+            .push("friend.example".into());
+        let mut repeated_host = auto_https_info();
+        repeated_host
+            .auto_https_hosts
+            .push(repeated_host.auto_https_hosts[0].clone());
+        let mut upper = auto_https_info();
+        upper.auto_https_hosts[0].host = "DND.friend.example".into();
+        for bad in [repeated_domain, repeated_host, upper] {
+            assert!(bad.clone().validated().is_err());
+            let encoded =
+                encode_handshake_response(&HandshakeResponse::Ack(ack_with(bad))).unwrap();
+            assert!(decode_handshake_response(&encoded, INIT_VERSION).is_err());
+        }
+        // An unknown state byte: the last hostname has no detail, so its state
+        // sits three bytes before the MAC.
+        let mut info = auto_https_info();
+        info.auto_https_hosts[1].detail.clear();
+        let mut encoded =
+            encode_handshake_response(&HandshakeResponse::Ack(ack_with(info))).unwrap();
+        let state_at = encoded.len() - 32 - 2 - 1;
+        assert_eq!(encoded[state_at], HostState::Dns as u8);
+        encoded[state_at] = 9;
+        assert!(decode_handshake_response(&encoded, INIT_VERSION).is_err());
+    }
+
+    #[test]
+    fn handshake_ack_round_trips_server_info_for_versions_with_it_only() {
         assert_eq!(server_info().validated().unwrap(), server_info());
         let response = HandshakeResponse::Ack(ack_with(server_info()));
         let encoded = encode_handshake_response(&response).unwrap();
@@ -1223,7 +1582,7 @@ mod tests {
     }
 
     #[test]
-    fn init_without_mappings_needs_version_3_and_the_owner_role() {
+    fn init_without_mappings_needs_version_3_or_newer_and_the_owner_role() {
         let mut value = init();
         value.ports.clear();
         value.domains.clear();
@@ -1240,7 +1599,11 @@ mod tests {
         let mut downgraded = encoded.clone();
         downgraded[4] = INIT_VERSION_LEGACY;
         assert!(decode_init(&downgraded).is_err());
-        for version in [0, 1, 4, 255] {
+        // Version 3 may ask too.
+        let mut older = encoded.clone();
+        older[4] = INIT_VERSION_INFO;
+        assert_eq!(decode_init(&older).unwrap().version, INIT_VERSION_INFO);
+        for version in [0, 1, 5, 255] {
             let mut unknown = encoded.clone();
             unknown[4] = version;
             assert!(decode_init(&unknown).is_err(), "version {version}");
@@ -1248,8 +1611,8 @@ mod tests {
     }
 
     #[test]
-    fn init_round_trips_both_versions() {
-        for version in [INIT_VERSION_LEGACY, INIT_VERSION] {
+    fn init_round_trips_every_accepted_version() {
+        for version in [INIT_VERSION_LEGACY, INIT_VERSION_INFO, INIT_VERSION] {
             let mut value = init();
             value.version = version;
             let encoded = encode_init(&value).unwrap();

@@ -177,6 +177,105 @@ fn server_accepts_http_and_tls_bind_and_rejects_identical_addresses() {
 /// `--domain` and `--https-proxy` are validated before the token, so a short
 /// token proves that everything before it was accepted.
 #[test]
+fn server_validates_automatic_https_flags() {
+    let serve = |extra: &[&str]| {
+        let mut command = command();
+        command.arg("serve").args(extra).arg("token:short");
+        command.assert().failure().code(1)
+    };
+    let complete = [
+        "--http-bind",
+        "127.0.0.1:9080",
+        "--auto-https-domain",
+        "Friend.example.",
+        "--auto-https-domain",
+        "friend.example",
+        "--auto-https-requests",
+        "/var/lib/careless-tunnel-server/auto-https-requests.json",
+        "--auto-https-status",
+        "/var/lib/careless-tunnel-auto-https/status.json",
+    ];
+    // Everything valid: parsing gets as far as the token.
+    serve(&complete).stderr(predicate::str::contains(
+        "token must contain at least 32 bytes",
+    ));
+    serve(&complete[2..]).stderr(predicate::str::contains(
+        "--auto-https-domain requires --http-bind",
+    ));
+    for partial in [&complete[..4], &complete[..8]] {
+        serve(partial).stderr(predicate::str::contains("must be given together"));
+    }
+    serve(&[
+        "--http-bind",
+        "127.0.0.1:9080",
+        "--auto-https-requests",
+        "/a/requests.json",
+        "--auto-https-status",
+        "/b/status.json",
+    ])
+    .stderr(predicate::str::contains("must be given together"));
+    let with = |domain: &str, requests: &str, status: &str| {
+        serve(&[
+            "--http-bind",
+            "127.0.0.1:9080",
+            "--auto-https-domain",
+            domain,
+            "--auto-https-requests",
+            requests,
+            "--auto-https-status",
+            status,
+        ])
+    };
+    with("localhost", "/a/requests.json", "/b/status.json")
+        .stderr(predicate::str::contains("--auto-https-domain:"));
+    with("friend.example", "requests.json", "/b/status.json").stderr(predicate::str::contains(
+        "--auto-https-requests must be an absolute path",
+    ));
+    with("friend.example", "/a/state.json", "/a/state.json")
+        .stderr(predicate::str::contains("must be different files"));
+}
+
+#[test]
+fn auto_https_sync_validates_its_arguments() {
+    let sync = |extra: &[&str]| {
+        let mut command = command();
+        command.arg("auto-https-sync").args(extra);
+        command.assert().failure()
+    };
+    let base = [
+        "--requests",
+        "/nonexistent-careless-tunnel/requests.json",
+        "--status",
+        "/nonexistent-careless-tunnel/status.json",
+        "--domain",
+        "friend.example",
+        "--address",
+        "203.0.113.7",
+        "--upstream",
+        "127.0.0.1:9080",
+    ];
+    let with = |extra: &[&str]| {
+        let mut arguments = base.to_vec();
+        arguments.extend_from_slice(extra);
+        sync(&arguments)
+    };
+    // Required flags are enforced by the argument parser itself.
+    sync(&base[..8]).stderr(predicate::str::contains("--upstream"));
+    sync(&base[..4]).stderr(predicate::str::contains("--domain"));
+    with(&["--upstream", "203.0.113.7:9080"]).stderr(predicate::str::contains("--upstream"));
+    with(&["--body-limit", "256m; include /etc/passwd"])
+        .stderr(predicate::str::contains("--body-limit must be a size"));
+    with(&["--body-limit", "mm"]).stderr(predicate::str::contains("--body-limit must be a size"));
+    with(&["--address", "127.0.0.1"]).stderr(predicate::str::contains("not a public address"));
+    with(&["--domain", "bad_domain.example"]).stderr(predicate::str::contains("--domain:"));
+    with(&["--resolve", "dnd.friend.example"]).stderr(predicate::str::contains("--resolve"));
+    with(&["--nginx-conf", "hosts.conf"]).stderr(predicate::str::contains(
+        "--nginx-conf must be an absolute path",
+    ));
+    with(&["--no-ui"]).stderr(predicate::str::contains("--no-ui"));
+}
+
+#[test]
 fn server_validates_advertised_domains_and_proxies() {
     let serve = |extra: &[&str]| {
         let mut command = command();

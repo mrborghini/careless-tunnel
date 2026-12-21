@@ -1,3 +1,4 @@
+pub mod auto_https;
 pub mod cli;
 pub mod client_ui;
 pub mod crypto;

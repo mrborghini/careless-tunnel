@@ -1211,6 +1211,7 @@ async fn dashboard_hot_reloads_a_live_owner_without_exposing_the_token() {
         http_bind: Some("127.0.0.1:0".parse().unwrap()),
         tls_bind: None,
         admin: Default::default(),
+        auto_https: None,
     })
     .await
     .unwrap();
@@ -1607,6 +1608,7 @@ fn server_config(
         http_bind: bind(http),
         tls_bind: bind(tls),
         admin: Default::default(),
+        auto_https: None,
     }
 }
 

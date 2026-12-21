@@ -1000,6 +1000,12 @@ async fn start_server_with_limits(
         tls_enabled: config.tls_bind.is_some(),
         domains: config.domains,
         proxies: config.proxies,
+        auto_https_domains: config
+            .auto_https
+            .as_ref()
+            .map(|auto| auto.domains.clone())
+            .unwrap_or_default(),
+        auto_https_hosts: Vec::new(),
     }
     .validated()?;
     let endpoint = transport::server_endpoint(config.bind)?;
@@ -3087,6 +3093,7 @@ mod tests {
             http_bind: None,
             tls_bind: None,
             admin: Default::default(),
+            auto_https: None,
         }
     }
 
