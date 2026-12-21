@@ -884,7 +884,16 @@ async fn resolve_all(config: &SyncConfig, hosts: Vec<String>) -> BTreeMap<String
 /// The addresses `host` resolves to; none when the lookup fails or takes too
 /// long.
 async fn lookup(host: &str) -> Vec<IpAddr> {
-    match timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, 443))).await {
+    // The final dot makes the name absolute. Without it a resolver with a
+    // search domain would also try `<host>.<search domain>`, and an answer
+    // for that says nothing about where `host` points.
+    let absolute = format!("{host}.");
+    match timeout(
+        DNS_TIMEOUT,
+        tokio::net::lookup_host((absolute.as_str(), 443)),
+    )
+    .await
+    {
         Ok(Ok(found)) => found.map(|address| address.ip()).collect(),
         _ => Vec::new(),
     }
