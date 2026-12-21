@@ -183,18 +183,43 @@ Rules worth knowing:
   step per domain, not per hostname.
 - **The name must point here.** Before asking for a certificate the helper
   checks that the name resolves to this server's public addresses and nothing
-  else (`--public-address`, detected from the default route when omitted). A
-  record that still goes through a DNS proxy is reported as pointing elsewhere.
+  else (`--public-address`, at most four; detected from the default route when
+  omitted, and required when that route uses a private address). A record that
+  still goes through a DNS proxy is reported as pointing elsewhere. Dashboards
+  show the same addresses as where the record has to point.
+- **Existing certificates are used.** A name whose certificate is already in
+  `/etc/letsencrypt/live/<name>` gets its site at once, without a new request.
+  The helper only ever deletes certificates it requested itself.
 - **No takeovers.** A name that any other Nginx site on the server already
   uses is refused.
-- **Limits.** At most 32 hostnames are tracked. A failed certificate request is
-  retried after fifteen minutes at the earliest. A name nobody has claimed for 30
-  days loses its site, and its certificate if the helper requested it.
+- **Limits.** At most 32 hostnames are tracked; once that many are, a new name
+  has to wait until one expires. A failed certificate request is retried after
+  fifteen minutes at the earliest, and one run requests at most five
+  certificates. A name nobody has claimed for 30 days loses its site, and its
+  certificate if the helper requested it. A connected owner counts as claiming
+  its names.
 - `--proxy-body-limit` sets Nginx's `client_max_body_size` for every site the
   installer and the helper manage (Nginx's default is 1 MB, too small for
   uploads in apps such as Foundry VTT).
 - `--auto-https` and `--https-proxy` can be combined. A hostname listed under
-  `--https-proxy` cannot also be added by an owner while it is listed.
+  `--https-proxy` cannot also be added by an owner while it is listed: it shows
+  as used by another site.
+- **Moving a name from `--https-proxy` to an owner.** Re-run the installer
+  without that `--https-proxy` entry, and have the owner replace the `tcp:`
+  port by the hostname in their dashboard. When the last `--https-proxy` entry
+  goes, the installer leaves `/etc/nginx/conf.d/careless-tunnel.conf` in place
+  and says so; remove that file and reload Nginx, or its names stay taken. The
+  certificate is kept and used again.
+- **Switching it off.** A re-run without `--auto-https` stops and removes the
+  three units and the helper's Nginx file. Certificates and both state
+  directories stay; `--uninstall --purge` removes the directories.
+- **A broken site file repairs itself.** If Nginx cannot read its configuration
+  because of the helper's file (a certificate it names was deleted by hand,
+  say), the next run takes the file away and builds it again from what is
+  there. When the trouble is in another file, the helper changes nothing until
+  Nginx's configuration is valid again.
+- Certbot installed as a snap is supported: the helper's unit then runs
+  without `ProtectHome=` and `PrivateTmp=`, which the snap cannot work under.
 
 ### Verified, pinned install
 
@@ -289,12 +314,12 @@ Server options (`--role server`):
 | `--bind <ip:port>` | QUIC server bind address (default: `0.0.0.0:9000`). |
 | `--domain <host>` | Hostname that points at this server (repeatable; implies `--enable-domains`). Releases after v0.3.0 pass it to `serve --domain`, so owner dashboards offer it. This is **not** a server-side allowlist: any token holder may claim any hostname. |
 | `--enable-domains` | Enable native HTTP (`:80`) and TLS SNI (`:443`) domain routing. |
-| `--http-bind <ip:port>` | HTTP Host routing bind address (default: `0.0.0.0:80` when enabled). |
+| `--http-bind <ip:port>` | HTTP Host routing bind address (default: `0.0.0.0:80` when enabled; `127.0.0.1:9080` with `--auto-https`, where it must be a loopback address). |
 | `--tls-bind <ip:port>` | TLS SNI routing bind address (default: `0.0.0.0:443` when enabled). |
 | `--https-proxy <host:port>` | Configure Caddy, or Nginx + Certbot, as HTTPS proxy → `127.0.0.1:<port>` (repeatable). Releases after v0.3.0 also pass it to `serve --https-proxy`, so the dashboard of whoever shares `tcp:<port>` shows `https://<host>`. Several hostnames may use the same port: the proxy serves all of them and the dashboard shows the first one listed. |
 | `--auto-https <domain>` | Approve a domain (repeatable): owners may add any hostname equal to or below it from their dashboard and the server sets up HTTPS for it by itself. Needs Nginx + Certbot and v0.4.0 or newer. See [Hostnames that owners add themselves](#hostnames-that-owners-add-themselves---auto-https). |
-| `--public-address <ip>` | This server's public address (repeatable), which a hostname must resolve to before a certificate is requested. Default: the source address of the default route; required when that is a private address. |
-| `--proxy-body-limit <size>` | Nginx `client_max_body_size` for every managed site, for example `256m`. |
+| `--public-address <ip>` | This server's public address (repeatable, at most 4; only with `--auto-https`), which a hostname must resolve to before a certificate is requested and which dashboards show for the DNS record. Default: the source address of the default route; required when that is a private address. |
+| `--proxy-body-limit <size>` | Nginx `client_max_body_size` for every `--https-proxy` and `--auto-https` site, for example `256m` (digits with an optional `k`, `m` or `g`). No effect with Caddy, which has no limit. |
 | `--allow-low-ports` | Grant `CAP_NET_BIND_SERVICE` so owners may claim ports below 1024. |
 | `--ufw` | Allow the configured non-loopback listener ports via UFW. |
 | `--rotate-token` | Generate a new tunnel token and restart the server. |
@@ -569,7 +594,12 @@ hand. One run reads the requests file, checks every hostname (approved domain,
 not used by another Nginx site, resolves to this server), requests missing
 certificates with `certbot certonly --nginx`, rewrites its Nginx file, reloads
 Nginx when something changed and writes the status file. It runs commands with
-fixed argument lists and never through a shell.
+fixed argument lists and never through a shell. A change Nginx refuses is taken
+back, so the other sites of the server keep working. When the requests file
+changed while it ran, it goes through it once more before it ends (three times
+at most). `nginx`, `certbot` and `systemctl` are found through `PATH`.
+
+Its messages are in the journal: `journalctl -u careless-tunnel-auto-https`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |

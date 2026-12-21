@@ -272,6 +272,15 @@ the only component of careless-tunnel that runs as root after installation,
   addresses before Certbot is run, a failed name waits fifteen minutes, and one
   pass requests at most five certificates. That keeps a misbehaving token
   holder, or a typo, away from Let's Encrypt's rate limits.
+- **The hostname list can be filled.** The server tracks at most 32 hostnames
+  and a name leaves the list only after 30 days without a claim. A token holder
+  who claims 32 names under an approved domain therefore keeps others from
+  adding new ones until an admin stops the server and removes names from the
+  requests file. Names that do not
+  point at the server cost no certificate request.
+- **A name is recorded once its claim is authenticated**, before the handshake
+  finishes, and also for clients older than v0.4.0, which claim `http:` names
+  the same way.
 - **What a token holder gains.** The ability to publish any hostname under an
   approved domain that points at the server, with a browser-trusted
   certificate. The first owner to claim a hostname holds it, exactly as with
