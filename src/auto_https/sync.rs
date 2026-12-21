@@ -123,7 +123,18 @@ async fn pass(config: &SyncConfig) -> Result<()> {
 
     let requested = match read_state_file(&config.requests_path) {
         Ok(Some(bytes)) => {
-            RequestsFile::parse_filtered(&bytes, &config.domains, now, MAX_AUTO_HTTPS_HOSTS).hosts
+            match RequestsFile::parse_filtered(&bytes, &config.domains, now, MAX_AUTO_HTTPS_HOSTS) {
+                Some(file) => file.hosts,
+                // Like a missing file: the names the helper remembers stay
+                // served, and nothing new is taken from this one.
+                None => {
+                    warn!(
+                        "{} is not a requests file; no hostname is taken from it",
+                        config.requests_path.display()
+                    );
+                    Vec::new()
+                }
+            }
         }
         Ok(None) => Vec::new(),
         Err(error) => {

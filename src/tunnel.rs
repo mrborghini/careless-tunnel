@@ -27,7 +27,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     Result,
-    auto_https::registry::HostRegistry,
+    auto_https::registry::{HELD_HOSTS_REFRESH, HostRegistry},
     cli::{OwnerConfig, ServerConfig},
     client_ui::{OwnerLink, RESERVED_INHIBIT_API, ReservedSockets, SetupWatch},
     crypto::SessionCrypto,
@@ -78,11 +78,6 @@ const UDP_ASSOCIATION_TIMEOUT: Duration = Duration::from_secs(120);
 const UDP_MAX_PAYLOAD: usize = 65_507;
 const UDP_HEADER_LEN: usize = 26;
 const UDP_CRYPTO_OVERHEAD: usize = 24;
-/// How often the hostnames of live sessions are noted as claimed again. A
-/// hostname is otherwise noted only when a session starts, so a session that
-/// outlives the retention of automatic HTTPS would lose its site while it is
-/// still serving it.
-const HELD_HOSTS_REFRESH: Duration = Duration::from_secs(6 * 60 * 60);
 
 type UdpAssociationMap = Arc<tokio::sync::Mutex<HashMap<(u16, u32), mpsc::Sender<Vec<u8>>>>>;
 type DomainKey = (DomainRouteKind, String);
@@ -687,9 +682,16 @@ impl ServerState {
         let Some(hosts) = &self.auto_https else {
             return;
         };
+        // A `domain:` mapping claims the name for TLS passthrough as well:
+        // the owner brings its own certificate, so the server sets none up.
+        let passes_tls = |host: &str| {
+            domains
+                .iter()
+                .any(|spec| spec.kind == DomainRouteKind::Tls && spec.host == host)
+        };
         let claimed: Vec<String> = domains
             .iter()
-            .filter(|spec| spec.kind == DomainRouteKind::Http)
+            .filter(|spec| spec.kind == DomainRouteKind::Http && !passes_tls(&spec.host))
             .map(|spec| spec.host.clone())
             .collect();
         if !claimed.is_empty() {
@@ -697,13 +699,20 @@ impl ServerState {
         }
     }
 
-    /// `http:` hostnames that some session holds right now. A domain route is
-    /// published only while a session reserves or serves it.
+    /// `http:` hostnames that some session holds right now, without those
+    /// that are also passed through as TLS (see [`Self::note_claimed`]). A
+    /// domain route is published only while a session reserves or serves it.
     fn held_http_hosts(&self) -> Vec<String> {
-        lock(&self.registry)
+        let registry = lock(&self.registry);
+        registry
             .domains
             .keys()
-            .filter(|(kind, _)| *kind == DomainRouteKind::Http)
+            .filter(|(kind, host)| {
+                *kind == DomainRouteKind::Http
+                    && !registry
+                        .domains
+                        .contains_key(&(DomainRouteKind::Tls, host.clone()))
+            })
             .map(|(_, host)| host.clone())
             .collect()
     }
@@ -3245,7 +3254,8 @@ mod tests {
         assert_eq!(state.current_info(), info);
 
         // Only the `http:` route under the approved domain gets a certificate;
-        // the other two are claimed all the same.
+        // the others are claimed all the same. A `domain:` mapping (the last
+        // two routes) brings its own certificate through TLS passthrough.
         let routes = [
             http("dnd.friend.example"),
             DomainSpec {
@@ -3254,6 +3264,12 @@ mod tests {
                 local_port: 30001,
             },
             http("other.example.net"),
+            http("both.friend.example"),
+            DomainSpec {
+                kind: DomainRouteKind::Tls,
+                host: "both.friend.example".into(),
+                local_port: 30000,
+            },
         ];
         let claim = state.claim(SessionRole::Monitor, &[], &routes).unwrap();
         state.note_claimed(&routes);

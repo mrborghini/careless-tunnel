@@ -129,11 +129,11 @@ in the dashboard, and the server gets the certificate and serves
 
   | `setup.state` | What the card says |
   | --- | --- |
-  | `pending` | The secure address is being set up, usually about a minute. Also shown while the tunnel is not connected, because nothing is set up before that. |
+  | `pending` | The secure address is being set up, usually about a minute; after five minutes, that it is taking longer than usual. Also shown while the tunnel is not connected, because nothing is set up before that. |
   | `ready` | Nothing; the address works. |
-  | `dns` | What the name points at instead of the server, and what the record has to be. |
+  | `dns` | What the name points at instead of the server, and what the record has to be. Only IP addresses are repeated from the server's answer. |
   | `conflict` | The name is already used by another website on the server; pick another. |
-  | `failed` | No certificate yet; the server tries again every few minutes. The server's reason is quoted when it gave one. |
+  | `failed` | No certificate yet; the server tries again every few minutes. The server's reason is quoted when it gave one, plain ASCII only. Also shown when the server's list of hostnames is full and it did not take this one on. |
 
 - **Following the setup.** While one of its own names is not ready, a connected
   owner asks the server again over a short connection next to its session:

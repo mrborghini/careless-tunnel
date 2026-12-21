@@ -236,6 +236,15 @@ fn server_validates_automatic_https_flags() {
     ));
     with("friend.example", "/a/state.json", "/a/state.json")
         .stderr(predicate::str::contains("must be different files"));
+    with("friend.example", "/", "/b/status.json").stderr(predicate::str::contains(
+        "--auto-https-requests must name a file",
+    ));
+    // The plain HTTP listener must not be reachable past the HTTPS sites.
+    let mut public = complete.to_vec();
+    public[1] = "0.0.0.0:9080";
+    serve(&public).stderr(predicate::str::contains(
+        "--http-bind must be a loopback address with --auto-https-domain",
+    ));
 
     // Advertised public addresses only make sense with the rest.
     serve(&["--auto-https-address", "203.0.113.7"]).stderr(predicate::str::contains(
@@ -251,7 +260,18 @@ fn server_validates_automatic_https_flags() {
     with_addresses(&["203.0.113.7", "2001:db8::7", "203.0.113.7"]).stderr(
         predicate::str::contains("token must contain at least 32 bytes"),
     );
-    with_addresses(&["127.0.0.1"]).stderr(predicate::str::contains("not a public address"));
+    for unreachable in [
+        "127.0.0.1",
+        "0.0.0.0",
+        "169.254.10.10",
+        "255.255.255.255",
+        "224.0.0.1",
+        "fe80::1",
+        "ff02::1",
+        "::ffff:127.0.0.1",
+    ] {
+        with_addresses(&[unreachable]).stderr(predicate::str::contains("not a public address"));
+    }
     with_addresses(&[
         "203.0.113.1",
         "203.0.113.2",
@@ -290,7 +310,13 @@ fn auto_https_sync_validates_its_arguments() {
     // Required flags are enforced by the argument parser itself.
     sync(&base[..8]).stderr(predicate::str::contains("--upstream"));
     sync(&base[..4]).stderr(predicate::str::contains("--domain"));
-    with(&["--upstream", "203.0.113.7:9080"]).stderr(predicate::str::contains("--upstream"));
+    // Without the base's own --upstream: given twice, the argument parser
+    // would object before the address is looked at.
+    let mut elsewhere = base[..8].to_vec();
+    elsewhere.extend_from_slice(&["--upstream", "203.0.113.7:9080"]);
+    sync(&elsewhere).stderr(predicate::str::contains(
+        "--upstream must be a loopback address",
+    ));
     with(&["--body-limit", "256m; include /etc/passwd"])
         .stderr(predicate::str::contains("--body-limit must be a size"));
     with(&["--body-limit", "mm"]).stderr(predicate::str::contains("--body-limit must be a size"));
@@ -300,6 +326,9 @@ fn auto_https_sync_validates_its_arguments() {
     with(&["--nginx-conf", "hosts.conf"]).stderr(predicate::str::contains(
         "--nginx-conf must be an absolute path",
     ));
+    with(&["--nginx-conf", "/nonexistent-careless-tunnel/requests.json"]).stderr(
+        predicate::str::contains("--requests, --status and --nginx-conf must be different files"),
+    );
     with(&["--no-ui"]).stderr(predicate::str::contains("--no-ui"));
 }
 

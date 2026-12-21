@@ -192,8 +192,11 @@ Rules worth knowing:
   The helper only ever deletes certificates it requested itself.
 - **No takeovers.** A name that any other Nginx site on the server already
   uses is refused.
-- **Limits.** At most 32 hostnames are tracked; once that many are, a new name
-  has to wait until one expires. A failed certificate request is retried after
+- **Limits.** At most 32 hostnames are tracked. When the list is full, a new
+  name takes the place of the one claimed longest ago, unless that one was
+  claimed within the last twelve hours (names of connected owners always
+  were); then the new name waits and its dashboard says so. A failed
+  certificate request is retried after
   fifteen minutes at the earliest, and one run requests at most five
   certificates. A name nobody has claimed for 30 days loses its site, and its
   certificate if the helper requested it. A connected owner counts as claiming
@@ -577,7 +580,7 @@ apply to owner mode; putting them in front of a subcommand is an error. See
 | `--tls-bind <ADDR>` | off | Public TCP address for TLS SNI domain routing (for example `0.0.0.0:443`). |
 | `--domain <HOST>` | none | Hostname that points at this server (repeatable, at most 64). Shown in owner dashboards as a name that can be shared; a dashboard refuses other names when at least one is given. Needs `--http-bind` or `--tls-bind`. Informational only, not an allowlist. |
 | `--https-proxy <HOST:PORT>` | none | Says that a reverse proxy in front of this server publishes TCP `PORT` as `https://HOST` (repeatable, at most 16, one per port). Owner dashboards show that address for `tcp:PORT`. Informational only: the server proxies nothing itself. |
-| `--auto-https-domain <DOMAIN>` | none | Domain under which the server sets up HTTPS by itself for every `http:` hostname an owner claims (repeatable, at most 16). Advertised to owner dashboards. Needs `--http-bind` and the two files below. |
+| `--auto-https-domain <DOMAIN>` | none | Domain under which the server sets up HTTPS by itself for every `http:` hostname an owner claims (repeatable, at most 16). Advertised to owner dashboards. Needs a loopback `--http-bind` and the two files below. |
 | `--auto-https-address <IP>` | none | Public address of this server (repeatable, at most 4), shown in owner dashboards as the address a hostname's DNS record has to point at. Give the same addresses as `auto-https-sync --address`. Without it a dashboard shows the address it reached the server at. |
 | `--auto-https-requests <FILE>` | none | Absolute path of the file the server writes the claimed hostnames to, for `auto-https-sync`. |
 | `--auto-https-status <FILE>` | none | Absolute path of the file `auto-https-sync` writes each hostname's state to. The server only reads it. |

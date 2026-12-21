@@ -21,7 +21,7 @@ pub mod sync;
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs,
     io::{self, Read, Write},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
@@ -122,17 +122,25 @@ impl RequestsFile {
     /// Parses a requests file and keeps only entries a careful reader accepts:
     /// a normalized hostname under an approved domain, claimed within
     /// [`RETENTION`] of `now`, each name once, at most `limit` of them (the
-    /// most recently claimed win). Anything else is dropped without an error,
-    /// because the writer is not trusted.
-    pub fn parse_filtered(bytes: &[u8], domains: &[String], now: u64, limit: usize) -> Self {
-        let Ok(file) = serde_json::from_slice::<Self>(bytes) else {
-            return Self::new(Vec::new());
-        };
+    /// most recently claimed win). Such entries are dropped without an error,
+    /// because the writer is not trusted. A claim time in the future counts
+    /// as `now`, so a wrong clock cannot keep a name for ever.
+    ///
+    /// `None` when the bytes are not a requests file of this version at all,
+    /// which is not the same as a file that asks for nothing.
+    pub fn parse_filtered(
+        bytes: &[u8],
+        domains: &[String],
+        now: u64,
+        limit: usize,
+    ) -> Option<Self> {
+        let file = serde_json::from_slice::<Self>(bytes).ok()?;
         if file.version != FILE_VERSION {
-            return Self::new(Vec::new());
+            return None;
         }
         let mut hosts: Vec<RequestedHost> = Vec::new();
-        for entry in file.hosts {
+        for mut entry in file.hosts {
+            entry.last_claimed = entry.last_claimed.min(now);
             let valid = normalize_host(&entry.host).is_ok_and(|host| host == entry.host)
                 && eligible(&entry.host, domains)
                 && now.saturating_sub(entry.last_claimed) <= RETENTION.as_secs();
@@ -151,7 +159,7 @@ impl RequestsFile {
         });
         hosts.truncate(limit);
         hosts.sort_by(|a, b| a.host.cmp(&b.host));
-        Self::new(hosts)
+        Some(Self::new(hosts))
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -196,16 +204,18 @@ impl StatusFile {
     }
 
     /// Parses a status file into states the wire format accepts. Unknown
-    /// states, hostnames that are not normalized and an unknown file version
-    /// are skipped; details are cut to [`MAX_HOST_DETAIL`] bytes.
-    pub fn parse_statuses(bytes: &[u8]) -> Vec<HostStatus> {
-        let Ok(file) = serde_json::from_slice::<Self>(bytes) else {
-            return Vec::new();
-        };
+    /// states and hostnames that are not normalized are skipped; details are
+    /// cut to [`MAX_HOST_DETAIL`] bytes.
+    ///
+    /// `None` when the bytes are not a status file of this version at all,
+    /// which is not the same as a file without verdicts.
+    pub fn parse_statuses(bytes: &[u8]) -> Option<Vec<HostStatus>> {
+        let file = serde_json::from_slice::<Self>(bytes).ok()?;
         if file.version != FILE_VERSION {
-            return Vec::new();
+            return None;
         }
-        file.hosts
+        let statuses = file
+            .hosts
             .into_iter()
             .filter_map(|(host, entry)| {
                 let state = HostState::from_name(&entry.state)?;
@@ -217,7 +227,8 @@ impl StatusFile {
                         detail: bounded_detail(&entry.detail),
                     })
             })
-            .collect()
+            .collect();
+        Some(statuses)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -249,49 +260,44 @@ pub fn bounded_detail(detail: &str) -> String {
 /// `Ok(None)` when it does not exist, and an error for a symbolic link,
 /// anything that is not a regular file, or more than
 /// [`MAX_STATE_FILE_BYTES`].
+///
+/// Whoever owns the directory can replace the file with anything at any
+/// moment, so nothing is decided by a look at the path before the open. The
+/// open itself refuses a link and does not wait for the other end of a FIFO,
+/// and every check after it is made on the opened file.
 pub fn read_state_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    // Both files are replaced by renaming a new one into place, so the path
-    // can change between the look and the open. That is the writer at work,
-    // not an attack: look again a few times before giving up.
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        match read_state_file_once(path) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted && attempts < 4 => continue,
-            result => return result,
-        }
-    }
-}
-
-/// One attempt; `Interrupted` means the path was replaced while it was read.
-fn read_state_file_once(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let link = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if !link.file_type().is_file() {
-        return Err(io::Error::new(
+    let not_regular = || {
+        io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{} is not a regular file", path.display()),
-        ));
-    }
-    let replaced = || {
-        io::Error::new(
-            io::ErrorKind::Interrupted,
-            format!("{} changed while it was being opened", path.display()),
         )
     };
-    let file = match File::open(path) {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    // Without those flags the path is at least looked at first. Automatic
+    // HTTPS has no privileged reader on such a system.
+    #[cfg(not(unix))]
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_file() => return Err(not_regular()),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let file = match options.open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(replaced()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Err(not_regular()),
         Err(error) => return Err(error),
     };
     let metadata = file.metadata()?;
-    // The opened file must be the regular file that was checked, not
-    // something swapped in between the two looks.
-    if !metadata.is_file() || !same_file(&link, &metadata) {
-        return Err(replaced());
+    if !metadata.is_file() {
+        return Err(not_regular());
     }
     if metadata.len() > MAX_STATE_FILE_BYTES {
         return Err(io::Error::new(
@@ -311,19 +317,10 @@ fn read_state_file_once(path: &Path) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-#[cfg(unix)]
-fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    a.dev() == b.dev() && a.ino() == b.ino()
-}
-
-#[cfg(not(unix))]
-fn same_file(_: &fs::Metadata, _: &fs::Metadata) -> bool {
-    true
-}
-
 /// Replaces `path` atomically with `bytes` (temporary file in the same
-/// directory, then rename), readable by everyone and writable by the owner.
+/// directory, then rename), readable by everyone and writable by the owner
+/// whatever the process's umask is: the server and Nginx read what the root
+/// helper writes.
 /// The directory must not be writable by anyone less trusted than the caller.
 pub fn write_state_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let directory = path.parent().ok_or_else(|| {
@@ -346,6 +343,11 @@ pub fn write_state_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         options.mode(0o644);
     }
     let written = options.open(&temporary).and_then(|mut file| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        }
         file.write_all(bytes)?;
         file.sync_all()
     });
@@ -404,7 +406,7 @@ mod tests {
         let bytes = file.to_bytes();
         assert_eq!(
             RequestsFile::parse_filtered(&bytes, &domains(), now, 32),
-            file
+            Some(file)
         );
 
         let untrusted = serde_json::json!({
@@ -422,6 +424,7 @@ mod tests {
         });
         let parse = |limit| {
             RequestsFile::parse_filtered(untrusted.to_string().as_bytes(), &domains(), now, limit)
+                .unwrap()
                 .hosts
         };
         let entry = |host: &str, age: u64| RequestedHost {
@@ -443,13 +446,29 @@ mod tests {
             parse(2),
             vec![entry("a.example.org", 1), entry("b.example.org", 2)]
         );
+        // Not a requests file at all is told apart from one that asks for
+        // nothing.
         for garbage in [&b"not json"[..], br#"{"version":2,"hosts":[]}"#, b""] {
-            assert!(
-                RequestsFile::parse_filtered(garbage, &domains(), now, 32)
-                    .hosts
-                    .is_empty()
+            assert_eq!(
+                RequestsFile::parse_filtered(garbage, &domains(), now, 32),
+                None
             );
         }
+        assert_eq!(
+            RequestsFile::parse_filtered(br#"{"version":1,"hosts":[]}"#, &domains(), now, 32),
+            Some(RequestsFile::new(Vec::new()))
+        );
+        // A claim from the future is one from now: it expires like any other.
+        let ahead = serde_json::json!({
+            "version": 1,
+            "hosts": [{"host": "dnd.friend.example", "last_claimed": now + 86_400 * 365}]
+        });
+        assert_eq!(
+            RequestsFile::parse_filtered(ahead.to_string().as_bytes(), &domains(), now, 32)
+                .unwrap()
+                .hosts,
+            vec![entry("dnd.friend.example", 0)]
+        );
     }
 
     #[test]
@@ -467,7 +486,7 @@ mod tests {
             },
         ];
         let bytes = StatusFile::from_statuses(&statuses).to_bytes();
-        assert_eq!(StatusFile::parse_statuses(&bytes), statuses);
+        assert_eq!(StatusFile::parse_statuses(&bytes), Some(statuses.clone()));
 
         let odd = serde_json::json!({
             "version": 1,
@@ -478,13 +497,20 @@ mod tests {
                 "long.friend.example": {"state": "failed", "detail": "é".repeat(200)},
             }
         });
-        let parsed = StatusFile::parse_statuses(odd.to_string().as_bytes());
+        let parsed = StatusFile::parse_statuses(odd.to_string().as_bytes()).unwrap();
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0], statuses[0]);
         assert_eq!(parsed[1].host, "long.friend.example");
         assert!(parsed[1].detail.len() <= MAX_HOST_DETAIL);
         assert!(parsed[1].detail.chars().all(|c| c == 'é'));
-        assert!(StatusFile::parse_statuses(b"nope").is_empty());
+        // Not a status file at all is told apart from one without verdicts.
+        for garbage in [&b"nope"[..], br#"{"version":2,"hosts":{}}"#, b""] {
+            assert_eq!(StatusFile::parse_statuses(garbage), None);
+        }
+        assert_eq!(
+            StatusFile::parse_statuses(br#"{"version":1,"hosts":{}}"#),
+            Some(Vec::new())
+        );
         assert_eq!(bounded_detail("line\nbreak\ttab"), "line break tab");
     }
 
@@ -517,6 +543,29 @@ mod tests {
             let link = directory.join("link.json");
             std::os::unix::fs::symlink(&target, &link).unwrap();
             assert!(read_state_file(&link).is_err(), "a symbolic link");
+
+            // A FIFO nobody writes to: opening it must not wait for a writer.
+            let fifo = directory.join("fifo.json");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            assert!(made.is_ok_and(|status| status.success()), "mkfifo");
+            let (done, result) = std::sync::mpsc::channel();
+            let reading = fifo.clone();
+            std::thread::spawn(move || {
+                let _ = done.send(read_state_file(&reading).is_err());
+            });
+            assert_eq!(
+                result.recv_timeout(std::time::Duration::from_secs(10)),
+                Ok(true),
+                "a FIFO is refused without waiting"
+            );
+
+            // Readable by the server and Nginx whatever the umask.
+            use std::os::unix::fs::PermissionsExt;
+            write_state_file(&path, b"three").unwrap();
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
         }
         fs::remove_dir_all(&directory).unwrap();
     }

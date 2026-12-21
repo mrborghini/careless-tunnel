@@ -231,7 +231,7 @@ async fn claimed_hostnames_are_requested_and_report_what_the_helper_says() {
             unix_now(),
             32
         ),
-        file
+        Some(file)
     );
     eventually("the owner to serve its hostname", || async {
         request(http_addr, APPROVED)

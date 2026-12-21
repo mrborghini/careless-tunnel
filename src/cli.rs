@@ -621,6 +621,9 @@ fn absolute_path(flag: &str, path: PathBuf) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err(Error::Cli(format!("{flag} must be an absolute path")));
     }
+    if path.file_name().is_none() {
+        return Err(Error::Cli(format!("{flag} must name a file")));
+    }
     Ok(path)
 }
 
@@ -630,7 +633,15 @@ fn public_addresses(flag: &str, raw: &[IpAddr]) -> Result<Vec<IpAddr>> {
     let mut addresses = Vec::new();
     for address in raw {
         let address = address.to_canonical();
-        if address.is_unspecified() || address.is_loopback() {
+        let unreachable = match address {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
+            IpAddr::V6(v6) => v6.is_unicast_link_local(),
+        };
+        if address.is_unspecified()
+            || address.is_loopback()
+            || address.is_multicast()
+            || unreachable
+        {
             return Err(Error::Cli(format!(
                 "{flag} {address} is not a public address of this server"
             )));
@@ -669,9 +680,18 @@ fn parse_auto_https(args: &ServeArgs) -> Result<Option<AutoHttpsConfig>> {
                 .into(),
         ));
     };
-    if args.http_bind.is_none() {
+    let Some(http_bind) = args.http_bind else {
         return Err(Error::Cli(
             "--auto-https-domain requires --http-bind: the HTTPS sites forward to that listener"
+                .into(),
+        ));
+    };
+    // A public listener would serve the same hostnames without TLS, next to
+    // the HTTPS sites that are meant to be the only way in.
+    if !http_bind.ip().is_loopback() {
+        return Err(Error::Cli(
+            "--http-bind must be a loopback address with --auto-https-domain: only the HTTPS \
+             sites may reach that listener"
                 .into(),
         ));
     }
@@ -736,9 +756,10 @@ fn parse_sync_config(args: AutoHttpsSyncArgs) -> Result<SyncConfig> {
     }
     let requests_path = absolute_path("--requests", args.requests)?;
     let status_path = absolute_path("--status", args.status)?;
-    if requests_path == status_path {
+    let nginx_conf = absolute_path("--nginx-conf", args.nginx_conf)?;
+    if requests_path == status_path || nginx_conf == requests_path || nginx_conf == status_path {
         return Err(Error::Cli(
-            "--requests and --status must be different files".into(),
+            "--requests, --status and --nginx-conf must be different files".into(),
         ));
     }
     Ok(SyncConfig {
@@ -747,7 +768,7 @@ fn parse_sync_config(args: AutoHttpsSyncArgs) -> Result<SyncConfig> {
         domains,
         addresses,
         upstream: args.upstream,
-        nginx_conf: absolute_path("--nginx-conf", args.nginx_conf)?,
+        nginx_conf,
         body_limit: args.body_limit,
         letsencrypt_dir: absolute_path("--letsencrypt-dir", args.letsencrypt_dir)?,
         resolve_overrides,

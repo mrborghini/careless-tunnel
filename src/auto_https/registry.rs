@@ -37,6 +37,15 @@ use crate::{
 /// [`RETENTION`], so a name in use never expires, without a write for every
 /// reconnect.
 const CLAIM_REFRESH: Duration = Duration::from_secs(60 * 60);
+/// How often the server notes the hostnames of its live sessions as claimed
+/// again. A hostname is otherwise noted only when a session starts, so a
+/// session that outlives [`RETENTION`] would lose its site while it is still
+/// serving it.
+pub(crate) const HELD_HOSTS_REFRESH: Duration = Duration::from_secs(6 * 60 * 60);
+/// A hostname whose last claim is older than this is held by no session:
+/// those of live sessions are noted every [`HELD_HOSTS_REFRESH`]. When the
+/// registry is full, such a name makes room for a new one.
+const UNHELD_AFTER: Duration = Duration::from_secs(2 * HELD_HOSTS_REFRESH.as_secs());
 /// How long a copy of the status file is used before the file is read again.
 /// Every handshake asks for the states.
 const STATUS_MAX_AGE: Duration = Duration::from_secs(1);
@@ -85,6 +94,27 @@ struct Hosts {
     dirty: bool,
     /// When a claim was last logged as ignored because the registry is full.
     full_warned: Option<Instant>,
+}
+
+impl Hosts {
+    /// Drops the hostname that was claimed longest ago, if no session holds
+    /// it any more. A typo or an abandoned name therefore never keeps a new
+    /// name out for the whole of [`RETENTION`].
+    fn make_room(&mut self, now: u64) -> bool {
+        let oldest = self
+            .tracked
+            .iter()
+            .min_by_key(|(host, entry)| (entry.last_claimed, host.as_str()))
+            .filter(|(_, entry)| now.saturating_sub(entry.last_claimed) > UNHELD_AFTER.as_secs())
+            .map(|(host, _)| host.clone());
+        let Some(host) = oldest else {
+            return false;
+        };
+        info!(%host, "automatic HTTPS is full; dropping the hostname nobody has claimed for longest");
+        self.tracked.remove(&host);
+        self.dirty = true;
+        true
+    }
 }
 
 /// The status file's verdicts by hostname: state and detail.
@@ -167,8 +197,9 @@ fn load_requests(config: &AutoHttpsConfig, now: u64) -> BTreeMap<String, Tracked
             return BTreeMap::new();
         }
     };
-    let kept =
-        RequestsFile::parse_filtered(&bytes, &config.domains, now, MAX_AUTO_HTTPS_HOSTS).hosts;
+    let kept = RequestsFile::parse_filtered(&bytes, &config.domains, now, MAX_AUTO_HTTPS_HOSTS)
+        .map(|file| file.hosts)
+        .unwrap_or_default();
     // Ignored entries are usually names that expired while the server was
     // down, or names under a domain that is no longer approved.
     info!(
@@ -189,10 +220,15 @@ fn load_requests(config: &AutoHttpsConfig, now: u64) -> BTreeMap<String, Tracked
 }
 
 /// The status file as a lookup table. `Ok` with no states when the helper
-/// has not written one yet.
+/// has not written one yet; an error when the file is there but is not a
+/// status file, so that the caller keeps what it knew.
 fn read_states(config: &AutoHttpsConfig) -> io::Result<States> {
-    let bytes = read_state_file(&config.status_path)?.unwrap_or_default();
-    Ok(StatusFile::parse_statuses(&bytes)
+    let Some(bytes) = read_state_file(&config.status_path)? else {
+        return Ok(States::new());
+    };
+    let statuses = StatusFile::parse_statuses(&bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "it is not a status file"))?;
+    Ok(statuses
         .into_iter()
         .map(|status| (status.host, (status.state, status.detail)))
         .collect())
@@ -280,12 +316,13 @@ impl HostRegistry {
                         registry.dirty = true;
                         wake = true;
                     }
-                } else if registry.tracked.len() >= MAX_AUTO_HTTPS_HOSTS {
+                } else if registry.tracked.len() >= MAX_AUTO_HTTPS_HOSTS && !registry.make_room(now)
+                {
                     if may_warn(&mut registry.full_warned, instant) {
                         warn!(
                             %host,
                             limit = MAX_AUTO_HTTPS_HOSTS,
-                            "automatic HTTPS already tracks as many hostnames as it may; ignoring this one"
+                            "automatic HTTPS already tracks as many hostnames as it may, all of them in use; ignoring this one"
                         );
                     }
                 } else {
@@ -792,6 +829,26 @@ mod tests {
                 .iter()
                 .all(|(host, _)| host != "late.friend.example")
         );
+
+        // Half a day later nobody has claimed the other names again, so no
+        // session holds them: the one claimed longest ago makes room.
+        let later = now + UNHELD_AFTER.as_secs() + 60;
+        registry.claim_at(&["late.friend.example"], later);
+        let tracked = registry.tracked_names();
+        assert_eq!(tracked.len(), MAX_AUTO_HTTPS_HOSTS);
+        assert!(tracked.contains(&"late.friend.example".to_owned()));
+        assert!(!tracked.contains(&"n01.friend.example".to_owned()));
+        assert!(tracked.contains(&"n00.friend.example".to_owned()));
+        assert!(registry.dirty());
+        // Names claimed since then are in use and stay.
+        let all_recent: Vec<&str> = tracked.iter().map(String::as_str).collect();
+        registry.claim_at(&all_recent, later + 1);
+        registry.claim_at(&["latest.friend.example"], later + 2);
+        assert!(
+            !registry
+                .tracked_names()
+                .contains(&"latest.friend.example".to_owned())
+        );
     }
 
     #[tokio::test]
@@ -846,7 +903,7 @@ mod tests {
                 unix_now(),
                 MAX_AUTO_HTTPS_HOSTS
             ),
-            file
+            Some(file)
         );
         // Nothing but the file itself is left in the directory.
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
@@ -962,10 +1019,24 @@ mod tests {
             registry.statuses_at(read)[0],
             status("dnd.friend.example", HostState::Failed, "certbot")
         );
-        // A missing file means the helper reports nothing.
+        // So does one that is not a status file: half written by something
+        // else, or from a version this server does not know.
         fs::remove_dir(&config.status_path).unwrap();
+        for garbage in [
+            &b"{\"version\":1,\"hosts\":{\"dnd"[..],
+            br#"{"version":2,"hosts":{}}"#,
+        ] {
+            fs::write(&config.status_path, garbage).unwrap();
+            let read = read + STATUS_MAX_AGE;
+            assert_eq!(
+                registry.statuses_at(read)[0],
+                status("dnd.friend.example", HostState::Failed, "certbot")
+            );
+        }
+        // A missing file means the helper reports nothing.
+        fs::remove_file(&config.status_path).unwrap();
         assert_eq!(
-            registry.statuses_at(read + STATUS_MAX_AGE)[0],
+            registry.statuses_at(read + 2 * STATUS_MAX_AGE)[0],
             pending("dnd.friend.example")
         );
     }

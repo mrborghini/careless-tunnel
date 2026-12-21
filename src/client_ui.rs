@@ -55,7 +55,7 @@ use crate::{
     cli::OwnerConfig,
     domain::DomainSpec,
     error::{Error, Result},
-    protocol::{HostState, PortProtocol, PortSpec, ServerInfo},
+    protocol::{HostState, MAX_AUTO_HTTPS_HOSTS, PortProtocol, PortSpec, ServerInfo},
     tunnel,
 };
 use bounded::BoundedListener;
@@ -1056,8 +1056,16 @@ struct SetupView {
     text: String,
 }
 
+/// After this long a pending name is no longer said to take "about a minute".
+const SETUP_OVERDUE: Duration = Duration::from_secs(5 * 60);
+/// How long after connecting a name may be missing from the server's list
+/// before that is taken to mean the list has no room for it.
+const UNTRACKED_GRACE: Duration = Duration::from_secs(10);
+
 impl SetupView {
     /// `None` for a mapping the server does not set up HTTPS for.
+    /// `connected_for` is how long the tunnel has been up, `None` while it is
+    /// not.
     ///
     /// The server is only asked for news while the tunnel is connected. What
     /// it said before may be long out of date, so without a connection none
@@ -1066,22 +1074,63 @@ impl SetupView {
     fn new(
         spec: &OwnerSpec,
         info: Option<&ServerInfo>,
-        connected: bool,
+        connected_for: Option<Duration>,
         server_ip: Option<IpAddr>,
     ) -> Option<Self> {
         let info = info?;
         let (state, detail) = spec.https_setup(info)?;
-        if !connected && state != HostState::Ready {
-            return Some(Self {
-                state: HostState::Pending.as_str(),
-                text: "Waiting for the tunnel to connect. The secure address is set up after \
-                       that."
-                    .into(),
+        let Some(connected_for) = connected_for else {
+            return Some(if state == HostState::Ready {
+                Self {
+                    state: state.as_str(),
+                    text: String::new(),
+                }
+            } else {
+                Self {
+                    state: HostState::Pending.as_str(),
+                    text: "Waiting for the tunnel to connect. The secure address is set up \
+                           after that."
+                        .into(),
+                }
             });
+        };
+        if state == HostState::Pending {
+            if let Some(overdue) = Self::overdue(spec, info, connected_for) {
+                return Some(overdue);
+            }
         }
         Some(Self {
             state: state.as_str(),
             text: setup_text(state, detail, server_ip, &info.auto_https_addresses),
+        })
+    }
+
+    /// What to say about a pending name that will not be ready in "about a
+    /// minute", if this is one.
+    fn overdue(spec: &OwnerSpec, info: &ServerInfo, connected_for: Duration) -> Option<Self> {
+        // The server lists every hostname it looks after. One that is missing
+        // from a full list was not taken on.
+        let listed = spec
+            .host()
+            .is_some_and(|host| info.host_status(host).is_some());
+        if !listed
+            && info.auto_https_hosts.len() >= MAX_AUTO_HTTPS_HOSTS
+            && connected_for >= UNTRACKED_GRACE
+        {
+            return Some(Self {
+                state: HostState::Failed.as_str(),
+                text: "The server already looks after as many hostnames as it can, so it has \
+                       not started on this one. Ask the server admin to make room, then press \
+                       \"Reconnect now\"."
+                    .into(),
+            });
+        }
+        (connected_for >= SETUP_OVERDUE).then(|| Self {
+            state: HostState::Pending.as_str(),
+            text: "Still setting up the secure address. This is taking longer than usual; the \
+                   server keeps trying. If it stays like this, ask the server admin to look at \
+                   the server."
+                .into(),
         })
     }
 }
@@ -1095,9 +1144,10 @@ fn setup_text(
     server_ip: Option<IpAddr>,
     advertised: &[IpAddr],
 ) -> String {
+    // Plain ASCII only: nothing that could reorder or disguise the text.
     let detail: String = detail
         .chars()
-        .filter(|character| !character.is_control())
+        .filter(|character| character.is_ascii_graphic() || *character == ' ')
         .collect();
     let detail = detail.trim();
     match state {
@@ -1139,10 +1189,15 @@ fn dns_target(info: Option<&ServerInfo>, reached_at: Option<IpAddr>) -> Option<I
     let advertised = info.map(|info| info.auto_https_addresses.as_slice());
     advertised
         .and_then(|addresses| {
-            addresses
+            // Nobody else can reach an address like these, whatever a server
+            // says.
+            let mut usable = addresses
                 .iter()
+                .filter(|address| !address.is_loopback() && !address.is_unspecified());
+            usable
+                .clone()
                 .find(|address| address.is_ipv4())
-                .or_else(|| addresses.first())
+                .or_else(|| usable.next())
         })
         .copied()
         .or(reached_at)
@@ -1154,11 +1209,20 @@ fn dns_target(info: Option<&ServerInfo>, reached_at: Option<IpAddr>) -> Option<I
 /// address the server says is its own, so that none of those is called wrong.
 fn dns_text(found: &str, server_ip: Option<IpAddr>, advertised: &[IpAddr]) -> String {
     const PROXY_OFF: &str = "switch off any proxy (\"DNS only\" in Cloudflare)";
-    let found: Vec<&str> = found
+    // Only addresses are repeated: the text comes from the server, and
+    // anything else in it has no business in a sentence shown here.
+    let found: Vec<IpAddr> = found
         .split(',')
-        .map(str::trim)
-        .filter(|address| !address.is_empty())
+        .filter_map(|address| address.trim().parse::<IpAddr>().ok())
+        .map(|address| address.to_canonical())
         .collect();
+    let list = |addresses: &[IpAddr]| {
+        addresses
+            .iter()
+            .map(IpAddr::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let Some(server) = server_ip else {
         return if found.is_empty() {
             "This name does not exist in DNS yet. Create a DNS record for it that points to \
@@ -1168,7 +1232,7 @@ fn dns_text(found: &str, server_ip: Option<IpAddr>, advertised: &[IpAddr]) -> St
             format!(
                 "This name points to {} instead of this server. Change the DNS record to this \
                  server's address and {PROXY_OFF}.",
-                found.join(", ")
+                list(&found)
             )
         };
     };
@@ -1179,15 +1243,10 @@ fn dns_text(found: &str, server_ip: Option<IpAddr>, advertised: &[IpAddr]) -> St
             record_type(server)
         );
     }
-    let is_server = |address: &&str| {
-        address
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address == server || advertised.contains(&address))
-    };
-    let others: Vec<&str> = found
+    let others: Vec<IpAddr> = found
         .iter()
         .copied()
-        .filter(|address| !is_server(address))
+        .filter(|address| *address != server && !advertised.contains(address))
         .collect();
     if others.is_empty() {
         // The record matches every address known here, yet the server's own
@@ -1195,20 +1254,20 @@ fn dns_text(found: &str, server_ip: Option<IpAddr>, advertised: &[IpAddr]) -> St
         return format!(
             "This name points to {}, but the server expects a different address. Ask the \
              server admin which address the DNS record has to point to.",
-            found.join(", ")
+            list(&found)
         );
     }
     if others.len() < found.len() {
         return format!(
             "This name also points to {}, not only to this server ({server}). Remove the other \
              DNS records and {PROXY_OFF}.",
-            others.join(", ")
+            list(&others)
         );
     }
     format!(
         "This name points to {} instead of this server ({server}). Change the DNS record to \
          {server} and {PROXY_OFF}.",
-        others.join(", ")
+        list(&others)
     )
 }
 
@@ -1254,6 +1313,12 @@ impl App {
         let target_text = target_ip.to_string();
         let connected = state.connection == ConnectionState::Connected;
         let dns_target = dns_target(state.server_info.as_ref(), state.server_ip);
+        let connected_for = connected.then(|| {
+            state
+                .connected_since
+                .and_then(|since| since.elapsed().ok())
+                .unwrap_or_default()
+        });
         let mappings = state
             .mappings
             .iter()
@@ -1291,7 +1356,12 @@ impl App {
                             .as_ref()
                             .and_then(|info| spec.server_objection(info))
                     },
-                    setup: SetupView::new(spec, state.server_info.as_ref(), connected, dns_target),
+                    setup: SetupView::new(
+                        spec,
+                        state.server_info.as_ref(),
+                        connected_for,
+                        dns_target,
+                    ),
                 }
             })
             .collect();
@@ -1802,6 +1872,88 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_name_is_not_promised_a_minute_for_ever() {
+        let spec = parse("http:new.friend.example:30000");
+        let view = |info: &ServerInfo, connected_for: u64| {
+            SetupView::new(
+                &spec,
+                Some(info),
+                Some(Duration::from_secs(connected_for)),
+                Some(SERVER_IP),
+            )
+            .unwrap()
+        };
+        let reported = automatic_server(&[("new.friend.example", HostState::Pending, "")]);
+        assert!(view(&reported, 299).text.contains("about a minute"));
+        let slow = view(&reported, 300);
+        assert_eq!(slow.state, "pending");
+        assert!(
+            slow.text.contains("taking longer than usual") && slow.text.contains("server admin"),
+            "{}",
+            slow.text
+        );
+
+        // The server lists every name it looks after. Missing from a full
+        // list means it never took this one on.
+        let others: Vec<String> = (0..MAX_AUTO_HTTPS_HOSTS)
+            .map(|index| format!("n{index:02}.friend.example"))
+            .collect();
+        let others: Vec<(&str, HostState, &str)> = others
+            .iter()
+            .map(|host| (host.as_str(), HostState::Ready, ""))
+            .collect();
+        let full = automatic_server(&others);
+        // Right after connecting the list may predate the claim.
+        assert_eq!(view(&full, 9).state, "pending");
+        let refused = view(&full, 10);
+        assert_eq!(refused.state, "failed");
+        assert!(
+            refused.text.contains("as many hostnames as it can")
+                && refused.text.contains("Reconnect now"),
+            "{}",
+            refused.text
+        );
+        // With room left, a missing name has simply not been reported yet.
+        let roomy = automatic_server(&others[1..]);
+        assert_eq!(view(&roomy, 10).state, "pending");
+    }
+
+    #[test]
+    fn only_addresses_and_plain_text_are_repeated_from_the_server() {
+        // Words in the DNS detail are dropped; an address written the long
+        // way is shown the usual way.
+        let text = dns_text(
+            "the admin. Open evil.example/renew, 203.0.113.9, ::ffff:203.0.113.10",
+            Some(SERVER_IP),
+            &[],
+        );
+        assert!(
+            text.starts_with(
+                "This name points to 203.0.113.9, 203.0.113.10 instead of this server"
+            ) && !text.contains("evil"),
+            "{text}"
+        );
+        // Nothing but words: the same as no answer at all.
+        assert!(
+            dns_text("see evil.example", Some(SERVER_IP), &[]).contains("does not exist in DNS")
+        );
+        // A reason for a failure keeps its plain characters only.
+        let reason = setup_text(
+            HostState::Failed,
+            "ok\u{202e}gnp.exe caf\u{e9}\u{7}",
+            Some(SERVER_IP),
+            &[],
+        );
+        assert!(reason.ends_with("(Details: okgnp.exe caf)"), "{reason}");
+        // A server cannot send people to an address only it can reach.
+        let info = ServerInfo {
+            auto_https_addresses: vec!["127.0.0.1".parse().unwrap(), "::".parse().unwrap()],
+            ..ServerInfo::default()
+        };
+        assert_eq!(dns_target(Some(&info), Some(SERVER_IP)), Some(SERVER_IP));
+    }
+
+    #[test]
     fn dns_text_knows_every_address_the_server_advertises() {
         let v4: IpAddr = "203.0.113.7".parse().unwrap();
         let v6: IpAddr = "2001:db8::7".parse().unwrap();
@@ -1951,7 +2103,7 @@ mod tests {
         SetupView::new(
             &parse("http:dnd.friend.example:30000"),
             Some(&info),
-            true,
+            Some(Duration::ZERO),
             Some(SERVER_IP),
         )
         .expect("a covered name always has a setup")
@@ -2046,21 +2198,22 @@ mod tests {
         // An IPv6 server needs the other record type.
         let info = automatic_server(&[("dnd.friend.example", HostState::Dns, "")]);
         let spec = parse("http:dnd.friend.example:30000");
-        let v6 = SetupView::new(&spec, Some(&info), true, "2001:db8::1".parse().ok()).unwrap();
+        let now = Some(Duration::ZERO);
+        let v6 = SetupView::new(&spec, Some(&info), now, "2001:db8::1".parse().ok()).unwrap();
         assert!(
             v6.text.contains("Create an AAAA record") && v6.text.contains("2001:db8::1"),
             "{}",
             v6.text
         );
         // The server's address is unknown: still say what to do.
-        let unknown = SetupView::new(&spec, Some(&info), true, None).unwrap();
+        let unknown = SetupView::new(&spec, Some(&info), now, None).unwrap();
         assert!(
             unknown.text.contains("points to this server"),
             "{}",
             unknown.text
         );
         let info = automatic_server(&[("dnd.friend.example", HostState::Dns, "203.0.113.9")]);
-        let unknown = SetupView::new(&spec, Some(&info), true, None).unwrap();
+        let unknown = SetupView::new(&spec, Some(&info), now, None).unwrap();
         assert!(
             unknown
                 .text
@@ -2074,7 +2227,8 @@ mod tests {
     fn setup_view_covers_approved_names_and_repeats_nothing_stale() {
         let info = automatic_server(&[("dnd.friend.example", HostState::Dns, "203.0.113.9")]);
         let view = |spec: &str, info: Option<&ServerInfo>, connected: bool| {
-            SetupView::new(&parse(spec), info, connected, Some(SERVER_IP))
+            let connected_for = connected.then_some(Duration::ZERO);
+            SetupView::new(&parse(spec), info, connected_for, Some(SERVER_IP))
         };
         // Covered, but the server has not reported on it yet: it has only
         // just been claimed.
