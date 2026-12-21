@@ -1,7 +1,7 @@
 # Protocol
 
 Sealed records and UDP datagrams are protocol version 2. The handshake's Init
-frame is version 2 or 3. All integers are big endian. All of it
+frame is version 2, 3 or 4. All integers are big endian. All of it
 rides inside a QUIC connection whose ALPN protocol is `careless-tunnel/1`, so a
 peer speaking anything else is rejected before a single frame is read.
 
@@ -11,11 +11,12 @@ speaks it or drops the connection:
 | Init version | Sent by | Difference |
 | --- | --- | --- |
 | 2 | v0.3.0 and older clients | the acknowledgement ends after the domain mappings |
-| 3 | newer clients | the acknowledgement also carries a [server info](#server-info) block, and an owner Init may be empty to ask for that block alone |
+| 3 | v0.3.1 and v0.3.2 clients | the acknowledgement also carries a [server info](#server-info) block, and an owner Init may be empty to ask for that block alone |
+| 4 | newer clients | the server info block also carries the [automatic HTTPS](#automatic-https-details-init-version-4) details |
 
-A newer server accepts both, so older clients keep working against it. A newer
-client needs a newer server: an older one rejects Init version 3 before
-authentication and closes the connection. **Update the server first.** Any other
+A newer server accepts all three, so older clients keep working against it. A
+newer client needs a newer server: an older one rejects an Init version it does
+not know before authentication and closes the connection. **Update the server first.** Any other
 version byte is an error, not a downgrade. The version byte is covered by the
 client proof and by the transcript hash, so it cannot be rewritten in transit.
 
@@ -51,7 +52,7 @@ The first frame on the first bidirectional stream.
 | Offset | Size | Field |
 | --- | --- | --- |
 | 0 | 4 | magic `CTUN` |
-| 4 | 1 | Init version, 2 or 3 |
+| 4 | 1 | Init version, 2, 3 or 4 |
 | 5 | 1 | role: 1 owner, 2 monitor |
 | 6 | 12 | client nonce |
 | 18 | 2 | port count, 0 to 128 |
@@ -68,12 +69,14 @@ empty requests (neither ports nor domains), duplicate ports or `(kind, host)`
 domain routes, non-normalized hostnames, and port 0. Trailing bytes are an
 error, so a frame has exactly one valid encoding.
 
-An **info request** is the one allowed empty request: Init version 3, owner
-role, no ports and no domains. The server answers with a signed acknowledgement
+An **info request** is the one allowed empty request: Init version 3 or 4,
+owner role, no ports and no domains. The server answers with a signed acknowledgement
 that has no mappings and a server info block, claims nothing, and expects no
 `Ready`; the client closes the connection once it has read the answer. The
 dashboard sends one when it has nothing to share yet, so its form can explain
-what the server offers.
+what the server offers, and repeats it while one of its hostnames is still
+being [set up](#automatic-https-details-init-version-4), to follow the
+progress.
 
 ### Handshake response, server to client
 
@@ -87,7 +90,7 @@ One frame, discriminated by its first byte. Tag 1 is an acknowledgement.
 | 15 | 5 per mapping | mapping id, protocol byte, port |
 | next | 2 | domain mapping count, at most 64 |
 | next | per domain | mapping id (u16), kind (1 http, 2 tls), host length, host, local port |
-| next | n | server info, only in answer to Init version 3 |
+| next | n | server info, only in answer to Init version 3 or 4 |
 | end | 32 | HMAC-SHA256 ack proof |
 
 A mapping id is the 1-based position of that entry in the request, counted
@@ -98,7 +101,8 @@ or duplicates an entry is rejected even though it is signed.
 
 #### Server info
 
-Appended to the acknowledgement of an Init version 3, inside the signed bytes.
+Appended to the acknowledgement of an Init version 3 or 4, inside the signed
+bytes. Version 3 gets exactly this layout:
 
 | Size | Field |
 | --- | --- |
@@ -113,6 +117,35 @@ that TCP port as `https://<host>`. The whole block is advisory: it describes the
 server so a dashboard can warn early, and the server enforces none of it. The
 decoder rejects duplicate domains, duplicate proxied ports, non-normalized
 hostnames and unknown flag bits.
+
+#### Automatic HTTPS details, Init version 4
+
+In answer to Init version 4 the block continues:
+
+| Size | Field |
+| --- | --- |
+| 2 | approved domain count, at most 16 |
+| per domain | host length, normalized ASCII host (`serve --auto-https-domain`) |
+| 2 | hostname state count, at most 32 |
+| per hostname | host length, host, state (1 byte), detail length (u16, at most 120), detail (UTF-8) |
+
+An approved domain says that the server sets up HTTPS by itself for any `http:`
+hostname equal to or below it that an owner claims. No approved domain means
+the server does not do that. The hostname states say how far that setup is for
+every hostname the server tracks, not only the asking client's:
+
+| State | Meaning | Detail |
+| --- | --- | --- |
+| 0 pending | claimed, certificate and site not there yet | empty |
+| 1 ready | `https://<host>` is served | empty |
+| 2 dns | the name does not resolve to this server | the addresses it resolves to, comma separated; empty when it does not resolve |
+| 3 conflict | another site on the server uses the name | empty |
+| 4 failed | setting it up failed; the server retries | a short reason |
+
+The decoder rejects duplicate approved domains, duplicate hostnames, hostnames
+that are not normalized, an unknown state and a detail over 120 bytes. A
+version 3 client is never sent these lists: its block ends after the proxied
+ports, byte for byte as before.
 
 Tag 2 is an error, and the session ends after it.
 
@@ -284,6 +317,7 @@ Every one of these is enforced in code, not documentation.
 | Concurrent connections per domain listener | 2048 | `DOMAIN_LISTENER_CONNECTIONS` |
 | Of those, still in the Host/SNI peek | 512 | `DOMAIN_CLASSIFYING_CONNECTIONS` |
 | Stream frame | 64 KiB | `MAX_CONTROL_FRAME` |
+| Automatic HTTPS: approved domains, tracked hostnames, state detail | 16, 32, 120 bytes | `MAX_AUTO_HTTPS_DOMAINS`, `MAX_AUTO_HTTPS_HOSTS`, `MAX_HOST_DETAIL` |
 | Sealed record | 1 MiB; TCP data 16 KiB, TCP open/result 1 KiB (plus 24 bytes) | `MAX_ENCRYPTED_RECORD`, `MAX_TCP_DATA_RECORD`, `MAX_TCP_OPEN_RECORD` |
 | Error and control message text | 256 bytes | `MAX_ERROR_MESSAGE` |
 | Whole handshake, QUIC through `Ready` | 10 s total | `HANDSHAKE_TIMEOUT` |

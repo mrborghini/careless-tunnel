@@ -135,6 +135,67 @@ With `--https-proxy`, native `domain:` routes are disabled (the proxy needs
 ports 80 and 443) and the server rejects an owner that asks for one, so owners
 expose the proxy's upstream `tcp:` port instead.
 
+### Hostnames that owners add themselves (`--auto-https`)
+
+With `--https-proxy` every new web address is an admin job: another flag,
+another installer run. `--auto-https` hands that part to the people you gave
+the token to, for the domains you approve:
+
+```bash
+curl -fsSL https://github.com/mrborghini/careless-tunnel/releases/latest/download/install.sh \
+  | sudo bash -s -- --role server --auto-https friend.example --proxy-body-limit 256m
+```
+
+After that an owner who controls `friend.example` needs no help from you:
+
+1. They create a DNS record for a name under the domain, for example
+   `dnd.friend.example`: type `A`, pointing at this server's public address,
+   with any DNS proxy switched off ("DNS only" in Cloudflare).
+2. They add the name in their dashboard ("Website on your own domain") with the
+   local port of their app. That is an ordinary `http:dnd.friend.example:30000`
+   mapping.
+3. Within about a minute the server has a Let's Encrypt certificate and serves
+   `https://dnd.friend.example`. The dashboard shows the progress, or what is
+   wrong: the name does not point here yet, another site on the server already
+   uses it, or the certificate request failed and is retried.
+
+What the installer sets up for this (Nginx and Certbot must be installed; Caddy
+is not supported for automatic HTTPS yet):
+
+- The server routes `http:` hostnames on a loopback listener
+  (`--http-bind 127.0.0.1:9080`) and writes the hostnames owners claim to
+  `/var/lib/careless-tunnel-server/auto-https-requests.json`.
+- A root helper, [`careless-tunnel auto-https-sync`](#careless-tunnel-auto-https-sync),
+  runs whenever that file changes and every five minutes
+  (`careless-tunnel-auto-https.path`, `.timer`, `.service`). It requests the
+  certificates and writes one site per hostname to
+  `/etc/nginx/conf.d/careless-tunnel-hosts.conf`, each forwarding to the
+  loopback listener.
+- Its verdict per hostname goes to
+  `/var/lib/careless-tunnel-auto-https/status.json`, which the server reports
+  to dashboards.
+
+Rules worth knowing:
+
+- **Only approved domains.** A name is set up only if it equals an approved
+  domain or lies below one. Everything else an owner claims is ignored by the
+  helper, so your own names stay yours. Approving a domain is a one-time admin
+  step per domain, not per hostname.
+- **The name must point here.** Before asking for a certificate the helper
+  checks that the name resolves to this server's public addresses and nothing
+  else (`--public-address`, detected from the default route when omitted). A
+  record that still goes through a DNS proxy is reported as pointing elsewhere.
+- **No takeovers.** A name that any other Nginx site on the server already
+  uses is refused.
+- **Limits.** At most 32 hostnames are tracked. A failed certificate request is
+  retried after ten minutes at the earliest. A name nobody has claimed for 30
+  days loses its site, and its certificate if the helper requested it.
+- `--proxy-body-limit` sets Nginx's `client_max_body_size` for every site the
+  installer and the helper manage (Nginx's default is 1 MB, too small for
+  uploads in apps such as Foundry VTT).
+- `--auto-https` and `--https-proxy` can be combined. A hostname listed under
+  `--https-proxy` cannot also be added by an owner while it is listed.
+
 ### Verified, pinned install
 
 The one-liner above runs `install.sh` before anything has checked it. If you
@@ -231,6 +292,9 @@ Server options (`--role server`):
 | `--http-bind <ip:port>` | HTTP Host routing bind address (default: `0.0.0.0:80` when enabled). |
 | `--tls-bind <ip:port>` | TLS SNI routing bind address (default: `0.0.0.0:443` when enabled). |
 | `--https-proxy <host:port>` | Configure Caddy, or Nginx + Certbot, as HTTPS proxy → `127.0.0.1:<port>` (repeatable). Releases after v0.3.0 also pass it to `serve --https-proxy`, so the dashboard of whoever shares `tcp:<port>` shows `https://<host>`. Several hostnames may use the same port: the proxy serves all of them and the dashboard shows the first one listed. |
+| `--auto-https <domain>` | Approve a domain (repeatable): owners may add any hostname equal to or below it from their dashboard and the server sets up HTTPS for it by itself. Needs Nginx + Certbot and v0.4.0 or newer. See [Hostnames that owners add themselves](#hostnames-that-owners-add-themselves---auto-https). |
+| `--public-address <ip>` | This server's public address (repeatable), which a hostname must resolve to before a certificate is requested. Default: the source address of the default route; required when that is a private address. |
+| `--proxy-body-limit <size>` | Nginx `client_max_body_size` for every managed site, for example `256m`. |
 | `--allow-low-ports` | Grant `CAP_NET_BIND_SERVICE` so owners may claim ports below 1024. |
 | `--ufw` | Allow the configured non-loopback listener ports via UFW. |
 | `--rotate-token` | Generate a new tunnel token and restart the server. |
@@ -488,10 +552,33 @@ apply to owner mode; putting them in front of a subcommand is an error. See
 | `--tls-bind <ADDR>` | off | Public TCP address for TLS SNI domain routing (for example `0.0.0.0:443`). |
 | `--domain <HOST>` | none | Hostname that points at this server (repeatable, at most 64). Shown in owner dashboards as a name that can be shared; a dashboard refuses other names when at least one is given. Needs `--http-bind` or `--tls-bind`. Informational only, not an allowlist. |
 | `--https-proxy <HOST:PORT>` | none | Says that a reverse proxy in front of this server publishes TCP `PORT` as `https://HOST` (repeatable, at most 16, one per port). Owner dashboards show that address for `tcp:PORT`. Informational only: the server proxies nothing itself. |
+| `--auto-https-domain <DOMAIN>` | none | Domain under which the server sets up HTTPS by itself for every `http:` hostname an owner claims (repeatable, at most 16). Advertised to owner dashboards. Needs `--http-bind` and the two files below. |
+| `--auto-https-requests <FILE>` | none | Absolute path of the file the server writes the claimed hostnames to, for `auto-https-sync`. |
+| `--auto-https-status <FILE>` | none | Absolute path of the file `auto-https-sync` writes each hostname's state to. The server only reads it. |
 | `--status-bind <ADDR>` | off | Loopback address for the status and invite admin API (`/status`, `/admin/invites`), for example `127.0.0.1:9001`. Authenticated with the tunnel token. |
 | `--invite-bind <ADDR>` | off | Serves only the invite endpoints (`GET /_ct/bootstrap.sh`, `/_ct/bootstrap.ps1`, `POST /_ct/redeem`). Must be loopback unless `--allow-insecure-http-invite`. Requires `--status-bind`. |
 | `--invite-public-url <URL>` | none | Default public base URL for invite links, for example `https://dnd.example.com`. Requires `--invite-bind`. |
 | `--allow-insecure-http-invite` | off | Allow a plaintext `http://` `--invite-public-url` on a non-loopback host and a non-loopback `--invite-bind`. |
+
+### `careless-tunnel auto-https-sync`
+
+The root half of [automatic HTTPS](#hostnames-that-owners-add-themselves---auto-https).
+The installer's systemd units run it; there is normally no reason to run it by
+hand. One run reads the requests file, checks every hostname (approved domain,
+not used by another Nginx site, resolves to this server), requests missing
+certificates with `certbot certonly --nginx`, rewrites its Nginx file, reloads
+Nginx when something changed and writes the status file. It runs commands with
+fixed argument lists and never through a shell.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--requests <FILE>` | required | The server's `--auto-https-requests` file. Treated as untrusted input: a symbolic link, anything but a regular file, or more than 64 KiB is refused, and every hostname is validated again. |
+| `--status <FILE>` | required | The server's `--auto-https-status` file. Its directory must be writable by root only; the helper also keeps its own state there. |
+| `--domain <DOMAIN>` | required | Approved domain (repeatable). The helper's own list: it does not take the server's word for it. |
+| `--address <IP>` | required | Public address of this server (repeatable). A hostname must resolve to these and nothing else. |
+| `--upstream <IP:PORT>` | required | The server's loopback `--http-bind`, which every site forwards to. |
+| `--nginx-conf <FILE>` | `/etc/nginx/conf.d/careless-tunnel-hosts.conf` | The Nginx file this command owns and rewrites. |
+| `--body-limit <SIZE>` | none | `client_max_body_size` for every site, for example `256m`. |
 
 ### `careless-tunnel monitor`
 

@@ -67,12 +67,12 @@ given protocol and port at a time.
 
 ![Module map](diagrams/module-map.svg)
 
-`main.rs` sets up tracing, parses arguments and dispatches to one of five
+`main.rs` sets up tracing, parses arguments and dispatches to one of six
 entry points. It holds no logic beyond that, including the `generate-token`
 implementation, which is short enough to live there.
 
 `cli.rs` turns arguments into one of `OwnerConfig`, `MonitorConfig`,
-`ServerConfig` or an `InviteCommand`. Everything that can be rejected without touching the network is
+`ServerConfig`, an `InviteCommand` or the helper's `SyncConfig`. Everything that can be rejected without touching the network is
 rejected here: unknown spec kinds, duplicate ports, port 0, a token shorter than
 32 bytes, a token supplied twice, a non-loopback inhibitor address. `parse_specs`
 handles the positional `tcp:`, `udp:`, `ip:` and `token:` forms — `ip:` is
@@ -81,6 +81,14 @@ optional for the owner and rejected for the monitor — and
 correct. The `serve` subcommand takes its token as a bare positional argument
 instead, so `normalize_serve_token` accepts either a raw value or the same
 `token:` prefix the other roles use.
+
+`auto_https.rs` holds what the two halves of automatic HTTPS share: the
+requests and status file formats, the approved-domain rule and defensive file
+reading. `auto_https/registry.rs` is the server half (which hostnames owners
+claimed, and their state as reported to clients) and `auto_https/sync.rs` is
+the root helper behind `careless-tunnel auto-https-sync`, which turns that into
+certificates and Nginx sites. The split exists because the server runs
+unprivileged; see [security.md](security.md#automatic-https-and-its-root-helper).
 
 `domain.rs` implements RFC 1123 hostname validation/normalization (`normalize_host`)
 and bounded, zero-dependency, read-only peek parsers (`extract_http_host` and

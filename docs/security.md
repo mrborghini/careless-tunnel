@@ -242,15 +242,61 @@ state change. Mappings may never target the dashboard's own socket or the
 any local user or program can drive it. Run shared machines with `--no-ui`. See
 [client-ui.md](client-ui.md#security).
 
+## Automatic HTTPS and its root helper
+
+A server installed with `--auto-https` lets token holders bring their own
+hostnames: the server sets up a certificate and an Nginx site for an `http:`
+hostname under an approved domain without the admin doing anything. That adds
+the only component of careless-tunnel that runs as root after installation,
+`careless-tunnel auto-https-sync`, so its boundaries are spelled out here.
+
+- **Who can trigger it.** Only an authenticated owner or monitor: a hostname
+  enters the requests file after a successful, token-authenticated claim.
+- **The relay is not trusted by the helper.** The relay is the network-facing
+  process and writes the requests file, so the helper treats that file as
+  hostile input. It refuses a symbolic link or an oversized file, validates
+  every hostname again with the same RFC 1123 rules as the wire format, keeps
+  at most 32 names, and never passes anything to a shell. Certbot, Nginx and
+  systemctl are started with fixed argument lists in which a hostname can only
+  ever be one whole, already validated argument.
+- **Approved domains are enforced by the helper**, from its own unit file, not
+  from what the relay says. A compromised relay can therefore ask for
+  certificates only for names under domains the admin approved.
+- **No takeover of other sites.** The helper lists the `server_name`s of every
+  other Nginx site and refuses a hostname that one of them uses, including
+  wildcard names. It only ever writes its own file.
+- **The relay cannot redirect a root write.** The status file and the helper's
+  own state live in a directory only root can write. The relay reads the status
+  file; it never chooses where root writes.
+- **Certificate requests are rationed.** A name must resolve to this server's
+  addresses before Certbot is run, a failed name waits ten minutes, and one
+  pass requests at most five certificates. That keeps a misbehaving token
+  holder, or a typo, away from Let's Encrypt's rate limits.
+- **What a token holder gains.** The ability to publish any hostname under an
+  approved domain that points at the server, with a browser-trusted
+  certificate. The first owner to claim a hostname holds it, exactly as with
+  every other route. Approve only domains whose owners you would give the
+  token to anyway.
+- **TLS ends at Nginx.** The relay sees the plain HTTP request and forwards it
+  through the tunnel, which is encrypted again between relay and owner.
+
+The dashboard's knowledge of all this (approved domains, per-hostname state)
+comes from the signed acknowledgement like the rest of the server info.
+
 ## Current limits
 
-- There is no version negotiation. A server accepts Init versions 2 and 3; a
-  client that sends version 3 does not work against an older server.
+- There is no version negotiation. A server accepts Init versions 2, 3 and 4;
+  a client does not work against a server older than the version it sends.
 - What a server advertises about itself (`serve --domain`, `--https-proxy`,
-  which domain listeners are on) is signed with the acknowledgement, so a
-  client can trust that it came from the token holder's server. It is advice
-  for the dashboard, not access control: the server enforces none of it, and
-  any token holder may still claim any hostname or port.
+  `--auto-https-domain`, which domain listeners are on) is signed with the
+  acknowledgement, so a client can trust that it came from the token holder's
+  server. It is advice for the dashboard, not access control: the server
+  enforces none of it, and any token holder may still claim any hostname or
+  port. The one exception is certificate setup: the root helper sets up HTTPS
+  only for names under an approved domain.
+- Automatic HTTPS needs Nginx and Certbot; Caddy is not supported for it yet.
+  Hostname states are reported to every token holder, not only to the owner of
+  a name.
 - Domain routing is per connection, not per request. See
   [Domain routing is per connection](#domain-routing-is-per-connection).
 - One monitor process applies one MAC address, one Wake-on-LAN destination and
