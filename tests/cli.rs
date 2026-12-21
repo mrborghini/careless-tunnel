@@ -176,6 +176,9 @@ fn server_accepts_http_and_tls_bind_and_rejects_identical_addresses() {
 
 /// `--domain` and `--https-proxy` are validated before the token, so a short
 /// token proves that everything before it was accepted.
+// Automatic HTTPS is set up on Linux servers; its paths are written the Unix
+// way here, which is not an absolute path on Windows.
+#[cfg(unix)]
 #[test]
 fn server_validates_automatic_https_flags() {
     let serve = |extra: &[&str]| {
@@ -259,6 +262,7 @@ fn server_validates_automatic_https_flags() {
     .stderr(predicate::str::contains("at most 4 --auto-https-address"));
 }
 
+#[cfg(unix)]
 #[test]
 fn auto_https_sync_validates_its_arguments() {
     let sync = |extra: &[&str]| {

@@ -1883,11 +1883,15 @@ async fn dashboard_follows_a_name_from_setup_to_ready() {
             state,
             detail: detail.into(),
         }];
-        write_state_file(
-            &status_path,
-            &StatusFile::from_statuses(&statuses).to_bytes(),
-        )
-        .unwrap();
+        let bytes = StatusFile::from_statuses(&statuses).to_bytes();
+        // On Windows a file cannot always be replaced at the moment the
+        // server has it open for reading, so a refused write is tried again.
+        let mut attempts = 0;
+        while let Err(error) = write_state_file(&status_path, &bytes) {
+            attempts += 1;
+            assert!(attempts < 50, "cannot write the status file: {error}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     };
     let wait_for_setup = |expected: &'static str| async move {
         let started = Instant::now();

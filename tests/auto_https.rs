@@ -171,11 +171,15 @@ fn requested_names(path: &Path) -> Vec<String> {
 
 /// What the helper does when it has dealt with the requests file.
 fn helper_reports(config: &AutoHttpsConfig, statuses: &[HostStatus]) {
-    write_state_file(
-        &config.status_path,
-        &StatusFile::from_statuses(statuses).to_bytes(),
-    )
-    .unwrap();
+    let bytes = StatusFile::from_statuses(statuses).to_bytes();
+    // On Windows a file cannot always be replaced at the moment the server
+    // has it open for reading, so a refused write is tried again.
+    let mut attempts = 0;
+    while let Err(error) = write_state_file(&config.status_path, &bytes) {
+        attempts += 1;
+        assert!(attempts < 50, "cannot write the status file: {error}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn status(host: &str, state: HostState, detail: &str) -> HostStatus {
