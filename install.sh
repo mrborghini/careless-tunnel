@@ -65,6 +65,7 @@ DASHBOARD_URL="http://127.0.0.1:24532"
 AUTO_HTTPS_UNIT="careless-tunnel-auto-https"
 AUTO_HTTPS_MIN_VERSION="v0.4.0"
 MAX_AUTO_HTTPS_DOMAINS=16
+MAX_AUTO_HTTPS_ADDRESSES=4
 SERVER_STATE_DIR="/var/lib/careless-tunnel-server"
 AUTO_HTTPS_STATE_DIR="/var/lib/careless-tunnel-auto-https"
 AUTO_HTTPS_REQUESTS_PATH="${SERVER_STATE_DIR}/auto-https-requests.json"
@@ -738,6 +739,9 @@ resolve_auto_https_settings() {
   fi
   if (( ${#AUTO_HTTPS_DOMAINS[@]} > MAX_AUTO_HTTPS_DOMAINS )); then
     die "--auto-https may be given for at most ${MAX_AUTO_HTTPS_DOMAINS} domains"
+  fi
+  if (( ${#PUBLIC_ADDRESSES[@]} > MAX_AUTO_HTTPS_ADDRESSES )); then
+    die "--public-address may be given at most ${MAX_AUTO_HTTPS_ADDRESSES} times"
   fi
   # A public HTTP listener would serve the same hostnames in plaintext and
   # without the certificate, next to the HTTPS sites.
@@ -2730,6 +2734,12 @@ install_server() {
       exec_cmd+=" --auto-https-domain ${approved}"
     done
     exec_cmd+=" --auto-https-requests ${AUTO_HTTPS_REQUESTS_PATH} --auto-https-status ${AUTO_HTTPS_STATUS_PATH}"
+    # Dashboards show these as where a hostname's DNS record has to point: the
+    # same addresses the helper checks the record against.
+    local public_address
+    for public_address in "${PUBLIC_ADDRESSES[@]}"; do
+      exec_cmd+=" --auto-https-address ${public_address}"
+    done
     state_block="StateDirectory=${SERVER_STATE_DIR##*/}"$'\nStateDirectoryMode=0700\n'
   fi
 

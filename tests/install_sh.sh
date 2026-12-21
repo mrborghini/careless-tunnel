@@ -258,7 +258,7 @@ if [[ "${1:-}" == "serve" && "${2:-}" == "--help" && -n "${FAKE_SERVE_ADVERTISES
   printf -- '      --domain <HOST>\n      --https-proxy <HOST:PORT>\n'
   if [[ -n "${FAKE_SERVE_AUTO_HTTPS:-}" ]]; then
     # v0.4.0 and newer: automatic HTTPS for claimed hostnames.
-    printf -- '      --auto-https-domain <DOMAIN>\n      --auto-https-requests <FILE>\n      --auto-https-status <FILE>\n'
+    printf -- '      --auto-https-domain <DOMAIN>\n      --auto-https-address <IP>\n      --auto-https-requests <FILE>\n      --auto-https-status <FILE>\n'
   fi
   exit 0
 fi
@@ -1390,8 +1390,8 @@ expect_success "automatic HTTPS install succeeds"
 LOG14="$(cat "${MOCK_LOG}")"
 
 UNIT14="$(cat "${UNITS14}/careless-tunnel-server.service")"
-assert_contains "${UNIT14}" "ExecStart=/usr/local/bin/careless-tunnel serve --bind 0.0.0.0:9000 --http-bind 127.0.0.1:9080 --auto-https-domain example.com --auto-https-domain apps.example.org --auto-https-requests ${REQUESTS_PATH} --auto-https-status ${STATUS_PATH}" \
-  "server unit: loopback HTTP listener, normalized approved domains (once each), requests and status files"
+assert_contains "${UNIT14}" "ExecStart=/usr/local/bin/careless-tunnel serve --bind 0.0.0.0:9000 --http-bind 127.0.0.1:9080 --auto-https-domain example.com --auto-https-domain apps.example.org --auto-https-requests ${REQUESTS_PATH} --auto-https-status ${STATUS_PATH} --auto-https-address 203.0.113.10"$'\n' \
+  "server unit: loopback HTTP listener, normalized approved domains (once each), requests and status files, detected public address"
 assert_contains "${UNIT14}" $'ProtectSystem=strict\nStateDirectory=careless-tunnel-server\nStateDirectoryMode=0700\n' "server unit gets its one writable path as a 0700 StateDirectory"
 assert_not_contains "${UNIT14}" "--tls-bind" "automatic HTTPS adds no native TLS listener"
 assert_not_contains "${UNIT14}" "CAP_NET_BIND_SERVICE" "the loopback HTTP listener needs no low-port capability"
@@ -1473,6 +1473,9 @@ assert_contains "$(cat "${UNITS14}/careless-tunnel-auto-https.service")" \
 assert_contains "$(cat "${UNITS14}/careless-tunnel-server.service")" \
   "--invite-public-url https://dnd.example.com --https-proxy dnd.example.com:30000 --auto-https-domain example.com --auto-https-requests" \
   "server unit carries the proxy, invite and automatic HTTPS flags together"
+assert_contains "$(cat "${UNITS14}/careless-tunnel-server.service")" \
+  "--auto-https-status ${STATUS_PATH} --auto-https-address 198.51.100.7 --auto-https-address 2001:db8::7"$'\n' \
+  "server unit advertises the same public addresses the helper checks against"
 PAUSE_TIMER14="$(line_of "systemctl stop careless-tunnel-auto-https.timer" "${MOCK_LOG}")"
 PAUSE_PATH14="$(line_of "systemctl stop careless-tunnel-auto-https.path" "${MOCK_LOG}")"
 SERVER14A="$(line_of "systemctl restart careless-tunnel-server" "${MOCK_LOG}")"
@@ -1671,6 +1674,8 @@ refuse_auto "--public-address without --auto-https" "${MOCK_AUTO}" "--public-add
 SEVENTEEN_DOMAINS=()
 for ((n = 1; n <= 17; n++)); do SEVENTEEN_DOMAINS+=(--auto-https "d${n}.example.com"); done
 refuse_auto "17 approved domains" "${MOCK_AUTO}" "at most 16 domains" "${SEVENTEEN_DOMAINS[@]}"
+refuse_auto "five public addresses" "${MOCK_AUTO}" "--public-address may be given at most 4 times" --auto-https example.com \
+  --public-address 198.51.100.1 --public-address 198.51.100.2 --public-address 198.51.100.3 --public-address 198.51.100.4 --public-address 198.51.100.5
 
 # Flag validation. Every case is a dry run that succeeds with valid values
 # (the accepted ones below), so only the one bad value can be what fails it.
