@@ -25,6 +25,16 @@ const ELSEWHERE: &str = "198.51.100.9";
 /// HTTPS.
 const NGINX: &str = r#"#!/bin/sh
 printf 'nginx %s\n' "$*" >> "$FAKE_LOG"
+# With $FAKE_NGINX_NEEDS_CERTIFICATES, as the real one: a site whose
+# certificate is missing makes the whole configuration unreadable.
+if [ -n "$FAKE_NGINX_NEEDS_CERTIFICATES" ] && [ -f "$FAKE_SITE" ]; then
+  for certificate in $(grep -o '/[^ ;]*/fullchain.pem' "$FAKE_SITE"); do
+    if [ ! -s "$certificate" ]; then
+      echo "nginx: [emerg] cannot load certificate \"$certificate\"" >&2
+      exit 1
+    fi
+  done
+fi
 case "$1" in
   -T)
     if [ -n "$FAKE_NGINX_DUMP_FAILS" ]; then
@@ -614,8 +624,8 @@ fn a_failed_certificate_request_is_not_repeated_at_once() {
     assert_eq!(server.status()["bad.friend.example"], failure);
     assert!(!server.has_certificate("bad.friend.example"));
 
-    // Ten minutes later it is tried again.
-    server.remember("bad.friend.example", "last_failure", unix_now() - 601);
+    // A quarter of an hour later it is tried again.
+    server.remember("bad.friend.example", "last_failure", unix_now() - 901);
     assert_eq!(
         server.pass(),
         [
@@ -987,6 +997,58 @@ fn no_certificate_is_requested_when_the_attempt_cannot_be_remembered() {
     assert!(!server.has_certificate("dnd.friend.example"));
 }
 
+/// Someone deleted a certificate the helper's file names. Nginx then refuses
+/// its whole configuration, which blocks every reload of the server, so the
+/// helper takes its file away and builds it again.
+#[test]
+fn a_site_file_that_breaks_nginx_is_built_again() {
+    let mut server = Server::new("broken-site");
+    server.claim(&["dnd.friend.example", "gone.friend.example"]);
+    server.pass();
+    assert_eq!(
+        server.status(),
+        json!({"dnd.friend.example": ready(), "gone.friend.example": ready()})
+    );
+    fs::remove_dir_all(server.path("letsencrypt/live/gone.friend.example")).unwrap();
+
+    let strict = [("FAKE_NGINX_NEEDS_CERTIFICATES", "1")];
+    let pass = server.pass_with(&[], &strict);
+    assert!(pass.success, "{}", pass.stderr);
+    assert!(
+        pass.stderr.contains("cannot load certificate"),
+        "{}",
+        pass.stderr
+    );
+    assert_eq!(
+        pass.programs,
+        [
+            DUMP,
+            DUMP,
+            TEST,
+            RELOAD,
+            &certonly("gone.friend.example"),
+            TEST,
+            RELOAD
+        ]
+    );
+    // The first file Nginx was given again serves the intact name and has
+    // only a plain port 80 server for the other.
+    let bootstrap = server.checked(1);
+    assert!(bootstrap.contains("/live/dnd.friend.example/fullchain.pem"));
+    assert!(!bootstrap.contains("/live/gone.friend.example/"));
+    assert!(bootstrap.contains("server_name gone.friend.example;"));
+    assert_eq!(
+        server.status(),
+        json!({"dnd.friend.example": ready(), "gone.friend.example": ready()})
+    );
+    assert!(server.has_certificate("gone.friend.example"));
+    let site = server.site().unwrap();
+    assert!(site.contains("/live/gone.friend.example/fullchain.pem"));
+
+    // Settled: the next pass only looks.
+    assert_eq!(server.pass_with(&[], &strict).programs, [DUMP]);
+}
+
 #[test]
 fn nothing_changes_while_nginx_cannot_list_its_sites() {
     let mut server = Server::new("dump");
@@ -995,12 +1057,14 @@ fn nothing_changes_while_nginx_cannot_list_its_sites() {
     let site = server.site().unwrap();
     server.claim(&["dnd.friend.example", "new.friend.example"]);
 
-    // Without the other sites' names a conflict cannot be ruled out.
+    // Without the other sites' names a conflict cannot be ruled out. The
+    // helper looks once more without its own file, which is not the cause
+    // here, and puts it back.
     let pass = server.pass_with(&[], &[("FAKE_NGINX_DUMP_FAILS", "1")]);
     assert!(!pass.success);
     assert!(pass.stderr.contains("nginx -T"), "{}", pass.stderr);
     assert!(pass.stderr.contains("[emerg]"), "{}", pass.stderr);
-    assert_eq!(pass.programs, [DUMP]);
+    assert_eq!(pass.programs, [DUMP, DUMP]);
     assert_eq!(server.site().unwrap(), site);
     assert_eq!(server.status(), json!({"dnd.friend.example": ready()}));
     assert!(!server.has_certificate("new.friend.example"));

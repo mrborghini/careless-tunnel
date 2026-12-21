@@ -269,7 +269,7 @@ the only component of careless-tunnel that runs as root after installation,
   own state live in a directory only root can write. The relay reads the status
   file; it never chooses where root writes.
 - **Certificate requests are rationed.** A name must resolve to this server's
-  addresses before Certbot is run, a failed name waits ten minutes, and one
+  addresses before Certbot is run, a failed name waits fifteen minutes, and one
   pass requests at most five certificates. That keeps a misbehaving token
   holder, or a typo, away from Let's Encrypt's rate limits.
 - **What a token holder gains.** The ability to publish any hostname under an

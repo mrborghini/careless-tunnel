@@ -59,8 +59,9 @@ const STATE_VERSION: u32 = 1;
 const MAX_STATE_HOSTS: usize = 2 * MAX_AUTO_HTTPS_HOSTS;
 
 /// After a failed certificate request the name waits this long. Let's Encrypt
-/// allows only a few failed validations per hostname and hour.
-const FAILURE_BACKOFF: Duration = Duration::from_secs(10 * 60);
+/// allows five failed validations per hostname and hour; with a pass every
+/// five minutes this comes to four requests an hour at most.
+const FAILURE_BACKOFF: Duration = Duration::from_secs(15 * 60);
 /// Most certificate requests in one pass; further names wait for the next.
 const MAX_CERTBOT_RUNS: usize = 5;
 
@@ -135,7 +136,14 @@ pub async fn run(config: SyncConfig) -> Result<()> {
         return record_outcome(&config, &state_path, &wanted, &BTreeMap::new(), Vec::new());
     }
 
-    let others = other_sites(&nginx_dump().await?, &config.nginx_conf)?;
+    let dump = match nginx_dump().await {
+        Ok(dump) => dump,
+        Err(error) => match site_file.rebuild_if_broken().await {
+            Some(dump) => dump,
+            None => return Err(error),
+        },
+    };
+    let others = other_sites(&dump, &config.nginx_conf)?;
 
     let mut facts: BTreeMap<String, HostFacts> = wanted
         .keys()
@@ -1053,6 +1061,42 @@ impl<'a> SiteFile<'a> {
                 warn!("{detail}; restoring the previous {}", self.path.display());
                 self.restore(true).await;
                 Err(detail)
+            }
+        }
+    }
+
+    /// Called when Nginx cannot read its configuration. If that is this
+    /// file's doing (someone deleted a certificate it names, say), every
+    /// reload of the server fails for all of its sites until the file is
+    /// gone. So the file is taken away, and when Nginx can read the rest, the
+    /// pass builds it again from what it finds. Returns the configuration
+    /// without the file; `None`, with the file back in place, when Nginx's
+    /// trouble is somewhere else.
+    ///
+    /// Taking the file away reloads nothing: Nginx keeps serving what it
+    /// loaded last until the pass has a file it accepts.
+    async fn rebuild_if_broken(&mut self) -> Option<String> {
+        let original = self.original.clone()?;
+        if let Err(error) = put(self.path, None) {
+            warn!(%error, "cannot remove {}", self.path.display());
+            return None;
+        }
+        self.current = None;
+        match nginx_dump().await {
+            Ok(dump) => {
+                warn!(
+                    "Nginx cannot read its configuration with {}; the file is built again",
+                    self.path.display()
+                );
+                self.original = None;
+                Some(dump)
+            }
+            Err(_) => {
+                match put(self.path, Some(&original)) {
+                    Ok(()) => self.current = Some(original),
+                    Err(error) => warn!(%error, "cannot put {} back", self.path.display()),
+                }
+                None
             }
         }
     }

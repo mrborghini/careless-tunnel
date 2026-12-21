@@ -188,7 +188,7 @@ Rules worth knowing:
 - **No takeovers.** A name that any other Nginx site on the server already
   uses is refused.
 - **Limits.** At most 32 hostnames are tracked. A failed certificate request is
-  retried after ten minutes at the earliest. A name nobody has claimed for 30
+  retried after fifteen minutes at the earliest. A name nobody has claimed for 30
   days loses its site, and its certificate if the helper requested it.
 - `--proxy-body-limit` sets Nginx's `client_max_body_size` for every site the
   installer and the helper manage (Nginx's default is 1 MB, too small for
